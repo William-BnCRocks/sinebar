@@ -12,7 +12,7 @@ pub const AuditMatrixOptions = struct {
     imports: []const std.Build.Module.Import = &.{},
     cross_targets: []const std.Target.Query = &.{},
     profile: AuditProfile = .smoke,
-    fmt_paths: []const []const u8 = &.{},
+    fmt_paths: []const std.Build.LazyPath = &.{},
 };
 
 pub fn addAuditMatrix(
@@ -104,6 +104,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .profile = profile,
-        .fmt_paths = &.{ "build.zig", "build.zig.zon", "src" },
+        .fmt_paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") },
     });
 }
