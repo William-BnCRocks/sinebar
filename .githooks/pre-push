@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ZIG="${ZIG:-zig}"
+"$ZIG" build audit -j2 --summary all
