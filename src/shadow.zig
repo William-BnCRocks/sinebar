@@ -111,6 +111,54 @@ fn checkSutInvariants(comptime Sut: type, sut_ptr: *const Sut) ?[]const u8 {
     return null;
 }
 
+/// Computes a stable, step-index-independent discriminator for a projection
+/// mismatch between `expected` (Model) and `actual` (SUT projection).
+///
+/// Uses `Model.mismatchId(expected, actual)` when declared; otherwise, for
+/// canonical struct states without a custom `canonicalView`, returns the static
+/// name of the first differing field so distinct projection corruptions never
+/// collapse into the same `FailureSignature` during shrinking.
+fn projectionMismatchId(
+    comptime Model: type,
+    comptime StateT: type,
+    expected: *const StateT,
+    actual: *const StateT,
+) []const u8 {
+    if (comptime @hasDecl(Model, "mismatchId")) {
+        const fn_info = @typeInfo(@TypeOf(Model.mismatchId)).@"fn";
+        if (fn_info.param_types.len != 2) {
+            @compileError("shadow: Model.mismatchId must take (*const State, *const State) or (State, State)");
+        }
+        const P0 = fn_info.param_types[0] orelse @compileError("shadow: Model.mismatchId parameters must have concrete types");
+        const P1 = fn_info.param_types[1] orelse @compileError("shadow: Model.mismatchId parameters must have concrete types");
+        if (P1 != P0) {
+            @compileError("shadow: Model.mismatchId parameters must share the same type");
+        }
+        if (fn_info.return_type != []const u8) {
+            @compileError("shadow: Model.mismatchId must return []const u8");
+        }
+        if (P0 == *const StateT) {
+            return Model.mismatchId(expected, actual);
+        }
+        if (P0 == StateT) {
+            return Model.mismatchId(expected.*, actual.*);
+        }
+        @compileError("shadow: Model.mismatchId parameters must be *const State or State");
+    }
+
+    const info = @typeInfo(StateT);
+    if (info == .@"struct" and !@hasDecl(StateT, "canonicalView")) {
+        inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, FieldT| {
+            const exp_val: FieldT = @field(expected.*, field_name);
+            const act_val: FieldT = @field(actual.*, field_name);
+            if (!hash.canonicalEql(exp_val, act_val)) {
+                return field_name;
+            }
+        }
+    }
+    return "";
+}
+
 fn initModel(comptime Model: type, comptime StateT: type, near_limit: ?env.NearLimitConfig) StateT {
     if (near_limit) |cfg| {
         if (comptime @hasDecl(Model, "initNearLimit")) {
@@ -258,9 +306,14 @@ fn callModelOnOom(comptime Model: type, comptime StateT: type, comptime Action: 
 ///   and `Sut` (never filtered out), asserting identical error names and
 ///   `canonicalEql(sut.projectToModel(), model)` after every step.
 /// - Step-scoped OOM, stream, disk, and dual-clock fault injection via
-///   `Env.beginStep` / `Env.endStep`, verifying both zero leaks and valid
-///   post-OOM domain state.
+///   `Env.beginStep` / `Env.endStep`, verifying allocation balance (zero
+///   leaked bytes on injected OOM) and valid post-OOM domain state.
 /// - Direct integration with `shrink.shrinkTrace` and `std.testing.fuzz`.
+///
+/// Lifetime contract: optional `Model.checkInvariants`, `Sut.checkInvariants`,
+/// and `Model.mismatchId` hooks must return static string literals (or slices
+/// that outlive `RunSummary` after `Sut.deinit` runs), matching `@errorName`
+/// and comptime `inv_*` declaration names.
 pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: type) type {
     const StateT = ModelStateType(Model);
     comptime {
@@ -298,8 +351,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
         };
 
         /// Executes `steps` against a fresh `(Env, Model, Sut)` triple, verifying
-        /// outcome parity, projected-state equality, and all `inv_*` predicates
-        /// after every step.
+        /// outcome parity, projected-state equality, allocation balance on
+        /// injected OOM, and all `inv_*` predicates after every step.
         pub fn runTrace(steps: []const Step, config: ShadowConfig) RunSummary {
             var env_inst = env.Env.init(.{
                 .seed = config.seed,
@@ -325,10 +378,13 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     },
                 };
             };
+            var sut_deinited = false;
             defer {
-                env_inst.alloc.disarm();
-                env_inst.alloc.clearOdometer();
-                deinitSut(Sut, &sut);
+                if (!sut_deinited) {
+                    env_inst.alloc.disarm();
+                    env_inst.alloc.clearOdometer();
+                    deinitSut(Sut, &sut);
+                }
             }
 
             if (config.check_initial_state) {
@@ -342,7 +398,10 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .failure = .{
                             .step_index = 0,
                             .initial_state_failure = true,
-                            .signature = .{ .failure_kind = .state_mismatch },
+                            .signature = .{
+                                .failure_kind = .state_mismatch,
+                                .failed_invariant_id = projectionMismatchId(Model, StateT, &model, &init_proj),
+                            },
                         },
                     };
                 }
@@ -384,16 +443,46 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             var expected_rejections: usize = 0;
 
             for (steps, 0..) |step, idx| {
+                const pre_live_bytes = env_inst.alloc.liveBytes();
                 env_inst.beginStep(step.fault_plan);
+                // Snapshot the planned clock after beginStep and before the SUT
+                // runs so the model always observes the planned clock and any
+                // unintended SUT clock mutation cannot leak into later steps.
+                const step_clock = env_inst.clock;
                 const sut_err = callSutStep(Sut, Action, &sut, &env_inst, step.action);
+                env_inst.clock = step_clock;
                 const odo = env_inst.endStep();
+
+                if (odo.oom_injected) {
+                    oom_injections += 1;
+                }
 
                 const is_injected_oom = odo.oom_injected and
                     sut_err != null and
                     std.mem.eql(u8, sut_err.?, "OutOfMemory");
 
                 if (is_injected_oom) {
-                    oom_injections += 1;
+                    // Check allocation balance independently of projection parity so
+                    // partial allocations leaked before an injected OOM fail in
+                    // RunSummary and are visible to shrinkOracle.
+                    if (env_inst.alloc.liveBytes() > pre_live_bytes) {
+                        return .{
+                            .passed = false,
+                            .steps_executed = idx + 1,
+                            .oom_injections = oom_injections,
+                            .expected_rejections = expected_rejections,
+                            .failure = .{
+                                .step_index = idx,
+                                .oom_injected = true,
+                                .signature = .{
+                                    .failure_kind = .oom_corruption,
+                                    .failed_invariant_id = "oom_allocation_leak",
+                                    .error_code = "OutOfMemory",
+                                },
+                            },
+                        };
+                    }
+
                     callModelOnOom(Model, StateT, Action, &model, step.action);
 
                     const projected = sut.projectToModel();
@@ -408,6 +497,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .oom_injected = true,
                                 .signature = .{
                                     .failure_kind = .oom_corruption,
+                                    .failed_invariant_id = projectionMismatchId(Model, StateT, &model, &projected),
                                     .error_code = "OutOfMemory",
                                 },
                             },
@@ -457,7 +547,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     StateT,
                     Action,
                     &model,
-                    &env_inst.clock,
+                    &step_clock,
                     &model_faults,
                     step.action,
                 );
@@ -489,6 +579,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .oom_injected = odo.oom_injected,
                             .signature = .{
                                 .failure_kind = .missing_expected_error,
+                                .expected_error_code = model_err.?,
                                 .error_code = model_err.?,
                             },
                         },
@@ -507,6 +598,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .signature = .{
                                     .failure_kind = .error_mismatch,
                                     .error_code = sut_err.?,
+                                    .expected_error_code = model_err.?,
                                 },
                             },
                         };
@@ -524,7 +616,10 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .failure = .{
                             .step_index = idx,
                             .oom_injected = odo.oom_injected,
-                            .signature = .{ .failure_kind = .state_mismatch },
+                            .signature = .{
+                                .failure_kind = .state_mismatch,
+                                .failed_invariant_id = projectionMismatchId(Model, StateT, &model, &projected),
+                            },
                         },
                     };
                 }
@@ -561,6 +656,28 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         },
                     };
                 }
+            }
+
+            env_inst.alloc.disarm();
+            env_inst.alloc.clearOdometer();
+            deinitSut(Sut, &sut);
+            sut_deinited = true;
+
+            if (env_inst.alloc.liveBytes() > 0) {
+                return .{
+                    .passed = false,
+                    .steps_executed = steps.len,
+                    .oom_injections = oom_injections,
+                    .expected_rejections = expected_rejections,
+                    .failure = .{
+                        .step_index = if (steps.len > 0) steps.len - 1 else 0,
+                        .oom_injected = oom_injections > 0,
+                        .signature = .{
+                            .failure_kind = if (oom_injections > 0) .oom_corruption else .state_mismatch,
+                            .failed_invariant_id = "allocation_leak_on_deinit",
+                        },
+                    },
+                };
             }
 
             return .{
@@ -632,8 +749,10 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             };
         }
 
-        /// Total, infallible `std.testing.fuzz` byte bridge: decodes arbitrary
-        /// fuzz bytes into a bounded `TraceStep(Action)` stream and runs `runTrace`.
+        /// `std.testing.fuzz` byte bridge: decodes arbitrary fuzz bytes via
+        /// `trace.decodeFuzzBytes` (which is total and infallible for any byte
+        /// slice) into a bounded `TraceStep(Action)` buffer and runs `runTrace`.
+        /// Allocating the step buffer may fail with `error.OutOfMemory`.
         pub fn runFuzzBytes(
             allocator: std.mem.Allocator,
             fuzz_bytes: []const u8,
@@ -853,57 +972,126 @@ test "ShadowRunner verifies paired initNearLimit, rejection projections, and OOM
     try std.testing.expectEqual(@as(usize, 2), summary.expected_rejections);
 }
 
-test "ShadowRunner detects OOM post-error domain corruption" {
-    const Action = union(enum) { set: u32 };
+test "ShadowRunner detects OOM domain corruption, OOM allocation leaks, clock drift, and distinct signatures" {
+    const Action = union(enum) {
+        two_allocs: u32,
+        fallback_alloc: u32,
+        record_time,
+        reject_a,
+        reject_b,
+        corrupt_a,
+        corrupt_b,
+    };
 
-    const SimpleModel = struct {
-        pub const State = struct { value: u32 = 0 };
+    const Model = struct {
+        pub const State = struct {
+            a: u32 = 0,
+            b: u32 = 0,
+            ts: u64 = 0,
+        };
         pub fn init() State {
             return .{};
         }
-        pub fn step(s: *State, a: Action) void {
-            s.value = a.set;
+        pub fn step(s: *State, clock: *const env.VirtualClock, action: Action) error{ ErrA, ErrB }!void {
+            switch (action) {
+                .two_allocs => |v| s.a = v,
+                .fallback_alloc => |v| s.b = v,
+                .record_time => s.ts = clock.nowMonoNs(),
+                .reject_a => return error.ErrA,
+                .reject_b => return error.ErrB,
+                .corrupt_a => s.a = 1,
+                .corrupt_b => s.b = 1,
+            }
         }
     };
 
-    const BuggyOomSut = struct {
+    const Sut = struct {
         const Self = @This();
         allocator: std.mem.Allocator,
-        ptr: ?*u32 = null,
-        cached_value: u32 = 0,
+        a: u32 = 0,
+        b: u32 = 0,
+        ts: u64 = 0,
 
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{ .allocator = allocator };
         }
-        pub fn deinit(self: *Self) void {
-            if (self.ptr) |p| self.allocator.destroy(p);
+        pub fn step(self: *Self, env_inst: *env.Env, action: Action) error{ WrongErr, OutOfMemory }!void {
+            switch (action) {
+                .two_allocs => |v| {
+                    // Intentional leak bug: alloc 0 succeeds, alloc 1 fails with OOM,
+                    // and alloc 0 is never freed even though projected state stays unchanged.
+                    const first = try self.allocator.create(u64);
+                    first.* = v;
+                    const second = try self.allocator.create(u64);
+                    self.allocator.destroy(second);
+                    self.allocator.destroy(first);
+                    self.a = v;
+                },
+                .fallback_alloc => |v| {
+                    // Gracefully recovers from injected OOM via allocation-free path.
+                    if (self.allocator.create(u32)) |tmp| {
+                        self.allocator.destroy(tmp);
+                    } else |_| {}
+                    self.b = v;
+                },
+                .record_time => {
+                    // Intentional bug: SUT illegally advances env_inst.clock by +1ns.
+                    env_inst.clock.advance(1, 0);
+                    self.ts = env_inst.clock.nowMonoNs();
+                },
+                .reject_a, .reject_b => return error.WrongErr,
+                .corrupt_a => self.a = 99,
+                .corrupt_b => self.b = 99,
+            }
         }
-        pub fn step(self: *Self, _: *env.Env, a: Action) error{OutOfMemory}!void {
-            // Bug: mutates cached_value before the fallible allocation!
-            self.cached_value = a.set;
-            const fresh = try self.allocator.create(u32);
-            fresh.* = a.set;
-            if (self.ptr) |old| self.allocator.destroy(old);
-            self.ptr = fresh;
-        }
-        pub fn projectToModel(self: *const Self) SimpleModel.State {
-            return .{ .value = self.cached_value };
+        pub fn projectToModel(self: *const Self) Model.State {
+            return .{ .a = self.a, .b = self.b, .ts = self.ts };
         }
     };
 
-    const Runner = ShadowRunner(SimpleModel, BuggyOomSut, Action);
-    const steps = [_]Runner.Step{
-        .{ .action = .{ .set = 10 } },
-        .{ .fault_plan = env.StepFaultPlan.withOom(0), .action = .{ .set = 99 } },
-    };
+    const Runner = ShadowRunner(Model, Sut, Action);
 
-    const summary = Runner.runTrace(&steps, .{});
-    try std.testing.expect(!summary.passed);
-    const failure = summary.failure.?;
-    try std.testing.expectEqual(@as(usize, 1), failure.step_index);
-    try std.testing.expect(failure.oom_injected);
-    try std.testing.expectEqual(FailureKind.oom_corruption, failure.signature.failure_kind);
-    try std.testing.expectEqualStrings("OutOfMemory", failure.signature.error_code);
+    // 1. Partial-allocation OOM leak caught directly in RunSummary despite unchanged projection.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const leak_steps = [_]Runner.Step{
+        .{ .fault_plan = env.StepFaultPlan.withOom(1), .action = .{ .two_allocs = 7 } },
+    };
+    const leak_res = Runner.runTrace(&leak_steps, .{ .backing_allocator = arena.allocator() });
+    try std.testing.expect(!leak_res.passed);
+    try std.testing.expectEqual(FailureKind.oom_corruption, leak_res.signature().?.failure_kind);
+    try std.testing.expectEqualStrings("oom_allocation_leak", leak_res.signature().?.failed_invariant_id);
+
+    // 2. OOM injection counted even when SUT recovers via allocation-free fallback.
+    const fb_steps = [_]Runner.Step{
+        .{ .fault_plan = env.StepFaultPlan.withOom(0), .action = .{ .fallback_alloc = 5 } },
+    };
+    const fb_res = Runner.runTrace(&fb_steps, .{});
+    try std.testing.expect(fb_res.passed);
+    try std.testing.expectEqual(@as(usize, 1), fb_res.oom_injections);
+
+    // 3. Model receives pre-SUT planned clock, catching SUT's illegal clock advance.
+    const clk_steps = [_]Runner.Step{
+        .{ .fault_plan = .{ .mono_delta_ns = 10 }, .action = .record_time },
+    };
+    const clk_res = Runner.runTrace(&clk_steps, .{});
+    try std.testing.expect(!clk_res.passed);
+    try std.testing.expectEqual(FailureKind.state_mismatch, clk_res.signature().?.failure_kind);
+    try std.testing.expectEqualStrings("ts", clk_res.signature().?.failed_invariant_id);
+
+    // 4. Error-mismatch signatures distinguish expected model errors (ErrA vs ErrB).
+    const err_a = Runner.runTrace(&.{.{ .action = .reject_a }}, .{}).signature().?;
+    const err_b = Runner.runTrace(&.{.{ .action = .reject_b }}, .{}).signature().?;
+    try std.testing.expect(!err_a.eql(err_b));
+    try std.testing.expectEqualStrings("ErrA", err_a.expected_error_code);
+    try std.testing.expectEqualStrings("ErrB", err_b.expected_error_code);
+
+    // 5. Projection-mismatch signatures distinguish differing struct fields (a vs b).
+    const mis_a = Runner.runTrace(&.{.{ .action = .corrupt_a }}, .{}).signature().?;
+    const mis_b = Runner.runTrace(&.{.{ .action = .corrupt_b }}, .{}).signature().?;
+    try std.testing.expect(!mis_a.eql(mis_b));
+    try std.testing.expectEqualStrings("a", mis_a.failed_invariant_id);
+    try std.testing.expectEqualStrings("b", mis_b.failed_invariant_id);
 }
 
 test "ShadowRunner std.testing.fuzz bridge and runSeeded" {
@@ -968,4 +1156,50 @@ test "ShadowRunner std.testing.fuzz bridge and runSeeded" {
     defer seeded.deinit(std.testing.allocator);
     try std.testing.expect(seeded.summary.passed);
     try std.testing.expectEqual(@as(usize, 32), seeded.summary.steps_executed);
+}
+
+test "self-dogfood: std.testing.fuzz verifies SBTR encodeTrace/decodeTrace round-trip parity" {
+    const Mode = enum(u8) { idle = 0, active = 1, drain = 2 };
+    const FuzzAction = union(enum) {
+        set_u32: u32,
+        set_i16: i16,
+        set_f32: f32,
+        toggle: bool,
+        opt_mode: ?Mode,
+        bytes: [4]u8,
+        pair: struct { tag: u8, payload: u16 },
+        nop,
+    };
+
+    const CodecFuzz = struct {
+        fn testOne(_: void, smith: *std.testing.Smith) anyerror!void {
+            var raw: [256]u8 = undefined;
+            const len = smith.sliceWithHash(&raw, 0x517e_c0de);
+            var step_buf: [16]trace.TraceStep(FuzzAction) = undefined;
+            const steps = trace.decodeFuzzBytes(FuzzAction, raw[0..len], &step_buf);
+
+            const encoded = try trace.encodeTrace(FuzzAction, std.testing.allocator, steps);
+            defer std.testing.allocator.free(encoded);
+
+            const decoded = try trace.decodeTrace(FuzzAction, std.testing.allocator, encoded);
+            defer std.testing.allocator.free(decoded);
+
+            try std.testing.expectEqual(steps.len, decoded.len);
+            for (steps, decoded) |expected, actual| {
+                try std.testing.expect(hash.canonicalEql(expected.fault_plan, actual.fault_plan));
+                try std.testing.expect(hash.canonicalEql(expected.action, actual.action));
+                try std.testing.expectEqual(
+                    hash.canonicalHash(expected.action),
+                    hash.canonicalHash(actual.action),
+                );
+            }
+        }
+    };
+
+    try std.testing.fuzz({}, CodecFuzz.testOne, .{
+        .corpus = &.{
+            &.{ 8, 0, 0, 0, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 },
+            &.{ 12, 0, 0, 0, 0xff, 0x80, 0x7f, 0x00, 0x03, 0x09, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60 },
+        },
+    });
 }

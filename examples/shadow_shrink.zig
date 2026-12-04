@@ -373,7 +373,8 @@ test "M3 exit gate: two-bug 400-step trace shrinks to <= 5 steps preserving sign
     try std.testing.expectEqual(@as(u16, 10), shrunk.steps[0].action.submit.priority);
     try std.testing.expectEqual(@as(u64, 100), shrunk.steps[2].fault_plan.mono_delta_ns);
 
-    // Emit a standalone runnable .zig regression test embedding the shrunken .sbtr trace.
+    // Emit a runnable .zig regression test embedding the shrunken .sbtr trace
+    // (executed below via `zig test` with the `sinebar` and `fixture` module mappings).
     const replay_body =
         \\    const std = @import("std");
         \\    const sinebar = @import("sinebar");

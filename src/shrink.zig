@@ -28,17 +28,55 @@ pub const FailureSignature = struct {
     failure_kind: FailureKind,
     failed_invariant_id: []const u8 = "",
     error_code: []const u8 = "",
+    expected_error_code: []const u8 = "",
 
     pub fn eql(a: FailureSignature, b: FailureSignature) bool {
         return a.failure_kind == b.failure_kind and
             std.mem.eql(u8, a.failed_invariant_id, b.failed_invariant_id) and
-            std.mem.eql(u8, a.error_code, b.error_code);
+            std.mem.eql(u8, a.error_code, b.error_code) and
+            std.mem.eql(u8, a.expected_error_code, b.expected_error_code);
+    }
+
+    pub fn dupe(self: FailureSignature, allocator: std.mem.Allocator) error{OutOfMemory}!FailureSignature {
+        const inv = if (self.failed_invariant_id.len > 0)
+            try allocator.dupe(u8, self.failed_invariant_id)
+        else
+            "";
+        errdefer if (inv.len > 0) allocator.free(inv);
+
+        const err_code = if (self.error_code.len > 0)
+            try allocator.dupe(u8, self.error_code)
+        else
+            "";
+        errdefer if (err_code.len > 0) allocator.free(err_code);
+
+        const exp_code = if (self.expected_error_code.len > 0)
+            try allocator.dupe(u8, self.expected_error_code)
+        else
+            "";
+
+        return .{
+            .failure_kind = self.failure_kind,
+            .failed_invariant_id = inv,
+            .error_code = err_code,
+            .expected_error_code = exp_code,
+        };
+    }
+
+    pub fn deinitOwned(self: *FailureSignature, allocator: std.mem.Allocator) void {
+        if (self.failed_invariant_id.len > 0) allocator.free(self.failed_invariant_id);
+        if (self.error_code.len > 0) allocator.free(self.error_code);
+        if (self.expected_error_code.len > 0) allocator.free(self.expected_error_code);
+        self.failed_invariant_id = "";
+        self.error_code = "";
+        self.expected_error_code = "";
     }
 };
 
 pub const ShrinkConfig = struct {
     /// Maximum number of oracle evaluations (including the initial verification
-    /// run) before stopping and returning the best reduced trace found so far.
+    /// run; must be `>= 1`) before stopping and returning the best reduced trace
+    /// found so far.
     max_evals: usize = 4096,
     /// Simplify clock deltas and step-scoped fault plans after step removal.
     shrink_fault_plans: bool = true,
@@ -53,6 +91,7 @@ pub const ShrinkConfig = struct {
 
 pub const ShrinkError = error{
     OutOfMemory,
+    ZeroEvalBudget,
     FailureNotReproduced,
     SignatureMismatch,
 };
@@ -62,6 +101,7 @@ pub fn ShrinkResult(comptime Action: type) type {
         const Self = @This();
 
         steps: []trace.TraceStep(Action),
+        /// Owned copy of the locked failure signature; freed by `deinit`.
         signature: FailureSignature,
         original_len: usize,
         shrunk_len: usize,
@@ -71,6 +111,7 @@ pub fn ShrinkResult(comptime Action: type) type {
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.steps);
             self.steps = &.{};
+            self.signature.deinitOwned(allocator);
         }
     };
 }
@@ -231,32 +272,32 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             }
         }
 
-        fn shrinkUnalignedScalar(
+        fn shrinkUnalignedValue(
             self: *Self,
             comptime FieldT: type,
-            comptime readField: anytype,
-            comptime writeField: anytype,
-            container_ptr: anytype,
+            comptime Accessor: type,
+            container_ctx: anytype,
             trace_steps: []Step,
         ) anyerror!void {
             if (self.hit_eval_budget) return;
             switch (@typeInfo(FieldT)) {
+                .void, .@"enum" => {},
                 .bool => {
-                    if (readField(container_ptr)) {
-                        writeField(container_ptr, false);
+                    if (Accessor.read(container_ctx)) {
+                        Accessor.write(container_ctx, false);
                         if (!(try self.matches(trace_steps))) {
-                            writeField(container_ptr, true);
+                            Accessor.write(container_ctx, true);
                         }
                     }
                 },
                 .int => |info| {
                     if (info.bits == 0) return;
-                    const orig = readField(container_ptr);
+                    const orig = Accessor.read(container_ctx);
                     if (orig == 0) return;
 
-                    writeField(container_ptr, 0);
+                    Accessor.write(container_ctx, 0);
                     if (try self.matches(trace_steps)) return;
-                    writeField(container_ptr, orig);
+                    Accessor.write(container_ctx, orig);
                     if (self.hit_eval_budget) return;
 
                     const U = @Int(.unsigned, info.bits);
@@ -264,11 +305,11 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                     var hi: FieldT = orig;
                     if (info.signedness == .signed and hi < 0 and hi != std.math.minInt(FieldT)) {
                         const pos = -hi;
-                        writeField(container_ptr, pos);
+                        Accessor.write(container_ctx, pos);
                         if (try self.matches(trace_steps)) {
                             hi = pos;
                         } else {
-                            writeField(container_ptr, hi);
+                            Accessor.write(container_ctx, hi);
                         }
                     }
                     var iter: usize = 0;
@@ -278,7 +319,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                             if (dist <= 1) break;
                             const mid: FieldT = lo +% @as(FieldT, @bitCast(dist / 2));
                             if (mid == lo or mid == hi) break;
-                            writeField(container_ptr, mid);
+                            Accessor.write(container_ctx, mid);
                             if (try self.matches(trace_steps)) {
                                 hi = mid;
                             } else {
@@ -289,7 +330,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                             if (dist <= 1) break;
                             const mid: FieldT = hi +% @as(FieldT, @bitCast(dist / 2));
                             if (mid == lo or mid == hi) break;
-                            writeField(container_ptr, mid);
+                            Accessor.write(container_ctx, mid);
                             if (try self.matches(trace_steps)) {
                                 hi = mid;
                             } else {
@@ -297,19 +338,108 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                             }
                         }
                     }
-                    writeField(container_ptr, hi);
+                    Accessor.write(container_ctx, hi);
                 },
                 .float => {
-                    const orig = readField(container_ptr);
+                    const orig = Accessor.read(container_ctx);
                     if (orig == 0.0 and !std.math.signbit(orig)) return;
                     const simple_candidates = [_]FieldT{ 0.0, 1.0, -1.0 };
                     for (simple_candidates) |cand| {
                         if (self.hit_eval_budget) break;
                         if (std.math.isFinite(orig) and orig == cand and std.math.signbit(orig) == std.math.signbit(cand)) continue;
-                        writeField(container_ptr, cand);
+                        Accessor.write(container_ctx, cand);
                         if (try self.matches(trace_steps)) return;
                     }
-                    writeField(container_ptr, orig);
+                    Accessor.write(container_ctx, orig);
+                    if (!std.math.isFinite(orig) or self.hit_eval_budget) return;
+                    var cur = orig;
+                    var iter: usize = 0;
+                    while (iter < self.config.max_scalar_shrink_steps and !self.hit_eval_budget) : (iter += 1) {
+                        const half = cur / 2.0;
+                        if (half == cur or half == 0.0) break;
+                        Accessor.write(container_ctx, half);
+                        if (try self.matches(trace_steps)) {
+                            cur = half;
+                        } else {
+                            Accessor.write(container_ctx, cur);
+                            break;
+                        }
+                    }
+                },
+                .optional => |opt| {
+                    const orig = Accessor.read(container_ctx);
+                    if (orig != null) {
+                        Accessor.write(container_ctx, null);
+                        if (try self.matches(trace_steps)) return;
+                        Accessor.write(container_ctx, orig);
+                        if (self.hit_eval_budget) return;
+
+                        const InnerAccessor = struct {
+                            fn read(ctx: @TypeOf(container_ctx)) opt.child {
+                                return Accessor.read(ctx).?;
+                            }
+                            fn write(ctx: @TypeOf(container_ctx), v: opt.child) void {
+                                Accessor.write(ctx, v);
+                            }
+                        };
+                        try self.shrinkUnalignedValue(opt.child, InnerAccessor, container_ctx, trace_steps);
+                    }
+                },
+                .array => |arr| {
+                    const limit = @min(arr.len, self.config.max_array_shrink_elems);
+                    const ElemCtx = struct {
+                        parent: @TypeOf(container_ctx),
+                        index: usize,
+                    };
+                    const ElemAccessor = struct {
+                        fn read(ctx: ElemCtx) arr.child {
+                            return Accessor.read(ctx.parent)[ctx.index];
+                        }
+                        fn write(ctx: ElemCtx, v: arr.child) void {
+                            var copy = Accessor.read(ctx.parent);
+                            copy[ctx.index] = v;
+                            Accessor.write(ctx.parent, copy);
+                        }
+                    };
+                    for (0..limit) |i| {
+                        if (self.hit_eval_budget) break;
+                        try self.shrinkUnalignedValue(arr.child, ElemAccessor, ElemCtx{ .parent = container_ctx, .index = i }, trace_steps);
+                    }
+                },
+                .@"struct" => |s| {
+                    inline for (s.field_names, s.field_types) |field_name, SubFieldT| {
+                        const SubAccessor = struct {
+                            fn read(ctx: @TypeOf(container_ctx)) SubFieldT {
+                                return @field(Accessor.read(ctx), field_name);
+                            }
+                            fn write(ctx: @TypeOf(container_ctx), v: SubFieldT) void {
+                                var copy = Accessor.read(ctx);
+                                @field(copy, field_name) = v;
+                                Accessor.write(ctx, copy);
+                            }
+                        };
+                        try self.shrinkUnalignedValue(SubFieldT, SubAccessor, container_ctx, trace_steps);
+                    }
+                },
+                .@"union" => |u| {
+                    if (u.tag_type == null) return;
+                    const current = Accessor.read(container_ctx);
+                    switch (current) {
+                        inline else => |payload, tag| {
+                            const PayloadT = @TypeOf(payload);
+                            if (PayloadT != void) {
+                                const SubAccessor = struct {
+                                    fn read(ctx: @TypeOf(container_ctx)) PayloadT {
+                                        return @field(Accessor.read(ctx), @tagName(tag));
+                                    }
+                                    fn write(ctx: @TypeOf(container_ctx), v: PayloadT) void {
+                                        Accessor.write(ctx, @unionInit(FieldT, @tagName(tag), v));
+                                    }
+                                };
+                                try self.shrinkUnalignedValue(PayloadT, SubAccessor, container_ctx, trace_steps);
+                            }
+                        },
+                    }
                 },
                 else => {},
             }
@@ -367,7 +497,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                                     @field(p.*, field_name) = v;
                                 }
                             };
-                            try self.shrinkUnalignedScalar(FieldT, Accessor.read, Accessor.write, ptr, trace_steps);
+                            try self.shrinkUnalignedValue(FieldT, Accessor, ptr, trace_steps);
                         } else {
                             const field_ptr = &@field(ptr.*, field_name);
                             if (comptime @TypeOf(field_ptr) == *FieldT) {
@@ -381,7 +511,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                                         @field(p.*, field_name) = v;
                                     }
                                 };
-                                try self.shrinkUnalignedScalar(FieldT, Accessor.read, Accessor.write, ptr, trace_steps);
+                                try self.shrinkUnalignedValue(FieldT, Accessor, ptr, trace_steps);
                             }
                         }
                     }
@@ -403,7 +533,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                                             @field(p.*, @tagName(tag)) = v;
                                         }
                                     };
-                                    try self.shrinkUnalignedScalar(PayloadT, Accessor.read, Accessor.write, ptr, trace_steps);
+                                    try self.shrinkUnalignedValue(PayloadT, Accessor, ptr, trace_steps);
                                 }
                             }
                         },
@@ -472,11 +602,14 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
 /// `FailureSignature` reported by `oracle`.
 ///
 /// Shrinking runs five bounded passes:
-/// 1. Binary prefix truncation (finds the shortest failing prefix).
+/// 1. Binary prefix truncation heuristic (quickly trims trailing irrelevant steps).
 /// 2. Delta debugging (`ddmin` chunk & complement removal).
 /// 3. Fixed-point single-step and adjacent-pair removal sweep.
 /// 4. Step-scoped clock-delta and fault-plan simplification.
 /// 5. Generic comptime action-payload shrinking.
+///
+/// `config.max_evals` must be `>= 1` (initial verification consumes 1 evaluation);
+/// passing `0` returns `error.ZeroEvalBudget` without invoking `oracle`.
 pub fn shrinkTrace(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -492,12 +625,19 @@ pub fn shrinkTrace(
         }
     }
 
+    if (config.max_evals == 0) return error.ZeroEvalBudget;
+
     const Step = trace.TraceStep(Action);
     const initial_sig_opt = try invokeOracle(Action, context, oracle, original_steps);
-    const target_sig = initial_sig_opt orelse return error.FailureNotReproduced;
+    const raw_target_sig = initial_sig_opt orelse return error.FailureNotReproduced;
     if (expected_signature) |exp| {
-        if (!target_sig.eql(exp)) return error.SignatureMismatch;
+        if (!raw_target_sig.eql(exp)) return error.SignatureMismatch;
     }
+
+    // Copy signature slices so an oracle reusing a mutable scratch buffer cannot
+    // alias or overwrite `target_sig` on subsequent candidate evaluations.
+    var target_sig = try raw_target_sig.dupe(allocator);
+    errdefer target_sig.deinitOwned(allocator);
 
     var session = ShrinkSession(Action, @TypeOf(context), oracle){
         .context = context,
@@ -515,7 +655,7 @@ pub fn shrinkTrace(
     defer candidate.deinit(allocator);
     try candidate.ensureTotalCapacity(allocator, original_steps.len);
 
-    // Pass 1: Binary prefix truncation.
+    // Pass 1: Binary prefix truncation heuristic.
     if (best.items.len > 0 and !session.hit_eval_budget) {
         if (try session.matches(&.{})) {
             best.shrinkRetainingCapacity(0);
@@ -750,10 +890,14 @@ test "signature-locked shrinker preserves deep bug signature across 400-step two
     try std.testing.expectEqual(@as(u32, 30), shrunk.steps[2].action.stage_c);
 }
 
-test "shrinkTrace handles signed minInt, float budget exhaustion, and under-aligned payloads safely" {
+test "shrinkTrace handles signed minInt, float budget exhaustion, and under-aligned aggregates safely" {
+    const InnerStruct = struct {
+        value: u32,
+        flag: bool,
+    };
     const UnalignedPayload = struct {
         val: u32 align(1),
-        flag: bool,
+        inner: InnerStruct align(1),
     };
     const EdgeAction = union(enum) {
         signed_extreme: i64,
@@ -776,7 +920,7 @@ test "shrinkTrace handles signed minInt, float budget exhaustion, and under-alig
                         }
                     },
                     .unaligned => |u| {
-                        if (u.val >= 7) {
+                        if (u.val >= 7 and u.inner.value >= 13) {
                             return .{ .failure_kind = .custom, .error_code = "unaligned_hit" };
                         }
                     },
@@ -816,14 +960,50 @@ test "shrinkTrace handles signed minInt, float budget exhaustion, and under-alig
     try std.testing.expect(shrunk_float.hit_eval_budget);
     try std.testing.expect(EdgeOracle.eval({}, shrunk_float.steps).?.eql(shrunk_float.signature));
 
-    // 3. Under-aligned struct field shrinks cleanly.
+    // 3. Under-aligned scalar and nested aggregate fields shrink cleanly.
     const unaligned_steps = [_]trace.TraceStep(EdgeAction){.{
-        .action = .{ .unaligned = .{ .val = 999, .flag = true } },
+        .action = .{ .unaligned = .{ .val = 999, .inner = .{ .value = 888, .flag = true } } },
     }};
     var shrunk_unaligned = try shrinkTrace(EdgeAction, alloc, &unaligned_steps, null, .{}, {}, EdgeOracle.eval);
     defer shrunk_unaligned.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 7), shrunk_unaligned.steps[0].action.unaligned.val);
-    try std.testing.expect(!shrunk_unaligned.steps[0].action.unaligned.flag);
+    try std.testing.expectEqual(@as(u32, 13), shrunk_unaligned.steps[0].action.unaligned.inner.value);
+    try std.testing.expect(!shrunk_unaligned.steps[0].action.unaligned.inner.flag);
+}
+
+test "shrinkTrace rejects zero eval budget and isolates mutable-buffer oracle signatures" {
+    const Action = union(enum) { a, b };
+    const ScratchCtx = struct {
+        buf: [16]u8 = @splat(0),
+        calls: usize = 0,
+    };
+    const MutableOracle = struct {
+        fn eval(ctx: *ScratchCtx, steps: []const trace.TraceStep(Action)) ?FailureSignature {
+            ctx.calls += 1;
+            const label = if (steps.len >= 2) "deep" else "easy";
+            @memcpy(ctx.buf[0..label.len], label);
+            return .{
+                .failure_kind = .custom,
+                .failed_invariant_id = ctx.buf[0..label.len],
+            };
+        }
+    };
+
+    const steps = [_]trace.TraceStep(Action){ .{ .action = .a }, .{ .action = .b } };
+    var ctx: ScratchCtx = .{};
+
+    // Zero eval budget must fail before calling oracle.
+    try std.testing.expectError(
+        error.ZeroEvalBudget,
+        shrinkTrace(Action, std.testing.allocator, &steps, null, .{ .max_evals = 0 }, &ctx, MutableOracle.eval),
+    );
+    try std.testing.expectEqual(@as(usize, 0), ctx.calls);
+
+    // Owned signature copy prevents candidate's "easy" overwrite from matching "deep".
+    var shrunk = try shrinkTrace(Action, std.testing.allocator, &steps, null, .{}, &ctx, MutableOracle.eval);
+    defer shrunk.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), shrunk.shrunk_len);
+    try std.testing.expectEqualStrings("deep", shrunk.signature.failed_invariant_id);
 }
 
 test "shrinkTrace rejects non-reproducing trace and mismatched expected signature" {
