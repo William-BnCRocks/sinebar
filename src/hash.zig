@@ -77,14 +77,42 @@ fn isCanonicalTypeImpl(
     };
 }
 
+fn typeContainsSlice(comptime V: type, comptime active_stack: []const type) bool {
+    if (comptime typeInSlice(active_stack, V)) return false;
+    const next_stack = active_stack ++ &[_]type{V};
+
+    return switch (@typeInfo(V)) {
+        .pointer => |ptr| ptr.size == .slice,
+        .optional => |opt| typeContainsSlice(opt.child, next_stack),
+        .error_union => |eu| typeContainsSlice(eu.payload, next_stack),
+        .array => |arr| typeContainsSlice(arr.child, next_stack),
+        .vector => |vec| typeContainsSlice(vec.child, next_stack),
+        .@"struct" => |st| blk: {
+            inline for (st.field_types) |FieldT| {
+                if (typeContainsSlice(FieldT, next_stack)) break :blk true;
+            }
+            break :blk false;
+        },
+        .@"union" => |un| blk: {
+            inline for (un.field_types) |FieldT| {
+                if (typeContainsSlice(FieldT, next_stack)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 fn hasValidCanonicalViewSig(comptime T: type) bool {
     const fn_info = @typeInfo(@TypeOf(T.canonicalView));
     if (fn_info != .@"fn") return false;
     if (fn_info.@"fn".is_generic) return false;
     if (fn_info.@"fn".param_types.len != 1) return false;
-    if (fn_info.@"fn".return_type == null) return false;
+    const ViewT = fn_info.@"fn".return_type orelse return false;
     const ParamT = fn_info.@"fn".param_types[0] orelse return false;
-    return ParamT == T or ParamT == *const T;
+    if (ParamT == *const T) return true;
+    if (ParamT == T) return !typeContainsSlice(ViewT, &[_]type{T});
+    return false;
 }
 
 fn CanonicalViewReturnType(comptime T: type) type {
@@ -103,8 +131,16 @@ fn CanonicalViewReturnType(comptime T: type) type {
     if (ParamT != T and ParamT != *const T) {
         @compileError("canonicalHash: " ++ @typeName(T) ++ ".canonicalView parameter must be " ++ @typeName(T) ++ " or *const " ++ @typeName(T));
     }
-    return fn_info.@"fn".return_type orelse
+    const ViewT = fn_info.@"fn".return_type orelse
         @compileError("canonicalHash: " ++ @typeName(T) ++ ".canonicalView must have a concrete return type");
+    if (ParamT == T and typeContainsSlice(ViewT, &[_]type{T})) {
+        @compileError(
+            "canonicalHash: " ++ @typeName(T) ++
+                ".canonicalView returns a slice-bearing view and must accept *const " ++
+                @typeName(T) ++ " instead of by-value " ++ @typeName(T),
+        );
+    }
+    return ViewT;
 }
 
 fn invokeCanonicalView(comptime T: type, value_ptr: *const T) CanonicalViewReturnType(T) {
@@ -716,6 +752,38 @@ test "isCanonicalType rejects raw pointers, unnormalized or volatile slices, cyc
     try std.testing.expect(!isCanonicalType(BadEnumWithPtrView));
     try std.testing.expect(!isCanonicalType(BadEnumSelfView));
     try std.testing.expect(!isCanonicalType(BadVolatileSliceView));
+    const BadByValueSliceView = struct {
+        buf: [8]u8 = @splat(0),
+        len: u8 = 0,
+        pub fn canonicalView(self: @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+    const BadByValueStructSliceView = struct {
+        buf: [8]u8 = @splat(0),
+        len: u8 = 0,
+        pub const View = struct {
+            active: []const u8,
+        };
+        pub fn canonicalView(self: @This()) View {
+            return .{ .active = self.buf[0..self.len] };
+        }
+    };
+    const GoodByValueScalarView = struct {
+        raw: u32 = 0,
+        ignored: u32 = 0,
+        pub fn canonicalView(self: @This()) u32 {
+            return self.raw;
+        }
+    };
+
     try std.testing.expect(!isCanonicalType(BadComptimeHook));
     try std.testing.expect(!isCanonicalType(IndirectCycle.A));
+    try std.testing.expect(!isCanonicalType(BadByValueSliceView));
+    try std.testing.expect(!isCanonicalType(BadByValueStructSliceView));
+    try std.testing.expect(isCanonicalType(GoodByValueScalarView));
+    try std.testing.expect(canonicalEql(
+        GoodByValueScalarView{ .raw = 7, .ignored = 1 },
+        GoodByValueScalarView{ .raw = 7, .ignored = 2 },
+    ));
 }

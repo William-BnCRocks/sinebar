@@ -572,6 +572,20 @@ pub fn encodeTrace(
     return try allocator.dupe(u8, written);
 }
 
+fn isKnownEnumTag(comptime E: type, raw: @typeInfo(E).@"enum".tag_type) bool {
+    inline for (@typeInfo(E).@"enum".field_values) |v| {
+        if (raw == v) return true;
+    }
+    return false;
+}
+
+fn isValidStepFaultPlanBytes(plan_bytes: [fault_plan_byte_len]u8) bool {
+    if (plan_bytes[30] != 0 or plan_bytes[31] != 0) return false;
+    if (!isKnownEnumTag(env.StreamFaultKind, plan_bytes[28])) return false;
+    if (!isKnownEnumTag(env.DiskFaultKind, plan_bytes[29])) return false;
+    return true;
+}
+
 /// Validates and decodes an `SBTR` header from `bytes`.
 pub fn decodeHeader(comptime Action: type, bytes: []const u8) TraceError!TraceHeader {
     comptime validateActionType(Action);
@@ -615,7 +629,9 @@ pub fn decodeTraceInto(
         const rec_bytes = bytes[offset..][0..rec_len];
         offset += rec_len;
 
-        const plan = env.StepFaultPlan.fromBytes(rec_bytes[0..fault_plan_byte_len].*);
+        const plan_bytes = rec_bytes[0..fault_plan_byte_len].*;
+        if (!isValidStepFaultPlanBytes(plan_bytes)) return error.CorruptTraceRecord;
+        const plan = env.StepFaultPlan.fromBytes(plan_bytes);
         var action_cursor: usize = fault_plan_byte_len;
         const action = try decodeValueStrict(Action, rec_bytes, &action_cursor);
         if (action_cursor != rec_len) return error.CorruptTraceRecord;
@@ -1051,6 +1067,40 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     try std.testing.expectError(
         error.UnsupportedTraceVersion,
         decodeTrace(SampleActionV1, std.testing.allocator, bad_version),
+    );
+
+    // Invalid StepFaultPlan tags and non-zero reserved bytes must fail loudly with CorruptTraceRecord
+    const first_plan_offset = header_byte_len + 4;
+    var bad_stream_kind = try std.testing.allocator.dupe(u8, encoded);
+    defer std.testing.allocator.free(bad_stream_kind);
+    bad_stream_kind[first_plan_offset + 28] = 0xff;
+    try std.testing.expectError(
+        error.CorruptTraceRecord,
+        decodeTrace(SampleActionV1, std.testing.allocator, bad_stream_kind),
+    );
+
+    var bad_disk_kind = try std.testing.allocator.dupe(u8, encoded);
+    defer std.testing.allocator.free(bad_disk_kind);
+    bad_disk_kind[first_plan_offset + 29] = 0xfe;
+    try std.testing.expectError(
+        error.CorruptTraceRecord,
+        decodeTrace(SampleActionV1, std.testing.allocator, bad_disk_kind),
+    );
+
+    var bad_reserved_0 = try std.testing.allocator.dupe(u8, encoded);
+    defer std.testing.allocator.free(bad_reserved_0);
+    bad_reserved_0[first_plan_offset + 30] = 0x01;
+    try std.testing.expectError(
+        error.CorruptTraceRecord,
+        decodeTrace(SampleActionV1, std.testing.allocator, bad_reserved_0),
+    );
+
+    var bad_reserved_1 = try std.testing.allocator.dupe(u8, encoded);
+    defer std.testing.allocator.free(bad_reserved_1);
+    bad_reserved_1[first_plan_offset + 31] = 0x80;
+    try std.testing.expectError(
+        error.CorruptTraceRecord,
+        decodeTrace(SampleActionV1, std.testing.allocator, bad_reserved_1),
     );
 
     // Human-readable trace printer and .zig regression emitter
