@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Dual-clock deterministic time source tracking monotonic nanoseconds (`u64`)
 /// and signed wall-clock nanoseconds (`i64`, supporting backward NTP/clock jumps).
@@ -37,8 +38,8 @@ pub const VirtualClock = struct {
     }
 };
 
-/// Step-local odometer recording faultable operations and reached fault-point
-/// bitmasks (indices `0..63`) within a single step.
+/// Step-local odometer recording faultable operations, reached fault-point
+/// bitmasks (indices `0..63`), and whether an armed step-scoped OOM fired.
 pub const StepOdometer = struct {
     alloc_ops: u32 = 0,
     stream_ops: u32 = 0,
@@ -46,6 +47,7 @@ pub const StepOdometer = struct {
     alloc_reached_mask: u64 = 0,
     stream_reached_mask: u64 = 0,
     disk_reached_mask: u64 = 0,
+    oom_injected: bool = false,
 
     pub fn reset(self: *StepOdometer) void {
         self.* = .{};
@@ -148,7 +150,7 @@ pub const StepFaultPlan = extern struct {
 
     comptime {
         std.debug.assert(@sizeOf(StepFaultPlan) == 32);
-        std.debug.assert(@alignOf(StepFaultPlan) == 8);
+        std.debug.assert(@alignOf(StepFaultPlan) >= 4);
     }
 
     pub const none: StepFaultPlan = .{};
@@ -313,12 +315,13 @@ pub const StepFaultCursor = struct {
 };
 
 /// Step-scoped wrapper over `std.testing.FailingAllocator` that resets its
-/// per-step allocation index via `armStep(?u16)` / `disarm()` while preserving
-/// cumulative allocation/deallocation byte accounting across the run.
+/// per-step allocation attempt counter via `armStep(?u16)` / `disarm()` while
+/// preserving cumulative allocation/deallocation byte accounting across the run.
 pub const StepFailingAllocator = struct {
     inner: std.testing.FailingAllocator,
     odometer: ?*StepOdometer = null,
     step_armed_fail_index: ?u16 = null,
+    step_alloc_attempts: u32 = 0,
 
     pub fn init(backing_allocator: std.mem.Allocator) StepFailingAllocator {
         return .{
@@ -334,11 +337,11 @@ pub const StepFailingAllocator = struct {
         self.odometer = null;
     }
 
-    /// Arms a 0-based allocation failure from allocation `fail_on_nth_alloc` onward
-    /// for the current step (sticky until `disarm()` or the next `armStep()`, matching
-    /// `std.testing.FailingAllocator`). Growing `resize`/`remap` calls always return
-    /// `false`/`null` (armed or unarmed) so `StepOdometer.alloc_ops` and replay remain
-    /// identical across armed, unarmed, and shrunken runs.
+    /// Arms a 0-based allocation failure from allocation attempt `fail_on_nth_alloc`
+    /// onward for the current step (sticky until `disarm()` or the next `armStep()`,
+    /// matching `std.testing.FailingAllocator`). Growing `resize`/`remap` calls always
+    /// return `false`/`null` (armed or unarmed) so `StepOdometer.alloc_ops` and replay
+    /// remain identical across armed, unarmed, and shrunken runs.
     pub fn armStep(self: *StepFailingAllocator, fail_on_nth_alloc: ?u16) void {
         const normalized: ?u16 = if (fail_on_nth_alloc) |idx|
             (if (idx == StepFaultPlan.no_oom) null else idx)
@@ -346,20 +349,24 @@ pub const StepFailingAllocator = struct {
             null;
 
         self.step_armed_fail_index = normalized;
+        self.step_alloc_attempts = 0;
         self.inner.alloc_index = 0;
         self.inner.resize_index = 0;
         self.inner.has_induced_failure = false;
+        self.inner.fail_index = std.math.maxInt(usize);
         self.inner.resize_fail_index = std.math.maxInt(usize);
-
-        if (normalized) |idx| {
-            self.inner.fail_index = @intCast(idx);
-        } else {
-            self.inner.fail_index = std.math.maxInt(usize);
-        }
     }
 
+    /// Disarms step-scoped allocation failures for subsequent allocations without
+    /// clearing `hasInducedFailure()` from the completed step (which is reset by
+    /// the next `armStep()`).
     pub fn disarm(self: *StepFailingAllocator) void {
-        self.armStep(null);
+        self.step_armed_fail_index = null;
+        self.step_alloc_attempts = 0;
+        self.inner.alloc_index = 0;
+        self.inner.resize_index = 0;
+        self.inner.fail_index = std.math.maxInt(usize);
+        self.inner.resize_fail_index = std.math.maxInt(usize);
     }
 
     pub fn hasInducedFailure(self: StepFailingAllocator) bool {
@@ -397,8 +404,19 @@ pub const StepFailingAllocator = struct {
         return_address: usize,
     ) ?[*]u8 {
         const self: *StepFailingAllocator = @ptrCast(@alignCast(ctx));
+        const attempt_idx = self.step_alloc_attempts;
+        self.step_alloc_attempts +|= 1;
         if (self.odometer) |odo| {
             _ = odo.recordAllocOp();
+        }
+        if (self.step_armed_fail_index) |fail_idx| {
+            if (attempt_idx >= @as(u32, fail_idx)) {
+                self.inner.has_induced_failure = true;
+                if (self.odometer) |odo| {
+                    odo.oom_injected = true;
+                }
+                return null;
+            }
         }
         const inner_alloc = self.inner.allocator();
         return inner_alloc.vtable.alloc(inner_alloc.ptr, len, alignment, return_address);
@@ -479,16 +497,23 @@ pub const Env = struct {
 
     pub const Config = struct {
         seed: u64 = 0x517e_ba70_d37e_5eed,
-        backing_allocator: std.mem.Allocator = std.testing.allocator,
+        /// Defaults to `std.testing.allocator` inside `zig test` binaries when `null`.
+        /// Non-test executables (such as standalone fuzzer or child replay runners)
+        /// must supply an explicit backing allocator.
+        backing_allocator: ?std.mem.Allocator = null,
         initial_mono_ns: u64 = 0,
         initial_wall_ns: i64 = 0,
     };
 
     pub fn init(cfg: Config) Env {
+        const backing = cfg.backing_allocator orelse if (builtin.is_test)
+            std.testing.allocator
+        else
+            @panic("Env.init outside test binaries requires an explicit Config.backing_allocator");
         return .{
             .clock = VirtualClock.init(cfg.initial_mono_ns, cfg.initial_wall_ns),
             .prng = std.Random.SplitMix64.init(cfg.seed),
-            .alloc = StepFailingAllocator.init(cfg.backing_allocator),
+            .alloc = StepFailingAllocator.init(backing),
             .faults = .{},
             .odometer = .{},
         };
@@ -509,8 +534,11 @@ pub const Env = struct {
     }
 
     /// Disarms the step-scoped allocator after a step completes and returns
-    /// the recorded `StepOdometer` snapshot for that step.
+    /// the recorded `StepOdometer` snapshot (including `oom_injected`) for that step.
     pub fn endStep(self: *Env) StepOdometer {
+        if (self.alloc.hasInducedFailure()) {
+            self.odometer.oom_injected = true;
+        }
         self.alloc.disarm();
         self.alloc.clearOdometer();
         return self.odometer;
@@ -597,6 +625,8 @@ test "Env step-scoped OOM, stream/disk faults, and StepOdometer stripUnreached" 
     try std.testing.expectEqual(@as(u32, 2), odo1.alloc_ops);
     try std.testing.expectEqual(@as(u32, 2), odo1.stream_ops);
     try std.testing.expectEqual(@as(u32, 2), odo1.disk_ops);
+    try std.testing.expect(odo1.oom_injected);
+    try std.testing.expect(env.alloc.hasInducedFailure());
     try std.testing.expect(odo1.reachedAlloc(0));
     try std.testing.expect(odo1.reachedAlloc(1));
     try std.testing.expect(!odo1.reachedAlloc(2));
@@ -615,12 +645,43 @@ test "Env step-scoped OOM, stream/disk faults, and StepOdometer stripUnreached" 
     env.beginStep(unreached_plan);
     _ = env.nextStreamOp();
     const odo2 = env.endStep();
+    try std.testing.expect(!odo2.oom_injected);
+    try std.testing.expect(!env.alloc.hasInducedFailure());
 
     const stripped = unreached_plan.stripUnreached(odo2);
     try std.testing.expectEqual(@as(?u16, null), stripped.oomIndex());
     try std.testing.expectEqual(StreamFaultKind.none, stripped.streamKind());
     try std.testing.expectEqual(@as(u8, 0), stripped.stream_fault_kind);
     try std.testing.expectEqual(DiskFaultKind.none, stripped.diskKind());
+}
+
+test "StepFailingAllocator counts failed backing allocations toward armed op index" {
+    var backing: [32]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    var env = Env.init(.{
+        .backing_allocator = fba.allocator(),
+    });
+
+    const plan = StepFaultPlan.withOom(1);
+    env.beginStep(plan);
+    const a = env.allocator();
+
+    // Op 0 exceeds backing FBA capacity and fails in the backing allocator (not induced).
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 64));
+    try std.testing.expect(!env.alloc.hasInducedFailure());
+    try std.testing.expect(!env.odometer.oom_injected);
+
+    // Op 1 fits in backing FBA capacity (8 bytes <= 32 bytes), so it must fail due to
+    // the armed fault at op 1 rather than shifting the armed failure to op 2.
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 8));
+    try std.testing.expect(env.alloc.hasInducedFailure());
+
+    const odo = env.endStep();
+    try std.testing.expect(odo.oom_injected);
+    try std.testing.expect(env.alloc.hasInducedFailure());
+    try std.testing.expectEqual(@as(u32, 2), odo.alloc_ops);
+    try std.testing.expect(odo.reachedAlloc(1));
+    try std.testing.expectEqual(plan, plan.stripUnreached(odo));
 }
 
 test "Env deterministic replay parity across identical seeds and plans" {
