@@ -1,6 +1,7 @@
 .{
     .name = .sinebar,
     .version = "0.0.0",
+    .fingerprint = 0xcc53d0ff51c6d35f,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
