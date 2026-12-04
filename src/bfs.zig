@@ -164,6 +164,10 @@ fn applyModelStep(comptime Model: type, state_ptr: *Model.State, action: anytype
 /// declared terminal states (`isTerminal`), livelock stutter-step and non-progressing
 /// cycle detection (`progressMetric` + `max_stutter_steps`), and unambiguous
 /// `.completed` vs. `.budget_exhausted` reporting.
+///
+/// Terminal states are always kept distinct from non-terminal states during visited
+/// deduplication (even if a custom `canonicalView()` projects them to the same value)
+/// and never participate in same-progress livelock cycles.
 pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     comptime {
         if (!@hasDecl(Model, "State")) {
@@ -184,19 +188,21 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     const VisitedKey = struct {
         state: State,
         stutter_run: u32,
+        is_terminal: bool,
     };
 
     const VisitedKeyContext = struct {
         pub fn hash(self: @This(), key: VisitedKey) u32 {
             _ = self;
             const base_h = StateContext.hash(.{}, key.state);
-            if (key.stutter_run == 0) return base_h;
-            return base_h ^ (key.stutter_run *% 0x9e37_79b1);
+            if (key.stutter_run == 0 and !key.is_terminal) return base_h;
+            const term_mix: u32 = if (key.is_terminal) 0x85eb_ca6b else 0;
+            return base_h ^ (key.stutter_run *% 0x9e37_79b1) ^ term_mix;
         }
 
         pub fn eql(self: @This(), a: VisitedKey, b: VisitedKey, b_index: usize) bool {
             _ = self;
-            if (a.stutter_run != b.stutter_run) return false;
+            if (a.is_terminal != b.is_terminal or a.stutter_run != b.stutter_run) return false;
             return StateContext.eql(.{}, a.state, b.state, b_index);
         }
     };
@@ -258,14 +264,15 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
         fn appendUniqueSameProgressEdge(
             edges: *std.ArrayList(SameProgressEdge),
+            edge_seen: *std.AutoHashMapUnmanaged(u64, void),
             allocator: std.mem.Allocator,
             from: u32,
             to: u32,
             action: Action,
         ) error{OutOfMemory}!void {
-            for (edges.items) |e| {
-                if (e.from == from and e.to == to) return;
-            }
+            const pair_key: u64 = (@as(u64, from) << 32) | @as(u64, to);
+            const gop = try edge_seen.getOrPut(allocator, pair_key);
+            if (gop.found_existing) return;
             try edges.append(allocator, .{ .from = from, .to = to, .action = action });
         }
 
@@ -361,7 +368,8 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             else
                 needed_stutter - existing_stutter;
 
-            const out = try allocator.alloc(Step, prefix.len + repeat_steps);
+            const total_len = std.math.add(usize, prefix.len, repeat_steps) catch return error.OutOfMemory;
+            const out = try allocator.alloc(Step, total_len);
             if (prefix.len > 0) {
                 @memcpy(out[0..prefix.len], prefix);
             }
@@ -414,9 +422,13 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             var same_progress_edges: std.ArrayList(SameProgressEdge) = .empty;
             defer same_progress_edges.deinit(allocator);
 
+            var same_progress_edge_seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer same_progress_edge_seen.deinit(allocator);
+
+            const init_is_terminal = isStateTerminal(Model, &init_state);
             try visited.putContext(
                 allocator,
-                .{ .state = init_state, .stutter_run = 0 },
+                .{ .state = init_state, .stutter_run = 0, .is_terminal = init_is_terminal },
                 .{
                     .parent_idx = no_parent,
                     .depth = 0,
@@ -427,7 +439,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 },
                 .{},
             );
-            if (stutter_enabled) {
+            if (stutter_enabled and !init_is_terminal) {
                 try state_first_node.putContext(allocator, init_state, 0, .{});
             }
 
@@ -490,7 +502,8 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         };
                     }
 
-                    if (stutter_enabled and same_progress) {
+                    const next_is_terminal = isStateTerminal(Model, &next_state);
+                    if (stutter_enabled and same_progress and !next_is_terminal) {
                         if (state_first_node.getIndexContext(next_state, .{})) |existing_state_idx| {
                             const target_state_id: u32 = @intCast(existing_state_idx);
                             if (try findAndUnrollSameProgressCycle(
@@ -515,6 +528,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             }
                             try appendUniqueSameProgressEdge(
                                 &same_progress_edges,
+                                &same_progress_edge_seen,
                                 allocator,
                                 curr_meta.state_id,
                                 target_state_id,
@@ -525,7 +539,8 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
                     const next_key = VisitedKey{
                         .state = next_state,
-                        .stutter_run = if (stutter_enabled) next_stutter else 0,
+                        .stutter_run = if (stutter_enabled and !next_is_terminal) next_stutter else 0,
+                        .is_terminal = next_is_terminal,
                     };
 
                     if (visited.getIndexContext(next_key, .{})) |_| {
@@ -544,7 +559,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
                     const new_idx: u32 = @intCast(visited.count());
                     var next_state_id: u32 = 0;
-                    if (stutter_enabled) {
+                    if (stutter_enabled and !next_is_terminal) {
                         const gop = try state_first_node.getOrPutContext(allocator, next_state, .{});
                         if (!gop.found_existing) {
                             gop.value_ptr.* = new_idx;
@@ -553,6 +568,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         if (same_progress and !gop.found_existing) {
                             try appendUniqueSameProgressEdge(
                                 &same_progress_edges,
+                                &same_progress_edge_seen,
                                 allocator,
                                 curr_meta.state_id,
                                 next_state_id,
@@ -632,13 +648,15 @@ pub fn replayTrace(
                 .final_state = state,
             };
         }
-        if (!applyModelStep(Model, &state, step.action)) {
+        var next_state = state;
+        if (!applyModelStep(Model, &next_state, step.action)) {
             return .{
                 .status = .rejected_step,
                 .failed_step_index = idx,
                 .final_state = state,
             };
         }
+        state = next_state;
 
         if (checkStateInvariants(Model, &state)) |inv_name| {
             return .{

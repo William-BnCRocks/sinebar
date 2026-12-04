@@ -151,6 +151,74 @@ fn hashSchemaU64(hasher: *std.hash.Wyhash, val: u64) void {
     hasher.update(&buf);
 }
 
+fn hashSchemaSentinelInto(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
+    if (T == usize) {
+        hashSchemaU64(hasher, @intCast(value));
+        return;
+    }
+    if (T == isize) {
+        const s64: i64 = @intCast(value);
+        hashSchemaU64(hasher, @bitCast(s64));
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .void => hasher.update(&[_]u8{0}),
+        .bool => hasher.update(&[_]u8{@intFromBool(value)}),
+        .int => |info| {
+            if (info.bits == 0) {
+                hasher.update(&[_]u8{0});
+                return;
+            }
+            const UnsignedRaw = @Int(.unsigned, info.bits);
+            const raw: UnsignedRaw = @bitCast(value);
+            const byte_count = comptime (info.bits + 7) / 8;
+            const Padded = @Int(.unsigned, byte_count * 8);
+            var buf: [byte_count]u8 = undefined;
+            std.mem.writeInt(Padded, &buf, @intCast(raw), .little);
+            hasher.update(&buf);
+        },
+        .float => |info| {
+            const IntBits = @Int(.unsigned, info.bits);
+            const raw: IntBits = @bitCast(value);
+            hashSchemaSentinelInto(hasher, IntBits, raw);
+        },
+        .optional => |opt| {
+            if (value) |payload| {
+                hasher.update(&[_]u8{1});
+                hashSchemaSentinelInto(hasher, opt.child, payload);
+            } else {
+                hasher.update(&[_]u8{0});
+            }
+        },
+        .array => |arr| {
+            for (value) |elem| {
+                hashSchemaSentinelInto(hasher, arr.child, elem);
+            }
+        },
+        .@"enum" => |en| {
+            // Hash the raw enum tag without invoking any canonicalView() hook.
+            const tag_int: en.tag_type = @backingInt(value);
+            hashSchemaSentinelInto(hasher, en.tag_type, tag_int);
+        },
+        .@"struct" => |st| {
+            inline for (st.field_names, st.field_types) |fname, FieldT| {
+                hashSchemaSentinelInto(hasher, FieldT, @field(value, fname));
+            }
+        },
+        .@"union" => |un| {
+            const Tag = un.tag_type.?;
+            const active_tag: Tag = value;
+            hashSchemaSentinelInto(hasher, Tag, active_tag);
+            switch (value) {
+                inline else => |payload| {
+                    hashSchemaSentinelInto(hasher, @TypeOf(payload), payload);
+                },
+            }
+        },
+        else => unreachable,
+    }
+}
+
 fn hashSchemaInto(hasher: *std.hash.Wyhash, comptime T: type) void {
     if (T == usize) {
         hasher.update("usize");
@@ -182,7 +250,7 @@ fn hashSchemaInto(hasher: *std.hash.Wyhash, comptime T: type) void {
             if (arr.sentinel_ptr) |s_ptr| {
                 hasher.update(&[_]u8{1});
                 const sentinel_val: *const arr.child = @ptrCast(@alignCast(s_ptr));
-                hash.hashValue(hasher, sentinel_val.*);
+                hashSchemaSentinelInto(hasher, arr.child, sentinel_val.*);
             } else {
                 hasher.update(&[_]u8{0});
             }
@@ -1037,6 +1105,15 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     const NonSentinel = [2]u8;
     try std.testing.expect(actionSchemaHash(SentinelA) != actionSchemaHash(SentinelB));
     try std.testing.expect(actionSchemaHash(SentinelA) != actionSchemaHash(NonSentinel));
+
+    const CollapsingEnum = enum(u8) {
+        a = 0,
+        b = 1,
+        pub fn canonicalView(_: @This()) u8 {
+            return 0;
+        }
+    };
+    try std.testing.expect(actionSchemaHash([1:CollapsingEnum.a]CollapsingEnum) != actionSchemaHash([1:CollapsingEnum.b]CollapsingEnum));
 
     const sent_steps = [_]TraceStep(SentinelA){
         .{ .action = .{ 'o', 'k' } },

@@ -323,7 +323,12 @@ fn hashValueInto(
                     hasher.update(slice);
                 } else {
                     for (slice) |*elem| {
-                        hashValueInto(hasher, ptr.child, elem, true);
+                        if (comptime @TypeOf(elem) == *const ptr.child or @TypeOf(elem) == *ptr.child) {
+                            hashValueInto(hasher, ptr.child, elem, true);
+                        } else {
+                            const aligned: ptr.child = elem.*;
+                            hashValueInto(hasher, ptr.child, &aligned, true);
+                        }
                     }
                 }
             },
@@ -355,7 +360,13 @@ fn hashValueInto(
             hashValueInto(hasher, Tag, &active_tag, in_canonical_view);
             switch (value_ptr.*) {
                 inline else => |*payload| {
-                    hashValueInto(hasher, @TypeOf(payload.*), payload, in_canonical_view);
+                    const PayloadT = @TypeOf(payload.*);
+                    if (comptime @TypeOf(payload) == *const PayloadT or @TypeOf(payload) == *PayloadT) {
+                        hashValueInto(hasher, PayloadT, payload, in_canonical_view);
+                    } else {
+                        const aligned: PayloadT = payload.*;
+                        hashValueInto(hasher, PayloadT, &aligned, in_canonical_view);
+                    }
                 },
             }
         },
@@ -444,7 +455,13 @@ fn canonicalEqlImpl(
                     return std.mem.eql(u8, sa, sb);
                 }
                 for (sa, sb) |*ea, *eb| {
-                    if (!canonicalEqlImpl(ptr.child, ea, eb, true)) return false;
+                    if (comptime @TypeOf(ea) == *const ptr.child or @TypeOf(ea) == *ptr.child) {
+                        if (!canonicalEqlImpl(ptr.child, ea, eb, true)) return false;
+                    } else {
+                        const va: ptr.child = ea.*;
+                        const vb: ptr.child = eb.*;
+                        if (!canonicalEqlImpl(ptr.child, &va, &vb, true)) return false;
+                    }
                 }
                 return true;
             },
@@ -483,8 +500,15 @@ fn canonicalEqlImpl(
             if (@backingInt(tag_a) != @backingInt(tag_b)) return false;
             return switch (a_ptr.*) {
                 inline else => |*pa, active_tag| {
+                    const PayloadT = @TypeOf(pa.*);
                     const pb = &@field(b_ptr, @tagName(active_tag));
-                    return canonicalEqlImpl(@TypeOf(pa.*), pa, pb, in_canonical_view);
+                    if (comptime (@TypeOf(pa) == *const PayloadT or @TypeOf(pa) == *PayloadT) and (@TypeOf(pb) == *const PayloadT or @TypeOf(pb) == *PayloadT)) {
+                        return canonicalEqlImpl(PayloadT, pa, pb, in_canonical_view);
+                    } else {
+                        const va: PayloadT = pa.*;
+                        const vb: PayloadT = pb.*;
+                        return canonicalEqlImpl(PayloadT, &va, &vb, in_canonical_view);
+                    }
                 },
             };
         },
@@ -603,6 +627,33 @@ test "canonicalHash and canonicalEql deterministic value hashing and canonicalVi
     try std.testing.expectEqual(canonicalHash(ua1), canonicalHash(ua2));
     try std.testing.expect(canonicalEql(ua1, ua2));
     try std.testing.expect(!canonicalEql(ua1, ua3));
+
+    // Under-aligned union payloads and under-aligned canonicalView slices must compile and compare cleanly
+    const UnderAlignedUnion = union(enum) {
+        word: u32 align(1),
+        none,
+    };
+    try std.testing.expect(isCanonicalType(UnderAlignedUnion));
+    const uu1 = UnderAlignedUnion{ .word = 42 };
+    const uu2 = UnderAlignedUnion{ .word = 42 };
+    const uu3 = UnderAlignedUnion{ .word = 43 };
+    try std.testing.expectEqual(canonicalHash(uu1), canonicalHash(uu2));
+    try std.testing.expect(canonicalEql(uu1, uu2));
+    try std.testing.expect(!canonicalEql(uu1, uu3));
+
+    const UnderAlignedSliceView = struct {
+        raw: [8]u8 = @splat(0),
+        pub fn canonicalView(self: *const @This()) []align(1) const u32 {
+            return std.mem.bytesAsSlice(u32, self.raw[0..]);
+        }
+    };
+    try std.testing.expect(isCanonicalType(UnderAlignedSliceView));
+    const us1 = UnderAlignedSliceView{ .raw = .{ 1, 0, 0, 0, 2, 0, 0, 0 } };
+    const us2 = UnderAlignedSliceView{ .raw = .{ 1, 0, 0, 0, 2, 0, 0, 0 } };
+    const us3 = UnderAlignedSliceView{ .raw = .{ 1, 0, 0, 0, 3, 0, 0, 0 } };
+    try std.testing.expectEqual(canonicalHash(us1), canonicalHash(us2));
+    try std.testing.expect(canonicalEql(us1, us2));
+    try std.testing.expect(!canonicalEql(us1, us3));
 }
 
 test "isCanonicalType rejects raw pointers, unnormalized or volatile slices, cycles, and non-runtime hooks" {
