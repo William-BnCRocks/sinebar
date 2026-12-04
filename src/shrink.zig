@@ -18,6 +18,16 @@ pub const FailureKind = enum(u8) {
     custom = 10,
 };
 
+/// Origin of a verification failure, preventing model-side and SUT-side
+/// failures that share an invariant name from collapsing into the same
+/// `FailureSignature` during shrinking.
+pub const FailureOrigin = enum(u8) {
+    unspecified = 0,
+    model = 1,
+    sut = 2,
+    runner = 3,
+};
+
 /// Signature identifying a specific failure mode.
 ///
 /// Shrinking accepts a reduced candidate trace only when its resulting
@@ -26,12 +36,16 @@ pub const FailureKind = enum(u8) {
 /// failure.
 pub const FailureSignature = struct {
     failure_kind: FailureKind,
+    origin: FailureOrigin = .unspecified,
+    oom_injected: bool = false,
     failed_invariant_id: []const u8 = "",
     error_code: []const u8 = "",
     expected_error_code: []const u8 = "",
 
     pub fn eql(a: FailureSignature, b: FailureSignature) bool {
         return a.failure_kind == b.failure_kind and
+            a.origin == b.origin and
+            a.oom_injected == b.oom_injected and
             std.mem.eql(u8, a.failed_invariant_id, b.failed_invariant_id) and
             std.mem.eql(u8, a.error_code, b.error_code) and
             std.mem.eql(u8, a.expected_error_code, b.expected_error_code);
@@ -57,6 +71,8 @@ pub const FailureSignature = struct {
 
         return .{
             .failure_kind = self.failure_kind,
+            .origin = self.origin,
+            .oom_injected = self.oom_injected,
             .failed_invariant_id = inv,
             .error_code = err_code,
             .expected_error_code = exp_code,

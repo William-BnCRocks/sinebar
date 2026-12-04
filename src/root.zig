@@ -38,6 +38,7 @@ pub const BfsResult = bfs.BfsResult;
 pub const replayTrace = bfs.replayTrace;
 
 pub const FailureKind = shrink.FailureKind;
+pub const FailureOrigin = shrink.FailureOrigin;
 pub const FailureSignature = shrink.FailureSignature;
 pub const ShrinkConfig = shrink.ShrinkConfig;
 pub const ShrinkResult = shrink.ShrinkResult;

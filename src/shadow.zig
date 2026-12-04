@@ -5,6 +5,7 @@ const trace = @import("trace.zig");
 const shrink = @import("shrink.zig");
 
 pub const FailureKind = shrink.FailureKind;
+pub const FailureOrigin = shrink.FailureOrigin;
 pub const FailureSignature = shrink.FailureSignature;
 
 /// Configuration for `ShadowRunner` executions.
@@ -91,7 +92,9 @@ fn checkModelInvariants(comptime Model: type, comptime StateT: type, state_ptr: 
         @compileError("shadow: Model must be a struct container: " ++ @typeName(Model));
     }
     inline for (model_info.@"struct".decl_names) |decl_name| {
-        if (comptime std.mem.startsWith(u8, decl_name, "inv_")) {
+        if (comptime std.mem.startsWith(u8, decl_name, "inv_") and
+            @typeInfo(@TypeOf(@field(Model, decl_name))) == .@"fn")
+        {
             const ok = callStatePredicate(bool, Model, StateT, decl_name, state_ptr);
             if (!ok) return decl_name;
         }
@@ -103,9 +106,25 @@ fn checkModelInvariants(comptime Model: type, comptime StateT: type, state_ptr: 
 }
 
 fn checkSutInvariants(comptime Sut: type, sut_ptr: *const Sut) ?[]const u8 {
-    const sut_info = @typeInfo(Sut);
-    if (sut_info != .@"struct") return null;
-    if (@hasDecl(Sut, "checkInvariants")) {
+    const decl_names: []const []const u8 = switch (@typeInfo(Sut)) {
+        .@"struct" => |info| info.decl_names,
+        .@"union" => |info| info.decl_names,
+        .@"enum" => |info| info.decl_names,
+        .@"opaque" => |info| info.decl_names,
+        else => &.{},
+    };
+    inline for (decl_names) |decl_name| {
+        if (comptime std.mem.startsWith(u8, decl_name, "inv_") and
+            @typeInfo(@TypeOf(@field(Sut, decl_name))) == .@"fn")
+        {
+            const ok = callStatePredicate(bool, Sut, Sut, decl_name, sut_ptr);
+            if (!ok) return decl_name;
+        }
+    }
+    if (comptime switch (@typeInfo(Sut)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(Sut, "checkInvariants"),
+        else => false,
+    }) {
         return callStatePredicate(?[]const u8, Sut, Sut, "checkInvariants", sut_ptr);
     }
     return null;
@@ -373,6 +392,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .initial_state_failure = true,
                         .signature = .{
                             .failure_kind = .startup_error,
+                            .origin = .sut,
+                            .oom_injected = false,
                             .error_code = @errorName(err),
                         },
                     },
@@ -400,6 +421,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .initial_state_failure = true,
                             .signature = .{
                                 .failure_kind = .state_mismatch,
+                                .origin = .sut,
+                                .oom_injected = false,
                                 .failed_invariant_id = projectionMismatchId(Model, StateT, &model, &init_proj),
                             },
                         },
@@ -416,6 +439,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .initial_state_failure = true,
                             .signature = .{
                                 .failure_kind = .invariant_violation,
+                                .origin = .model,
+                                .oom_injected = false,
                                 .failed_invariant_id = inv_name,
                             },
                         },
@@ -432,6 +457,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .initial_state_failure = true,
                             .signature = .{
                                 .failure_kind = .invariant_violation,
+                                .origin = .sut,
+                                .oom_injected = false,
                                 .failed_invariant_id = inv_name,
                             },
                         },
@@ -476,6 +503,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .oom_injected = true,
                                 .signature = .{
                                     .failure_kind = .oom_corruption,
+                                    .origin = .sut,
+                                    .oom_injected = true,
                                     .failed_invariant_id = "oom_allocation_leak",
                                     .error_code = "OutOfMemory",
                                 },
@@ -497,6 +526,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .oom_injected = true,
                                 .signature = .{
                                     .failure_kind = .oom_corruption,
+                                    .origin = .sut,
+                                    .oom_injected = true,
                                     .failed_invariant_id = projectionMismatchId(Model, StateT, &model, &projected),
                                     .error_code = "OutOfMemory",
                                 },
@@ -514,6 +545,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .oom_injected = true,
                                 .signature = .{
                                     .failure_kind = .oom_corruption,
+                                    .origin = .model,
+                                    .oom_injected = true,
                                     .failed_invariant_id = inv_name,
                                     .error_code = "OutOfMemory",
                                 },
@@ -531,6 +564,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .oom_injected = true,
                                 .signature = .{
                                     .failure_kind = .oom_corruption,
+                                    .origin = .sut,
+                                    .oom_injected = true,
                                     .failed_invariant_id = inv_name,
                                     .error_code = "OutOfMemory",
                                 },
@@ -563,6 +598,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .oom_injected = odo.oom_injected,
                             .signature = .{
                                 .failure_kind = .unexpected_sut_error,
+                                .origin = .sut,
+                                .oom_injected = odo.oom_injected,
                                 .error_code = sut_err.?,
                             },
                         },
@@ -579,6 +616,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .oom_injected = odo.oom_injected,
                             .signature = .{
                                 .failure_kind = .missing_expected_error,
+                                .origin = .sut,
+                                .oom_injected = odo.oom_injected,
                                 .expected_error_code = model_err.?,
                                 .error_code = model_err.?,
                             },
@@ -597,6 +636,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .oom_injected = odo.oom_injected,
                                 .signature = .{
                                     .failure_kind = .error_mismatch,
+                                    .origin = .sut,
+                                    .oom_injected = odo.oom_injected,
                                     .error_code = sut_err.?,
                                     .expected_error_code = model_err.?,
                                 },
@@ -618,6 +659,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .oom_injected = odo.oom_injected,
                             .signature = .{
                                 .failure_kind = .state_mismatch,
+                                .origin = .sut,
+                                .oom_injected = odo.oom_injected,
                                 .failed_invariant_id = projectionMismatchId(Model, StateT, &model, &projected),
                             },
                         },
@@ -635,6 +678,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .oom_injected = odo.oom_injected,
                             .signature = .{
                                 .failure_kind = .invariant_violation,
+                                .origin = .model,
+                                .oom_injected = odo.oom_injected,
                                 .failed_invariant_id = inv_name,
                             },
                         },
@@ -651,6 +696,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .oom_injected = odo.oom_injected,
                             .signature = .{
                                 .failure_kind = .invariant_violation,
+                                .origin = .sut,
+                                .oom_injected = odo.oom_injected,
                                 .failed_invariant_id = inv_name,
                             },
                         },
@@ -671,9 +718,11 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .expected_rejections = expected_rejections,
                     .failure = .{
                         .step_index = if (steps.len > 0) steps.len - 1 else 0,
-                        .oom_injected = oom_injections > 0,
+                        .oom_injected = false,
                         .signature = .{
-                            .failure_kind = if (oom_injections > 0) .oom_corruption else .state_mismatch,
+                            .failure_kind = .invariant_violation,
+                            .origin = .sut,
+                            .oom_injected = false,
                             .failed_invariant_id = "allocation_leak_on_deinit",
                         },
                     },
@@ -1202,4 +1251,145 @@ test "self-dogfood: std.testing.fuzz verifies SBTR encodeTrace/decodeTrace round
             &.{ 12, 0, 0, 0, 0xff, 0x80, 0x7f, 0x00, 0x03, 0x09, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60 },
         },
     });
+}
+
+test "ShadowRunner preserves oom_injected and model/SUT origin in FailureSignature, discovers SUT inv_*, and isolates deinit leaks" {
+    const Action = union(enum) {
+        trigger_model_inv,
+        trigger_sut_inv,
+        recovered_oom,
+        oom_or_plain_error,
+        leak_on_deinit,
+    };
+
+    const Model = struct {
+        pub const State = struct {
+            model_broken: bool = false,
+            sut_broken: bool = false,
+            leaked: bool = false,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, a: Action) void {
+            switch (a) {
+                .trigger_model_inv => s.model_broken = true,
+                .trigger_sut_inv => s.sut_broken = true,
+                .recovered_oom, .oom_or_plain_error => {},
+                .leak_on_deinit => s.leaked = true,
+            }
+        }
+        pub fn inv_shared(s: *const State) bool {
+            return !s.model_broken;
+        }
+    };
+
+    const Sut = struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        model_broken: bool = false,
+        sut_broken: bool = false,
+        leaked: bool = false,
+        leaked_ptr: ?*u64 = null,
+
+        pub fn init(allocator: std.mem.Allocator) Self {
+            return .{ .allocator = allocator };
+        }
+        pub fn deinit(_: *Self) void {
+            // Intentionally does not free `leaked_ptr` to exercise post-deinit leak detection.
+        }
+        pub fn step(self: *Self, _: *env.Env, a: Action) error{Boom}!void {
+            switch (a) {
+                .trigger_model_inv => self.model_broken = true,
+                .trigger_sut_inv => self.sut_broken = true,
+                .recovered_oom => {
+                    if (self.allocator.create(u32)) |tmp| {
+                        self.allocator.destroy(tmp);
+                    } else |_| {}
+                },
+                .oom_or_plain_error => {
+                    // Attempts an allocation (triggering OOM when armed) and returns Boom either way.
+                    if (self.allocator.create(u32)) |tmp| {
+                        self.allocator.destroy(tmp);
+                    } else |_| {}
+                    return error.Boom;
+                },
+                .leak_on_deinit => {
+                    self.leaked = true;
+                    if (self.leaked_ptr == null) {
+                        self.leaked_ptr = self.allocator.create(u64) catch null;
+                    }
+                },
+            }
+        }
+        pub fn projectToModel(self: *const Self) Model.State {
+            return .{
+                .model_broken = self.model_broken,
+                .sut_broken = self.sut_broken,
+                .leaked = self.leaked,
+            };
+        }
+        // Non-function inv_* constant must be ignored by inv_* predicate discovery.
+        pub const inv_ignored_const: u32 = 42;
+
+        pub fn inv_shared(self: *const Self) bool {
+            return !self.sut_broken;
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+
+    // 1. SUT-side inv_* is discovered and distinguished from identically-named Model inv_* via origin.
+    const model_res = Runner.runTrace(&.{.{ .action = .trigger_model_inv }}, .{});
+    const sut_res = Runner.runTrace(&.{.{ .action = .trigger_sut_inv }}, .{});
+    try std.testing.expect(!model_res.passed);
+    try std.testing.expect(!sut_res.passed);
+    const model_sig = model_res.signature().?;
+    const sut_sig = sut_res.signature().?;
+    try std.testing.expectEqual(FailureOrigin.model, model_sig.origin);
+    try std.testing.expectEqual(FailureOrigin.sut, sut_sig.origin);
+    try std.testing.expectEqualStrings("inv_shared", model_sig.failed_invariant_id);
+    try std.testing.expectEqualStrings("inv_shared", sut_sig.failed_invariant_id);
+    try std.testing.expect(!model_sig.eql(sut_sig));
+
+    // 2. Shrinking locks on oom_injected so Pass 4 cannot strip the OOM fault plan
+    //    when a non-OOM run produces the same error name.
+    const oom_steps = [_]Runner.Step{
+        .{ .fault_plan = env.StepFaultPlan.withOom(0), .action = .oom_or_plain_error },
+    };
+    const oom_res = Runner.runTrace(&oom_steps, .{});
+    try std.testing.expect(!oom_res.passed);
+    const oom_sig = oom_res.signature().?;
+    try std.testing.expect(oom_sig.oom_injected);
+    try std.testing.expectEqual(FailureKind.unexpected_sut_error, oom_sig.failure_kind);
+
+    var shrunk_oom = try Runner.shrinkFailure(std.testing.allocator, &oom_steps, oom_sig, .{}, .{});
+    defer shrunk_oom.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), shrunk_oom.shrunk_len);
+    try std.testing.expectEqual(@as(u16, 0), shrunk_oom.steps[0].fault_plan.oom_on_nth_alloc);
+    try std.testing.expect(shrunk_oom.signature.oom_injected);
+
+    // 3. Earlier cleanly recovered OOM does not mislabel an unrelated post-deinit leak,
+    //    allowing shrinking to drop the irrelevant OOM step.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const leak_steps = [_]Runner.Step{
+        .{ .fault_plan = env.StepFaultPlan.withOom(0), .action = .recovered_oom },
+        .{ .action = .leak_on_deinit },
+    };
+    const leak_cfg: ShadowConfig = .{ .backing_allocator = arena.allocator() };
+    const leak_res = Runner.runTrace(&leak_steps, leak_cfg);
+    try std.testing.expect(!leak_res.passed);
+    try std.testing.expectEqual(@as(usize, 1), leak_res.oom_injections);
+    try std.testing.expect(!leak_res.failure.?.oom_injected);
+    const leak_sig = leak_res.signature().?;
+    try std.testing.expectEqual(FailureKind.invariant_violation, leak_sig.failure_kind);
+    try std.testing.expectEqual(FailureOrigin.sut, leak_sig.origin);
+    try std.testing.expect(!leak_sig.oom_injected);
+    try std.testing.expectEqualStrings("allocation_leak_on_deinit", leak_sig.failed_invariant_id);
+
+    var shrunk_leak = try Runner.shrinkFailure(std.testing.allocator, &leak_steps, leak_sig, leak_cfg, .{});
+    defer shrunk_leak.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), shrunk_leak.shrunk_len);
+    try std.testing.expectEqual(Action.leak_on_deinit, shrunk_leak.steps[0].action);
 }
