@@ -7,7 +7,7 @@ Instead of chasing flaky bugs across wall-clock timers, random seeds, and `Relea
 ## What It Gives You
 
 * **Zero Runtime Overhead:** Add Sinebar as a lazy, test-only dependency and run your test suite across `Debug`, `ReleaseSafe`, and `ReleaseFast` from one build step. Release builds never link it, and offline builds that skip verification never fetch it.
-* **Controlled Fault Injection *(planned)*:** Drive clock jumps, allocation failures, partial stream reads, and disk errors from a single deterministic environment.
+* **Controlled Fault Injection:** Drive monotonic and wall-clock jumps, step-scoped allocation failures, partial stream reads, disk errors, and hostile float, integer, and UTF-8 inputs from a single deterministic environment.
 * **Exhaustive State Exploration *(planned)*:** Check invariants across reachable states, catch deadlocks and spin loops, and stop cleanly when a search budget is reached.
 * **Reproducible Shrinking *(planned)*:** Save failing runs to replayable trace files, shrink long failures without losing the original bug, and emit standalone `.zig` regression tests.
 * **Cross-Binary Differential Testing *(planned)*:** Compare outputs across build modes or external oracle binaries to catch panics, hangs, and silent mismatches.

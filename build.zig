@@ -201,8 +201,21 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
+    const example_alloc_mod = b.createModule(.{
+        .root_source_file = b.path("examples/alloc_store.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+    });
+    const example_alloc_tests = b.addTest(.{
+        .name = "example-alloc-store",
+        .root_module = example_alloc_mod,
+    });
+    const run_example_alloc_tests = b.addRunArtifact(example_alloc_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_example_alloc_tests.step);
 
     const audit_step = b.step("audit", "Run Debug, ReleaseSafe, and ReleaseFast verification matrix");
     addAuditMatrix(b, audit_step, .{
@@ -210,6 +223,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .profile = profile,
-        .fmt_paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") },
+        .fmt_paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("examples") },
+    });
+    addAuditMatrix(b, audit_step, .{
+        .name = "example-alloc-store-audit",
+        .root_source_file = b.path("examples/alloc_store.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        .profile = profile,
     });
 }
