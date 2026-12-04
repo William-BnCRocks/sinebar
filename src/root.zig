@@ -6,11 +6,44 @@ pub const sbtr_format_version: u16 = 1;
 pub const sbpp_magic: [4]u8 = "SBPP".*;
 pub const sbpp_protocol_version: u16 = 1;
 
+pub const AuditProfile = enum {
+    smoke,
+    deep,
+
+    pub fn defaultIterationBudget(self: AuditProfile) usize {
+        return switch (self) {
+            .smoke => 256,
+            .deep => 4096,
+        };
+    }
+};
+
+/// Resolves the active `AuditProfile` injected by `addAuditMatrix` into the
+/// `"sinebar_audit_options"` module, defaulting to `.smoke`.
+pub fn activeAuditProfile() AuditProfile {
+    const opts = @import("sinebar_audit_options");
+    return switch (opts.audit_profile) {
+        .smoke => .smoke,
+        .deep => .deep,
+    };
+}
+
 test "protocol constants" {
     try std.testing.expectEqualSlices(u8, "SBTR", &sbtr_magic);
     try std.testing.expectEqual(@as(u16, 1), sbtr_format_version);
     try std.testing.expectEqualSlices(u8, "SBPP", &sbpp_magic);
     try std.testing.expectEqual(@as(u16, 1), sbpp_protocol_version);
+}
+
+test "audit profile propagation and budgets" {
+    const profile = activeAuditProfile();
+    try std.testing.expect(profile == .smoke or profile == .deep);
+    try std.testing.expectEqual(@as(usize, 256), AuditProfile.smoke.defaultIterationBudget());
+    try std.testing.expectEqual(@as(usize, 4096), AuditProfile.deep.defaultIterationBudget());
+    try std.testing.expectEqual(
+        @as(usize, if (profile == .deep) 4096 else 256),
+        profile.defaultIterationBudget(),
+    );
 }
 
 test {
