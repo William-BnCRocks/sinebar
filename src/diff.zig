@@ -1,0 +1,1508 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const hash = @import("hash.zig");
+const trace = @import("trace.zig");
+const shrink = @import("shrink.zig");
+
+pub const sbpp_magic: [4]u8 = "SBPP".*;
+pub const sbpp_protocol_version: u16 = 1;
+pub const max_frame_payload_bytes: u32 = 4 * 1024 * 1024;
+pub const frame_header_bytes: usize = 5;
+pub const hello_payload_bytes: usize = 14;
+pub const ack_start_payload_bytes: usize = 4;
+pub const step_result_payload_bytes: usize = 13;
+
+/// Comparison tolerance for `DifferentialOracle` and `valuesMatch`.
+pub const Tolerance = union(enum) {
+    /// Exact bit-pattern equality for floats and canonical equality for all
+    /// other types.
+    bit_exact,
+    /// Unit-in-the-last-place (ULP) bound for IEEE-754 `f32`/`f64` values,
+    /// with canonical equality for all non-float fields.
+    ulp: struct {
+        max_ulps: u64 = 1,
+        allow_nan_equal: bool = true,
+        signed_zero_equal: bool = true,
+    },
+};
+
+fn orderedFloatBits32(v: f32) u32 {
+    const bits: u32 = @bitCast(v);
+    if ((bits & 0x8000_0000) != 0) {
+        return 0x8000_0000 - (bits & 0x7fff_ffff);
+    }
+    return 0x8000_0000 + bits;
+}
+
+fn orderedFloatBits64(v: f64) u64 {
+    const bits: u64 = @bitCast(v);
+    if ((bits & 0x8000_0000_0000_0000) != 0) {
+        return 0x8000_0000_0000_0000 - (bits & 0x7fff_ffff_ffff_ffff);
+    }
+    return 0x8000_0000_0000_0000 + bits;
+}
+
+/// Returns the IEEE-754 ULP distance between `a` and `b`, or `null` if either
+/// value is `NaN`, if one is infinite and the other is finite, or if they are
+/// opposite-signed infinities. `-0.0` and `+0.0` have distance `0`.
+pub fn ulpDistanceF32(a: f32, b: f32) ?u32 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return null;
+    if (std.math.isInf(a) or std.math.isInf(b)) {
+        if (a == b) return 0;
+        return null;
+    }
+    const oa = orderedFloatBits32(a);
+    const ob = orderedFloatBits32(b);
+    return if (oa >= ob) oa - ob else ob - oa;
+}
+
+/// Returns the IEEE-754 ULP distance between `a` and `b`, or `null` if either
+/// value is `NaN`, if one is infinite and the other is finite, or if they are
+/// opposite-signed infinities. `-0.0` and `+0.0` have distance `0`.
+pub fn ulpDistanceF64(a: f64, b: f64) ?u64 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return null;
+    if (std.math.isInf(a) or std.math.isInf(b)) {
+        if (a == b) return 0;
+        return null;
+    }
+    const oa = orderedFloatBits64(a);
+    const ob = orderedFloatBits64(b);
+    return if (oa >= ob) oa - ob else ob - oa;
+}
+
+fn floatMatchWithUlp(comptime F: type, a: F, b: F, tol: Tolerance, max_ulp_out: *u64) bool {
+    switch (tol) {
+        .bit_exact => {
+            const IntT = @Int(.unsigned, @typeInfo(F).float.bits);
+            return @as(IntT, @bitCast(a)) == @as(IntT, @bitCast(b));
+        },
+        .ulp => |u| {
+            if (std.math.isNan(a) and std.math.isNan(b)) return u.allow_nan_equal;
+            if (std.math.isNan(a) or std.math.isNan(b)) return false;
+            if (a == 0 and b == 0 and !u.signed_zero_equal) {
+                const IntT = @Int(.unsigned, @typeInfo(F).float.bits);
+                return @as(IntT, @bitCast(a)) == @as(IntT, @bitCast(b));
+            }
+            const dist: u64 = switch (F) {
+                f32 => @as(u64, ulpDistanceF32(a, b) orelse return false),
+                f64 => ulpDistanceF64(a, b) orelse return false,
+                else => {
+                    const IntT = @Int(.unsigned, @typeInfo(F).float.bits);
+                    return @as(IntT, @bitCast(a)) == @as(IntT, @bitCast(b));
+                },
+            };
+            if (dist > max_ulp_out.*) max_ulp_out.* = dist;
+            return dist <= u.max_ulps;
+        },
+    }
+}
+
+fn invokeCanonicalViewValue(comptime T: type, ptr: *const T) @typeInfo(@TypeOf(T.canonicalView)).@"fn".return_type.? {
+    const fn_info = @typeInfo(@TypeOf(T.canonicalView)).@"fn";
+    if (fn_info.param_types.len != 1) {
+        @compileError("diff: canonicalView on " ++ @typeName(T) ++ " must take 1 parameter");
+    }
+    const ParamT = fn_info.param_types[0] orelse @compileError("diff: canonicalView must take a concrete parameter");
+    if (ParamT == *const T) return T.canonicalView(ptr);
+    if (ParamT == T) return T.canonicalView(ptr.*);
+    @compileError("diff: canonicalView parameter must be *const " ++ @typeName(T) ++ " or " ++ @typeName(T));
+}
+
+fn valuesMatchTracked(comptime T: type, a: T, b: T, tol: Tolerance, max_ulp_out: *u64) bool {
+    switch (@typeInfo(T)) {
+        .void => return true,
+        .bool, .int => return a == b,
+        .@"enum" => {
+            if (comptime @hasDecl(T, "canonicalView")) {
+                const va = invokeCanonicalViewValue(T, &a);
+                const vb = invokeCanonicalViewValue(T, &b);
+                return valuesMatchTracked(@TypeOf(va), va, vb, tol, max_ulp_out);
+            }
+            return a == b;
+        },
+        .float => return floatMatchWithUlp(T, a, b, tol, max_ulp_out),
+        .optional => |opt| {
+            if (a == null and b == null) return true;
+            if (a == null or b == null) return false;
+            return valuesMatchTracked(opt.child, a.?, b.?, tol, max_ulp_out);
+        },
+        .array => |arr| {
+            for (0..arr.len) |i| {
+                if (!valuesMatchTracked(arr.child, a[i], b[i], tol, max_ulp_out)) return false;
+            }
+            return true;
+        },
+        .pointer => |ptr| {
+            if (ptr.size == .slice) {
+                if (a.len != b.len) return false;
+                for (a, b) |ea, eb| {
+                    if (!valuesMatchTracked(ptr.child, ea, eb, tol, max_ulp_out)) return false;
+                }
+                return true;
+            }
+            @compileError("diff: unsupported non-slice pointer type: " ++ @typeName(T));
+        },
+        .@"struct" => |st| {
+            if (comptime @hasDecl(T, "canonicalView")) {
+                const va = invokeCanonicalViewValue(T, &a);
+                const vb = invokeCanonicalViewValue(T, &b);
+                return valuesMatchTracked(@TypeOf(va), va, vb, tol, max_ulp_out);
+            }
+            inline for (st.field_names, st.field_types) |fname, FieldT| {
+                const fa: FieldT = @field(a, fname);
+                const fb: FieldT = @field(b, fname);
+                if (!valuesMatchTracked(FieldT, fa, fb, tol, max_ulp_out)) return false;
+            }
+            return true;
+        },
+        .@"union" => |un| {
+            if (comptime @hasDecl(T, "canonicalView")) {
+                const va = invokeCanonicalViewValue(T, &a);
+                const vb = invokeCanonicalViewValue(T, &b);
+                return valuesMatchTracked(@TypeOf(va), va, vb, tol, max_ulp_out);
+            }
+            if (un.tag_type == null) {
+                @compileError("diff: untagged union is not supported: " ++ @typeName(T));
+            }
+            const tag_a = std.meta.activeTag(a);
+            const tag_b = std.meta.activeTag(b);
+            if (tag_a != tag_b) return false;
+            inline for (un.field_names, un.field_types) |fname, FieldT| {
+                if (tag_a == @field(un.tag_type.?, fname)) {
+                    const pa: FieldT = @field(a, fname);
+                    const pb: FieldT = @field(b, fname);
+                    return valuesMatchTracked(FieldT, pa, pb, tol, max_ulp_out);
+                }
+            }
+            return true;
+        },
+        else => @compileError("diff: unsupported type for valuesMatch: " ++ @typeName(T)),
+    }
+}
+
+/// Compares two values `a` and `b` under `tol` (bit-exact or ULP-bounded for
+/// IEEE-754 floats, recursively across structs, arrays, slices, optionals,
+/// tagged unions, and `canonicalView()` hooks).
+pub fn valuesMatch(comptime T: type, a: T, b: T, tol: Tolerance) bool {
+    var observed: u64 = 0;
+    return valuesMatchTracked(T, a, b, tol, &observed);
+}
+
+/// In-process differential oracle comparing a reference implementation against
+/// a candidate implementation over inputs or output slices.
+pub fn DifferentialOracle(comptime Input: type, comptime Output: type) type {
+    return struct {
+        pub const DiffFailure = struct {
+            index: usize,
+            max_ulp_observed: u64 = 0,
+            reference: Output,
+            candidate: Output,
+        };
+
+        pub const CompareResult = struct {
+            passed: bool,
+            compared_count: usize,
+            max_ulp_observed: u64 = 0,
+            failure: ?DiffFailure = null,
+        };
+
+        pub fn compareOne(reference: Output, candidate: Output, tol: Tolerance) bool {
+            return valuesMatch(Output, reference, candidate, tol);
+        }
+
+        pub fn comparePair(
+            input: Input,
+            comptime refFn: fn (Input) Output,
+            comptime candFn: fn (Input) Output,
+            tol: Tolerance,
+        ) bool {
+            return compareOne(refFn(input), candFn(input), tol);
+        }
+
+        pub fn compareBatch(
+            inputs: []const Input,
+            comptime refFn: fn (Input) Output,
+            comptime candFn: fn (Input) Output,
+            tol: Tolerance,
+        ) CompareResult {
+            var max_ulp: u64 = 0;
+            for (inputs, 0..) |input, idx| {
+                const ref_val = refFn(input);
+                const cand_val = candFn(input);
+                var item_ulp: u64 = 0;
+                const ok = valuesMatchTracked(Output, ref_val, cand_val, tol, &item_ulp);
+                if (item_ulp > max_ulp) max_ulp = item_ulp;
+                if (!ok) {
+                    return .{
+                        .passed = false,
+                        .compared_count = idx + 1,
+                        .max_ulp_observed = max_ulp,
+                        .failure = .{
+                            .index = idx,
+                            .max_ulp_observed = item_ulp,
+                            .reference = ref_val,
+                            .candidate = cand_val,
+                        },
+                    };
+                }
+            }
+            return .{
+                .passed = true,
+                .compared_count = inputs.len,
+                .max_ulp_observed = max_ulp,
+            };
+        }
+    };
+}
+
+pub fn SliceCompareResult(comptime Elem: type) type {
+    return struct {
+        passed: bool,
+        compared_count: usize,
+        length_mismatch: bool = false,
+        max_ulp_observed: u64 = 0,
+        mismatch_index: ?usize = null,
+        reference: ?Elem = null,
+        candidate: ?Elem = null,
+    };
+}
+
+/// Element-wise differential comparison over two slices (e.g. pixel buffers or
+/// scanlines), returning the first mismatching index and observed ULP delta.
+pub fn compareSlices(
+    comptime Elem: type,
+    reference: []const Elem,
+    candidate: []const Elem,
+    tol: Tolerance,
+) SliceCompareResult(Elem) {
+    if (reference.len != candidate.len) {
+        return .{
+            .passed = false,
+            .compared_count = @min(reference.len, candidate.len),
+            .length_mismatch = true,
+            .mismatch_index = @min(reference.len, candidate.len),
+        };
+    }
+    var max_ulp: u64 = 0;
+    for (reference, candidate, 0..) |ref_el, cand_el, idx| {
+        var item_ulp: u64 = 0;
+        const ok = valuesMatchTracked(Elem, ref_el, cand_el, tol, &item_ulp);
+        if (item_ulp > max_ulp) max_ulp = item_ulp;
+        if (!ok) {
+            return .{
+                .passed = false,
+                .compared_count = idx + 1,
+                .max_ulp_observed = max_ulp,
+                .mismatch_index = idx,
+                .reference = ref_el,
+                .candidate = cand_el,
+            };
+        }
+    }
+    return .{
+        .passed = true,
+        .compared_count = reference.len,
+        .max_ulp_observed = max_ulp,
+    };
+}
+
+// -----------------------------------------------------------------------------
+// SBPP (sinebar-pipe/1) — Crash-Safe Length-Prefixed Pipe Protocol
+// -----------------------------------------------------------------------------
+
+pub const FrameType = enum(u8) {
+    hello = 1,
+    step = 2,
+    ack_start = 3,
+    step_result = 4,
+};
+
+pub const StepOutcome = enum(u8) {
+    ok = 0,
+    expected_err = 1,
+    invariant_fail = 2,
+};
+
+pub const StepResultPayload = struct {
+    outcome: StepOutcome = .ok,
+    observable_digest: u64 = 0,
+};
+
+pub const StepDigest = struct {
+    outcome: StepOutcome,
+    observable_digest: u64,
+
+    pub fn eql(a: StepDigest, b: StepDigest) bool {
+        return a.outcome == b.outcome and a.observable_digest == b.observable_digest;
+    }
+};
+
+pub const ChildConfig = struct {
+    argv: []const []const u8,
+    startup_timeout_ms: u64 = 5_000,
+    step_timeout_ms: u64 = 5_000,
+};
+
+pub const RunStatus = enum {
+    passed,
+    startup_error,
+    crash,
+    timeout,
+    invariant_fail,
+    protocol_error,
+};
+
+fn crashTermErrorCode(term: ?std.process.Child.Term, fallback: []const u8) []const u8 {
+    if (term) |t| {
+        return switch (t) {
+            .signal => |sig| @tagName(sig),
+            .stopped => |sig| @tagName(sig),
+            .exited => |code| if (code == 0) fallback else "nonzero_exit",
+            .unknown => "unknown_term",
+        };
+    }
+    return fallback;
+}
+
+pub const ChildRunResult = struct {
+    status: RunStatus,
+    steps_executed: usize = 0,
+    failed_step_index: ?usize = null,
+    ack_received: bool = false,
+    term: ?std.process.Child.Term = null,
+    error_detail: []const u8 = "",
+    digests: []StepDigest = &.{},
+
+    pub fn deinit(self: *ChildRunResult, allocator: std.mem.Allocator) void {
+        if (self.digests.len > 0) {
+            allocator.free(self.digests);
+            self.digests = &.{};
+        }
+    }
+
+    pub fn signature(self: ChildRunResult) ?shrink.FailureSignature {
+        return switch (self.status) {
+            .passed => null,
+            .startup_error => .{
+                .failure_kind = .startup_error,
+                .origin = .sut,
+                .error_code = self.error_detail,
+            },
+            .crash => .{
+                .failure_kind = .crash,
+                .origin = .sut,
+                .failed_invariant_id = if (std.mem.eql(u8, self.error_detail, "nonzero_exit_on_shutdown"))
+                    "sbpp_shutdown_crash"
+                else if (self.ack_received)
+                    "sbpp_step_crash"
+                else
+                    "sbpp_pre_ack_crash",
+                .error_code = crashTermErrorCode(self.term, self.error_detail),
+            },
+            .timeout => .{
+                .failure_kind = .timeout,
+                .origin = .sut,
+                .failed_invariant_id = if (std.mem.eql(u8, self.error_detail, "shutdown_timeout"))
+                    "sbpp_shutdown_timeout"
+                else if (self.ack_received)
+                    "sbpp_step_timeout"
+                else
+                    "sbpp_pre_ack_timeout",
+                .error_code = self.error_detail,
+            },
+            .invariant_fail => .{
+                .failure_kind = .invariant_violation,
+                .origin = .sut,
+                .failed_invariant_id = "sbpp_invariant_fail",
+            },
+            .protocol_error => .{
+                .failure_kind = .custom,
+                .origin = .runner,
+                .failed_invariant_id = "sbpp_protocol_error",
+                .error_code = self.error_detail,
+            },
+        };
+    }
+};
+
+pub const DiffStatus = enum {
+    passed,
+    ref_failed,
+    cand_failed,
+    digest_mismatch,
+    outcome_mismatch,
+};
+
+pub const CrossBinaryResult = struct {
+    status: DiffStatus,
+    failed_step_index: ?usize = null,
+    ref_result: ChildRunResult,
+    cand_result: ChildRunResult,
+    ref_digest: ?StepDigest = null,
+    cand_digest: ?StepDigest = null,
+
+    pub fn deinit(self: *CrossBinaryResult, allocator: std.mem.Allocator) void {
+        self.ref_result.deinit(allocator);
+        self.cand_result.deinit(allocator);
+    }
+
+    pub fn signature(self: CrossBinaryResult) ?shrink.FailureSignature {
+        return switch (self.status) {
+            .passed => null,
+            .ref_failed => blk: {
+                var sig = self.ref_result.signature() orelse break :blk null;
+                sig.origin = .model;
+                break :blk sig;
+            },
+            .cand_failed => blk: {
+                var sig = self.cand_result.signature() orelse break :blk null;
+                sig.origin = .sut;
+                break :blk sig;
+            },
+            .digest_mismatch => .{
+                .failure_kind = .digest_mismatch,
+                .origin = .sut,
+                .failed_invariant_id = "sbpp_digest_mismatch",
+            },
+            .outcome_mismatch => .{
+                .failure_kind = .error_mismatch,
+                .origin = .sut,
+                .failed_invariant_id = "sbpp_outcome_mismatch",
+                .expected_error_code = if (self.ref_digest) |d| @tagName(d.outcome) else "",
+                .error_code = if (self.cand_digest) |d| @tagName(d.outcome) else "",
+            },
+        };
+    }
+};
+
+const ReadExactStatus = enum {
+    ok,
+    eof,
+    truncated,
+    io_error,
+};
+
+fn readExactFile(file: std.Io.File, io: std.Io, out: []u8) ReadExactStatus {
+    var total: usize = 0;
+    while (total < out.len) {
+        var bufs = [_][]u8{out[total..]};
+        const n = file.readStreaming(io, &bufs) catch |err| switch (err) {
+            error.EndOfStream => return if (total == 0) .eof else .truncated,
+            else => return .io_error,
+        };
+        if (n == 0) {
+            return if (total == 0) .eof else .truncated;
+        }
+        total += n;
+    }
+    return .ok;
+}
+
+fn writeFrame(file: std.Io.File, io: std.Io, frame_type: FrameType, payload: []const u8) !void {
+    if (payload.len > max_frame_payload_bytes) return error.FrameTooLarge;
+    var header: [frame_header_bytes]u8 = undefined;
+    header[0] = @backingInt(frame_type);
+    std.mem.writeInt(u32, header[1..5], @intCast(payload.len), .little);
+    try file.writeStreamingAll(io, &header);
+    if (payload.len > 0) {
+        try file.writeStreamingAll(io, payload);
+    }
+}
+
+const RawFrame = struct {
+    frame_type: FrameType,
+    payload: []u8,
+};
+
+const ReadFrameResult = union(enum) {
+    frame: RawFrame,
+    eof,
+    truncated,
+    io_error,
+    invalid_frame_type,
+    frame_too_large,
+    out_of_memory,
+};
+
+fn readFrameAlloc(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator) ReadFrameResult {
+    var header: [frame_header_bytes]u8 = undefined;
+    switch (readExactFile(file, io, &header)) {
+        .ok => {},
+        .eof => return .eof,
+        .truncated => return .truncated,
+        .io_error => return .io_error,
+    }
+    const frame_type: FrameType = switch (header[0]) {
+        @backingInt(FrameType.hello) => .hello,
+        @backingInt(FrameType.step) => .step,
+        @backingInt(FrameType.ack_start) => .ack_start,
+        @backingInt(FrameType.step_result) => .step_result,
+        else => return .invalid_frame_type,
+    };
+    const payload_len = std.mem.readInt(u32, header[1..5], .little);
+    if (payload_len > max_frame_payload_bytes) return .frame_too_large;
+
+    const payload = allocator.alloc(u8, payload_len) catch return .out_of_memory;
+    if (payload_len > 0) {
+        switch (readExactFile(file, io, payload)) {
+            .ok => {},
+            .eof, .truncated => {
+                allocator.free(payload);
+                return .truncated;
+            },
+            .io_error => {
+                allocator.free(payload);
+                return .io_error;
+            },
+        }
+    }
+    return .{ .frame = .{ .frame_type = frame_type, .payload = payload } };
+}
+
+pub fn encodeHelloPayload(schema_hash: u64) [hello_payload_bytes]u8 {
+    var buf: [hello_payload_bytes]u8 = undefined;
+    @memcpy(buf[0..4], &sbpp_magic);
+    std.mem.writeInt(u16, buf[4..6], sbpp_protocol_version, .little);
+    std.mem.writeInt(u64, buf[6..14], schema_hash, .little);
+    return buf;
+}
+
+pub fn validateHelloPayload(payload: []const u8, expected_schema_hash: u64) ?[]const u8 {
+    if (payload.len != hello_payload_bytes) return "invalid_hello_length";
+    if (!std.mem.eql(u8, payload[0..4], &sbpp_magic)) return "bad_hello_magic";
+    const ver = std.mem.readInt(u16, payload[4..6], .little);
+    if (ver != sbpp_protocol_version) return "unsupported_protocol_version";
+    const got_hash = std.mem.readInt(u64, payload[6..14], .little);
+    if (got_hash != expected_schema_hash) return "schema_hash_mismatch";
+    return null;
+}
+
+fn forceTerminateChildId(child_id: std.process.Child.Id) void {
+    switch (builtin.os.tag) {
+        .windows => {
+            _ = std.os.windows.ntdll.NtTerminateProcess(child_id, @fromBackingInt(1));
+        },
+        .wasi => {},
+        else => {
+            std.posix.kill(child_id, .KILL) catch {};
+        },
+    }
+}
+
+/// Persistent single-child watchdog that terminates the child process via OS
+/// signal/handle if a startup handshake, step, or shutdown exceeds its
+/// absolute deadline, without mutating the parent's `std.process.Child` struct
+/// or pipe handles. The parent ALWAYS calls `stop()` (joining this thread)
+/// before calling `child.wait(io)` or `child.kill(io)` so `child_id` is never
+/// reaped or closed while the watchdog is alive.
+const StepWatchdog = struct {
+    io: std.Io,
+    child_id: std.process.Child.Id,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    armed: bool = false,
+    immediate_fire: bool = false,
+    deadline: std.Io.Timestamp = .{ .nanoseconds = 0 },
+    epoch: u64 = 0,
+    shutdown: bool = false,
+    timed_out: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn start(self: *StepWatchdog) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn arm(self: *StepWatchdog, timeout_ms: u64) void {
+        const clamped_ns = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
+        const now = std.Io.Clock.awake.now(self.io);
+        const target = now.addDuration(.fromNanoseconds(@intCast(clamped_ns)));
+
+        self.mutex.lockUncancelable(self.io);
+        self.armed = true;
+        self.immediate_fire = (timeout_ms == 0);
+        self.deadline = target;
+        self.epoch +%= 1;
+        self.cond.signal(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn disarm(self: *StepWatchdog) void {
+        self.mutex.lockUncancelable(self.io);
+        self.armed = false;
+        self.immediate_fire = false;
+        self.epoch +%= 1;
+        self.cond.signal(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn stop(self: *StepWatchdog) void {
+        if (self.thread) |t| {
+            self.mutex.lockUncancelable(self.io);
+            self.shutdown = true;
+            self.armed = false;
+            self.epoch +%= 1;
+            self.cond.signal(self.io);
+            self.mutex.unlock(self.io);
+            t.join();
+            self.thread = null;
+        }
+    }
+
+    fn didTimeout(self: *const StepWatchdog) bool {
+        return self.timed_out.load(.acquire);
+    }
+
+    fn run(self: *StepWatchdog) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        while (!self.shutdown) {
+            if (!self.armed) {
+                self.cond.waitUncancelable(self.io, &self.mutex);
+                continue;
+            }
+            const armed_epoch = self.epoch;
+            const armed_deadline = self.deadline;
+            if (self.immediate_fire) {
+                self.timed_out.store(true, .release);
+                self.armed = false;
+                forceTerminateChildId(self.child_id);
+                return;
+            }
+            const timeout: std.Io.Timeout = .{
+                .deadline = .{
+                    .raw = armed_deadline,
+                    .clock = .awake,
+                },
+            };
+            self.cond.waitTimeout(self.io, &self.mutex, timeout) catch |err| switch (err) {
+                error.Timeout => {
+                    if (!self.shutdown and self.armed and self.epoch == armed_epoch) {
+                        self.timed_out.store(true, .release);
+                        self.armed = false;
+                        forceTerminateChildId(self.child_id);
+                        return;
+                    }
+                },
+                error.Canceled => return,
+            };
+        }
+    }
+};
+
+/// Child-side `SBPP` (`sinebar-pipe/1`) server loop.
+///
+/// Emits `HELLO` on startup, reads length-prefixed `STEP` frames from `stdin`,
+/// writes and flushes `ACK_START` *before* invoking `onStep`, and writes
+/// `STEP_RESULT` with the step's outcome tag and 64-bit observable digest.
+pub fn SbppChild(comptime Action: type) type {
+    comptime {
+        if (!trace.isSerializableActionType(Action)) {
+            @compileError("diff: Action must be a serializable value type: " ++ @typeName(Action));
+        }
+    }
+
+    return struct {
+        pub const Step = trace.TraceStep(Action);
+
+        pub fn serve(
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            ctx: anytype,
+            comptime onStep: fn (ctx: @TypeOf(ctx), step_idx: u32, step: Step) StepResultPayload,
+        ) !void {
+            const stdin_file = std.Io.File.stdin();
+            const stdout_file = std.Io.File.stdout();
+
+            const hello = encodeHelloPayload(trace.actionSchemaHash(Action));
+            try writeFrame(stdout_file, io, .hello, &hello);
+
+            while (true) {
+                switch (readFrameAlloc(stdin_file, io, allocator)) {
+                    .eof => return,
+                    .frame => |raw| {
+                        defer allocator.free(raw.payload);
+                        if (raw.frame_type != .step) return error.UnexpectedFrameType;
+                        if (raw.payload.len < 4) return error.CorruptStepFrame;
+
+                        const step_idx = std.mem.readInt(u32, raw.payload[0..4], .little);
+                        const step = try trace.decodeStep(Action, raw.payload[4..]);
+
+                        // Flush ACK_START before running the step so a crash or
+                        // hang pins the exact failing step index in the parent.
+                        var ack_buf: [ack_start_payload_bytes]u8 = undefined;
+                        std.mem.writeInt(u32, &ack_buf, step_idx, .little);
+                        try writeFrame(stdout_file, io, .ack_start, &ack_buf);
+
+                        const res = onStep(ctx, step_idx, step);
+
+                        var res_buf: [step_result_payload_bytes]u8 = undefined;
+                        std.mem.writeInt(u32, res_buf[0..4], step_idx, .little);
+                        res_buf[4] = @backingInt(res.outcome);
+                        std.mem.writeInt(u64, res_buf[5..13], res.observable_digest, .little);
+                        try writeFrame(stdout_file, io, .step_result, &res_buf);
+                    },
+                    .truncated => return error.TruncatedFrame,
+                    .io_error => return error.IoError,
+                    .invalid_frame_type => return error.InvalidFrameType,
+                    .frame_too_large => return error.FrameTooLarge,
+                    .out_of_memory => return error.OutOfMemory,
+                }
+            }
+        }
+    };
+}
+
+/// Parent-side crash-safe `SBPP` (`sinebar-pipe/1`) driver for out-of-process
+/// trace execution, watchdog-guarded hang detection, cross-binary differential
+/// replay, and signature-locked shrinking.
+pub fn SbppDriver(comptime Action: type) type {
+    comptime {
+        if (!trace.isSerializableActionType(Action)) {
+            @compileError("diff: Action must be a serializable value type: " ++ @typeName(Action));
+        }
+    }
+
+    return struct {
+        pub const Step = trace.TraceStep(Action);
+
+        const max_step_frame_payload = 4 + trace.maxEncodedStepSize(Action);
+
+        fn closeStdin(child: *std.process.Child, io: std.Io) void {
+            if (child.stdin) |f| {
+                f.close(io);
+                child.stdin = null;
+            }
+        }
+
+        /// Waits for the child to close `stdout` (signaling teardown completion)
+        /// under the watchdog, then stops and joins the watchdog BEFORE reaping
+        /// `child` via `child.wait(io)` or `child.kill(io)`. This eliminates any
+        /// PID/HANDLE use-after-close race across POSIX and Windows.
+        const ShutdownOutcome = struct {
+            timed_out: bool,
+            wait_failed: bool,
+            term: ?std.process.Child.Term,
+        };
+
+        fn drainAndReap(
+            child: *std.process.Child,
+            stdout_file: std.Io.File,
+            watchdog: *StepWatchdog,
+            watchdog_stopped: *bool,
+            io: std.Io,
+            timeout_ms: u64,
+        ) ShutdownOutcome {
+            closeStdin(child, io);
+            watchdog.arm(timeout_ms);
+            var drain_buf: [64]u8 = undefined;
+            while (true) {
+                var bufs = [_][]u8{&drain_buf};
+                const n = stdout_file.readStreaming(io, &bufs) catch break;
+                if (n == 0) break;
+            }
+            watchdog.disarm();
+            watchdog.stop();
+            watchdog_stopped.* = true;
+
+            if (watchdog.didTimeout()) {
+                if (child.id != null) child.kill(io);
+                return .{ .timed_out = true, .wait_failed = false, .term = null };
+            }
+
+            if (child.id == null) {
+                return .{ .timed_out = false, .wait_failed = false, .term = null };
+            }
+            const term = child.wait(io) catch {
+                if (child.id != null) child.kill(io);
+                return .{ .timed_out = false, .wait_failed = true, .term = null };
+            };
+            return .{ .timed_out = false, .wait_failed = false, .term = term };
+        }
+
+        fn killAndReap(
+            child: *std.process.Child,
+            watchdog: *StepWatchdog,
+            watchdog_stopped: *bool,
+            io: std.Io,
+        ) void {
+            closeStdin(child, io);
+            if (!watchdog_stopped.*) {
+                watchdog.stop();
+                watchdog_stopped.* = true;
+            }
+            if (child.id != null) child.kill(io);
+        }
+
+        /// Executes `steps` against a child process speaking `SBPP` (`sinebar-pipe/1`).
+        ///
+        /// Classifies `startup_error`, `crash`, `timeout`, `invariant_fail`,
+        /// `protocol_error`, and `passed`. When `record_digests` is `true`,
+        /// caller must call `result.deinit(allocator)`.
+        pub fn runTrace(
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            steps: []const Step,
+            cfg: ChildConfig,
+            record_digests: bool,
+        ) error{OutOfMemory}!ChildRunResult {
+            var child = std.process.spawn(io, .{
+                .argv = cfg.argv,
+                .stdin = .pipe,
+                .stdout = .pipe,
+                .stderr = .ignore,
+            }) catch {
+                return .{
+                    .status = .startup_error,
+                    .error_detail = "spawn_failed",
+                };
+            };
+
+            const child_id = child.id orelse {
+                child.kill(io);
+                return .{
+                    .status = .startup_error,
+                    .error_detail = "missing_child_id",
+                };
+            };
+
+            var watchdog: StepWatchdog = .{
+                .io = io,
+                .child_id = child_id,
+            };
+            watchdog.start() catch {
+                child.kill(io);
+                return .{
+                    .status = .startup_error,
+                    .error_detail = "watchdog_spawn_failed",
+                };
+            };
+            var watchdog_stopped = false;
+            defer {
+                if (!watchdog_stopped) watchdog.stop();
+                if (child.id != null) child.kill(io);
+            }
+
+            const stdin_file = child.stdin orelse {
+                killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                return .{
+                    .status = .startup_error,
+                    .error_detail = "missing_stdin_pipe",
+                };
+            };
+            const stdout_file = child.stdout orelse {
+                killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                return .{
+                    .status = .startup_error,
+                    .error_detail = "missing_stdout_pipe",
+                };
+            };
+
+            // 1. Handshake: read and validate HELLO under startup_timeout_ms.
+            watchdog.arm(cfg.startup_timeout_ms);
+            const hello_res = readFrameAlloc(stdout_file, io, allocator);
+            watchdog.disarm();
+
+            switch (hello_res) {
+                .frame => |raw| {
+                    defer allocator.free(raw.payload);
+                    if (watchdog.didTimeout()) {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        return .{
+                            .status = .startup_error,
+                            .error_detail = "startup_timeout",
+                        };
+                    }
+                    if (raw.frame_type != .hello) {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        return .{
+                            .status = .startup_error,
+                            .error_detail = "expected_hello_frame",
+                        };
+                    }
+                    if (validateHelloPayload(raw.payload, trace.actionSchemaHash(Action))) |detail| {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        return .{
+                            .status = .startup_error,
+                            .error_detail = detail,
+                        };
+                    }
+                },
+                .out_of_memory => return error.OutOfMemory,
+                else => {
+                    const timed_out = watchdog.didTimeout();
+                    killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                    return .{
+                        .status = .startup_error,
+                        .error_detail = if (timed_out) "startup_timeout" else "hello_read_failed",
+                    };
+                },
+            }
+
+            var digests: []StepDigest = &.{};
+            if (record_digests and steps.len > 0) {
+                digests = try allocator.alloc(StepDigest, steps.len);
+            }
+            errdefer if (digests.len > 0) allocator.free(digests);
+
+            const step_buf = try allocator.alloc(u8, max_step_frame_payload);
+            defer allocator.free(step_buf);
+
+            // 2. Step loop: send STEP -> await ACK_START -> await STEP_RESULT.
+            for (steps, 0..) |step, idx| {
+                if (idx > std.math.maxInt(u32)) {
+                    killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                    if (digests.len > 0) allocator.free(digests);
+                    return .{
+                        .status = .protocol_error,
+                        .steps_executed = idx,
+                        .failed_step_index = idx,
+                        .error_detail = "step_index_overflow",
+                    };
+                }
+                const step_idx: u32 = @intCast(idx);
+                std.mem.writeInt(u32, step_buf[0..4], step_idx, .little);
+                const encoded = trace.encodeStepInto(Action, step, step_buf[4..]) catch {
+                    killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                    if (digests.len > 0) allocator.free(digests);
+                    return .{
+                        .status = .protocol_error,
+                        .steps_executed = idx,
+                        .failed_step_index = idx,
+                        .error_detail = "step_encode_failed",
+                    };
+                };
+                const frame_payload = step_buf[0 .. 4 + encoded.len];
+
+                watchdog.arm(cfg.step_timeout_ms);
+                writeFrame(stdin_file, io, .step, frame_payload) catch |err| {
+                    watchdog.disarm();
+                    if (err == error.FrameTooLarge) {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = .protocol_error,
+                            .steps_executed = idx,
+                            .failed_step_index = idx,
+                            .ack_received = false,
+                            .error_detail = "frame_too_large",
+                        };
+                    }
+                    const timed_out = watchdog.didTimeout();
+                    const shut = if (timed_out) blk: {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
+                    } else drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
+                    if (digests.len > 0) allocator.free(digests);
+                    return .{
+                        .status = if (timed_out or shut.timed_out) .timeout else .crash,
+                        .steps_executed = idx,
+                        .failed_step_index = idx,
+                        .ack_received = false,
+                        .term = shut.term,
+                        .error_detail = if (timed_out or shut.timed_out) "step_write_timeout" else "step_write_broken_pipe",
+                    };
+                };
+
+                // 2a. Await ACK_START(step_idx)
+                const ack_res = readFrameAlloc(stdout_file, io, allocator);
+                switch (ack_res) {
+                    .frame => |raw| {
+                        defer allocator.free(raw.payload);
+                        if (watchdog.didTimeout()) {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            if (digests.len > 0) allocator.free(digests);
+                            return .{
+                                .status = .timeout,
+                                .steps_executed = idx,
+                                .failed_step_index = idx,
+                                .ack_received = false,
+                                .error_detail = "pre_ack_timeout",
+                            };
+                        }
+                        if (raw.frame_type != .ack_start or raw.payload.len != ack_start_payload_bytes) {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            if (digests.len > 0) allocator.free(digests);
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx,
+                                .failed_step_index = idx,
+                                .ack_received = false,
+                                .error_detail = "expected_ack_start",
+                            };
+                        }
+                        const ack_idx = std.mem.readInt(u32, raw.payload[0..4], .little);
+                        if (ack_idx != step_idx) {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            if (digests.len > 0) allocator.free(digests);
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx,
+                                .failed_step_index = idx,
+                                .ack_received = false,
+                                .error_detail = "ack_step_index_mismatch",
+                            };
+                        }
+                    },
+                    .out_of_memory => return error.OutOfMemory,
+                    .invalid_frame_type, .frame_too_large => {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = .protocol_error,
+                            .steps_executed = idx,
+                            .failed_step_index = idx,
+                            .ack_received = false,
+                            .error_detail = "malformed_ack_frame",
+                        };
+                    },
+                    .eof, .truncated, .io_error => {
+                        watchdog.disarm();
+                        const timed_out = watchdog.didTimeout();
+                        const shut = if (timed_out) blk: {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
+                        } else drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = if (timed_out or shut.timed_out) .timeout else .crash,
+                            .steps_executed = idx,
+                            .failed_step_index = idx,
+                            .ack_received = false,
+                            .term = shut.term,
+                            .error_detail = if (timed_out or shut.timed_out) "pre_ack_timeout" else "pre_ack_crash",
+                        };
+                    },
+                }
+
+                // 2b. Await STEP_RESULT(step_idx)
+                const res_frame = readFrameAlloc(stdout_file, io, allocator);
+                watchdog.disarm();
+                switch (res_frame) {
+                    .frame => |raw| {
+                        defer allocator.free(raw.payload);
+                        if (watchdog.didTimeout()) {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            if (digests.len > 0) allocator.free(digests);
+                            return .{
+                                .status = .timeout,
+                                .steps_executed = idx + 1,
+                                .failed_step_index = idx,
+                                .ack_received = true,
+                                .error_detail = "step_timeout",
+                            };
+                        }
+                        if (raw.frame_type != .step_result or raw.payload.len != step_result_payload_bytes) {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            if (digests.len > 0) allocator.free(digests);
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx + 1,
+                                .failed_step_index = idx,
+                                .ack_received = true,
+                                .error_detail = "expected_step_result",
+                            };
+                        }
+                        const res_idx = std.mem.readInt(u32, raw.payload[0..4], .little);
+                        if (res_idx != step_idx) {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            if (digests.len > 0) allocator.free(digests);
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx + 1,
+                                .failed_step_index = idx,
+                                .ack_received = true,
+                                .error_detail = "result_step_index_mismatch",
+                            };
+                        }
+                        const outcome: StepOutcome = switch (raw.payload[4]) {
+                            @backingInt(StepOutcome.ok) => .ok,
+                            @backingInt(StepOutcome.expected_err) => .expected_err,
+                            @backingInt(StepOutcome.invariant_fail) => .invariant_fail,
+                            else => {
+                                killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                                if (digests.len > 0) allocator.free(digests);
+                                return .{
+                                    .status = .protocol_error,
+                                    .steps_executed = idx + 1,
+                                    .failed_step_index = idx,
+                                    .ack_received = true,
+                                    .error_detail = "invalid_outcome_tag",
+                                };
+                            },
+                        };
+                        const digest = std.mem.readInt(u64, raw.payload[5..13], .little);
+                        if (digests.len > 0) {
+                            digests[idx] = .{ .outcome = outcome, .observable_digest = digest };
+                        }
+                        if (outcome == .invariant_fail) {
+                            const shut = drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
+                            if (digests.len > 0) {
+                                allocator.free(digests);
+                                digests = &.{};
+                            }
+                            return .{
+                                .status = .invariant_fail,
+                                .steps_executed = idx + 1,
+                                .failed_step_index = idx,
+                                .ack_received = true,
+                                .term = shut.term,
+                            };
+                        }
+                    },
+                    .out_of_memory => return error.OutOfMemory,
+                    .invalid_frame_type, .frame_too_large => {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = .protocol_error,
+                            .steps_executed = idx + 1,
+                            .failed_step_index = idx,
+                            .ack_received = true,
+                            .error_detail = "malformed_result_frame",
+                        };
+                    },
+                    .eof, .truncated, .io_error => {
+                        const timed_out = watchdog.didTimeout();
+                        const shut = if (timed_out) blk: {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
+                        } else drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = if (timed_out or shut.timed_out) .timeout else .crash,
+                            .steps_executed = idx + 1,
+                            .failed_step_index = idx,
+                            .ack_received = true,
+                            .term = shut.term,
+                            .error_detail = if (timed_out or shut.timed_out) "step_timeout" else "step_crash",
+                        };
+                    },
+                }
+            }
+
+            // 3. Clean shutdown: close stdin, wait for stdout EOF under watchdog,
+            //    stop/join watchdog, then reap child with child.wait(io).
+            const shut = drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
+            if (shut.timed_out) {
+                if (digests.len > 0) allocator.free(digests);
+                return .{
+                    .status = .timeout,
+                    .steps_executed = steps.len,
+                    .failed_step_index = if (steps.len > 0) steps.len - 1 else 0,
+                    .ack_received = true,
+                    .term = shut.term,
+                    .error_detail = "shutdown_timeout",
+                };
+            }
+            if (shut.wait_failed) {
+                if (digests.len > 0) allocator.free(digests);
+                return .{
+                    .status = .crash,
+                    .steps_executed = steps.len,
+                    .failed_step_index = if (steps.len > 0) steps.len - 1 else 0,
+                    .ack_received = true,
+                    .error_detail = "wait_failed",
+                };
+            }
+            if (shut.term) |t| {
+                if (!t.success()) {
+                    if (digests.len > 0) allocator.free(digests);
+                    return .{
+                        .status = .crash,
+                        .steps_executed = steps.len,
+                        .failed_step_index = if (steps.len > 0) steps.len - 1 else 0,
+                        .ack_received = true,
+                        .term = t,
+                        .error_detail = "nonzero_exit_on_shutdown",
+                    };
+                }
+            }
+
+            return .{
+                .status = .passed,
+                .steps_executed = steps.len,
+                .term = shut.term,
+                .digests = digests,
+            };
+        }
+
+        /// Replays `steps` against two independent `SBPP` child binaries and
+        /// compares both execution status and per-step `(outcome, observable_digest)`.
+        pub fn compareChildren(
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            steps: []const Step,
+            ref_cfg: ChildConfig,
+            cand_cfg: ChildConfig,
+        ) error{OutOfMemory}!CrossBinaryResult {
+            var ref_res = try runTrace(io, allocator, steps, ref_cfg, true);
+            errdefer ref_res.deinit(allocator);
+            var cand_res = try runTrace(io, allocator, steps, cand_cfg, true);
+            errdefer cand_res.deinit(allocator);
+
+            if (ref_res.status != .passed) {
+                return .{
+                    .status = .ref_failed,
+                    .failed_step_index = ref_res.failed_step_index,
+                    .ref_result = ref_res,
+                    .cand_result = cand_res,
+                };
+            }
+            if (cand_res.status != .passed) {
+                return .{
+                    .status = .cand_failed,
+                    .failed_step_index = cand_res.failed_step_index,
+                    .ref_result = ref_res,
+                    .cand_result = cand_res,
+                };
+            }
+
+            for (ref_res.digests, cand_res.digests, 0..) |rd, cd, idx| {
+                if (rd.outcome != cd.outcome) {
+                    return .{
+                        .status = .outcome_mismatch,
+                        .failed_step_index = idx,
+                        .ref_result = ref_res,
+                        .cand_result = cand_res,
+                        .ref_digest = rd,
+                        .cand_digest = cd,
+                    };
+                }
+                if (rd.observable_digest != cd.observable_digest) {
+                    return .{
+                        .status = .digest_mismatch,
+                        .failed_step_index = idx,
+                        .ref_result = ref_res,
+                        .cand_result = cand_res,
+                        .ref_digest = rd,
+                        .cand_digest = cd,
+                    };
+                }
+            }
+
+            return .{
+                .status = .passed,
+                .ref_result = ref_res,
+                .cand_result = cand_res,
+            };
+        }
+
+        const SingleChildShrinkCtx = struct {
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            cfg: ChildConfig,
+        };
+
+        fn singleChildOracle(ctx: SingleChildShrinkCtx, steps: []const Step) ?shrink.FailureSignature {
+            var res = runTrace(ctx.io, ctx.allocator, steps, ctx.cfg, false) catch return null;
+            defer res.deinit(ctx.allocator);
+            return res.signature();
+        }
+
+        /// Signature-locked shrinking for an out-of-process `SBPP` child
+        /// failure (crash, timeout, startup_error, or invariant_fail).
+        pub fn shrinkChildFailure(
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            original_steps: []const Step,
+            expected_signature: ?shrink.FailureSignature,
+            cfg: ChildConfig,
+            shrink_config: shrink.ShrinkConfig,
+        ) anyerror!shrink.ShrinkResult(Action) {
+            return shrink.shrinkTrace(
+                Action,
+                allocator,
+                original_steps,
+                expected_signature,
+                shrink_config,
+                SingleChildShrinkCtx{ .io = io, .allocator = allocator, .cfg = cfg },
+                singleChildOracle,
+            );
+        }
+
+        const CrossBinaryShrinkCtx = struct {
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            ref_cfg: ChildConfig,
+            cand_cfg: ChildConfig,
+        };
+
+        fn crossBinaryOracle(ctx: CrossBinaryShrinkCtx, steps: []const Step) ?shrink.FailureSignature {
+            var res = compareChildren(ctx.io, ctx.allocator, steps, ctx.ref_cfg, ctx.cand_cfg) catch return null;
+            defer res.deinit(ctx.allocator);
+            return res.signature();
+        }
+
+        /// Signature-locked shrinking for cross-binary `SBPP` differential
+        /// failures (`digest_mismatch`, `outcome_mismatch`, or child crashes).
+        pub fn shrinkCrossBinaryFailure(
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            original_steps: []const Step,
+            expected_signature: ?shrink.FailureSignature,
+            ref_cfg: ChildConfig,
+            cand_cfg: ChildConfig,
+            shrink_config: shrink.ShrinkConfig,
+        ) anyerror!shrink.ShrinkResult(Action) {
+            return shrink.shrinkTrace(
+                Action,
+                allocator,
+                original_steps,
+                expected_signature,
+                shrink_config,
+                CrossBinaryShrinkCtx{
+                    .io = io,
+                    .allocator = allocator,
+                    .ref_cfg = ref_cfg,
+                    .cand_cfg = cand_cfg,
+                },
+                crossBinaryOracle,
+            );
+        }
+    };
+}
+
+test "ulpDistanceF32 and ulpDistanceF64 handle signed zeros, subnormals, infinities, and NaN" {
+    try std.testing.expectEqual(@as(?u32, 0), ulpDistanceF32(-0.0, 0.0));
+    try std.testing.expectEqual(@as(?u64, 0), ulpDistanceF64(-0.0, 0.0));
+
+    const one_f32: f32 = 1.0;
+    const next_f32: f32 = @bitCast(@as(u32, @bitCast(one_f32)) + 1);
+    const next2_f32: f32 = @bitCast(@as(u32, @bitCast(one_f32)) + 2);
+    try std.testing.expectEqual(@as(?u32, 1), ulpDistanceF32(one_f32, next_f32));
+    try std.testing.expectEqual(@as(?u32, 2), ulpDistanceF32(one_f32, next2_f32));
+
+    const min_sub_f32: f32 = @bitCast(@as(u32, 1));
+    const neg_sub_f32: f32 = @bitCast(@as(u32, 0x8000_0001));
+    try std.testing.expectEqual(@as(?u32, 2), ulpDistanceF32(neg_sub_f32, min_sub_f32));
+
+    const pos_inf_f32 = std.math.inf(f32);
+    const neg_inf_f32 = -std.math.inf(f32);
+    try std.testing.expectEqual(@as(?u32, 0), ulpDistanceF32(pos_inf_f32, pos_inf_f32));
+    try std.testing.expectEqual(@as(?u32, null), ulpDistanceF32(pos_inf_f32, neg_inf_f32));
+    try std.testing.expectEqual(@as(?u32, null), ulpDistanceF32(pos_inf_f32, 1.0));
+    try std.testing.expectEqual(@as(?u32, null), ulpDistanceF32(std.math.nan(f32), 1.0));
+
+    const one_f64: f64 = 1.0;
+    const next3_f64: f64 = @bitCast(@as(u64, @bitCast(one_f64)) + 3);
+    try std.testing.expectEqual(@as(?u64, 3), ulpDistanceF64(one_f64, next3_f64));
+    try std.testing.expectEqual(@as(?u64, null), ulpDistanceF64(std.math.nan(f64), std.math.nan(f64)));
+}
+
+test "DifferentialOracle, compareSlices, and valuesMatch honor bit_exact, ULP, canonicalView, packed structs, and unions" {
+    const Sample = struct {
+        id: u32,
+        weight: f32,
+    };
+
+    const ref_fn = struct {
+        fn run(x: u32) Sample {
+            return .{ .id = x, .weight = @floatFromInt(x) };
+        }
+    }.run;
+
+    const cand_1ulp_fn = struct {
+        fn run(x: u32) Sample {
+            const base: f32 = @floatFromInt(x);
+            const bumped: f32 = if (x == 5) @bitCast(@as(u32, @bitCast(base)) + 1) else base;
+            return .{ .id = x, .weight = bumped };
+        }
+    }.run;
+
+    const Oracle = DifferentialOracle(u32, Sample);
+    const inputs = [_]u32{ 1, 2, 3, 4, 5, 6 };
+
+    const exact_res = Oracle.compareBatch(&inputs, ref_fn, cand_1ulp_fn, .bit_exact);
+    try std.testing.expect(!exact_res.passed);
+    try std.testing.expectEqual(@as(usize, 4), exact_res.failure.?.index);
+
+    const ulp_res = Oracle.compareBatch(&inputs, ref_fn, cand_1ulp_fn, .{ .ulp = .{ .max_ulps = 1 } });
+    try std.testing.expect(ulp_res.passed);
+    try std.testing.expectEqual(@as(u64, 1), ulp_res.max_ulp_observed);
+
+    // Signed zero handling
+    try std.testing.expect(!valuesMatch(f32, -0.0, 0.0, .bit_exact));
+    try std.testing.expect(valuesMatch(f32, -0.0, 0.0, .{ .ulp = .{ .max_ulps = 0, .signed_zero_equal = true } }));
+    try std.testing.expect(!valuesMatch(f32, -0.0, 0.0, .{ .ulp = .{ .max_ulps = 0, .signed_zero_equal = false } }));
+
+    // canonicalView respects ULP tolerance
+    const Viewed = struct {
+        raw: f32,
+        scratch: u32,
+        pub fn canonicalView(self: *const @This()) f32 {
+            return self.raw;
+        }
+    };
+    const v1: Viewed = .{ .raw = 1.0, .scratch = 10 };
+    const v2: Viewed = .{ .raw = @bitCast(@as(u32, @bitCast(@as(f32, 1.0))) + 1), .scratch = 99 };
+    try std.testing.expect(!valuesMatch(Viewed, v1, v2, .bit_exact));
+    try std.testing.expect(valuesMatch(Viewed, v1, v2, .{ .ulp = .{ .max_ulps = 1 } }));
+
+    // Packed struct, optional, and tagged union
+    const Packed = packed struct { flag: bool, val: u7 };
+    try std.testing.expect(valuesMatch(Packed, .{ .flag = true, .val = 5 }, .{ .flag = true, .val = 5 }, .bit_exact));
+    try std.testing.expect(!valuesMatch(Packed, .{ .flag = true, .val = 5 }, .{ .flag = false, .val = 5 }, .bit_exact));
+
+    const Tagged = union(enum) { none, f: f32 };
+    const t1: Tagged = .{ .f = 1.0 };
+    const t2: Tagged = .{ .f = @bitCast(@as(u32, @bitCast(@as(f32, 1.0))) + 1) };
+    try std.testing.expect(valuesMatch(?Tagged, t1, t2, .{ .ulp = .{ .max_ulps = 1 } }));
+    try std.testing.expect(!valuesMatch(?Tagged, t1, null, .{ .ulp = .{ .max_ulps = 1 } }));
+
+    // Slice comparison
+    const a = [_]f32{ 0.5, 1.0, 2.0 };
+    const b = [_]f32{ 0.5, @bitCast(@as(u32, @bitCast(@as(f32, 1.0))) + 2), 2.0 };
+    const s_fail = compareSlices(f32, &a, &b, .{ .ulp = .{ .max_ulps = 1 } });
+    try std.testing.expect(!s_fail.passed);
+    try std.testing.expectEqual(@as(?usize, 1), s_fail.mismatch_index);
+    try std.testing.expectEqual(@as(u64, 2), s_fail.max_ulp_observed);
+
+    const s_ok = compareSlices(f32, &a, &b, .{ .ulp = .{ .max_ulps = 2 } });
+    try std.testing.expect(s_ok.passed);
+    try std.testing.expectEqual(@as(u64, 2), s_ok.max_ulp_observed);
+}
+
+test "SBPP HELLO validation and CrossBinaryResult signature separation" {
+    const good = encodeHelloPayload(0x1234_5678_9abc_def0);
+    try std.testing.expectEqual(@as(?[]const u8, null), validateHelloPayload(&good, 0x1234_5678_9abc_def0));
+    try std.testing.expectEqualStrings("schema_hash_mismatch", validateHelloPayload(&good, 0xdead_beef).?);
+
+    var bad_magic = good;
+    bad_magic[0] = 'X';
+    try std.testing.expectEqualStrings("bad_hello_magic", validateHelloPayload(&bad_magic, 0x1234_5678_9abc_def0).?);
+
+    var bad_ver = good;
+    std.mem.writeInt(u16, bad_ver[4..6], 99, .little);
+    try std.testing.expectEqualStrings("unsupported_protocol_version", validateHelloPayload(&bad_ver, 0x1234_5678_9abc_def0).?);
+
+    try std.testing.expectEqualStrings("invalid_hello_length", validateHelloPayload(good[0..8], 0x1234_5678_9abc_def0).?);
+
+    // ref_failed vs cand_failed produce distinct FailureSignatures (model vs sut origin).
+    const crash_res: ChildRunResult = .{
+        .status = .crash,
+        .ack_received = true,
+        .error_detail = "step_crash",
+    };
+    const ok_res: ChildRunResult = .{ .status = .passed };
+    const ref_fail: CrossBinaryResult = .{ .status = .ref_failed, .ref_result = crash_res, .cand_result = ok_res };
+    const cand_fail: CrossBinaryResult = .{ .status = .cand_failed, .ref_result = ok_res, .cand_result = crash_res };
+    try std.testing.expect(!ref_fail.signature().?.eql(cand_fail.signature().?));
+
+    // outcome_mismatch distinguishes direction (ok vs expected_err).
+    const om_a: CrossBinaryResult = .{
+        .status = .outcome_mismatch,
+        .ref_result = ok_res,
+        .cand_result = ok_res,
+        .ref_digest = .{ .outcome = .ok, .observable_digest = 1 },
+        .cand_digest = .{ .outcome = .expected_err, .observable_digest = 1 },
+    };
+    const om_b: CrossBinaryResult = .{
+        .status = .outcome_mismatch,
+        .ref_result = ok_res,
+        .cand_result = ok_res,
+        .ref_digest = .{ .outcome = .expected_err, .observable_digest = 1 },
+        .cand_digest = .{ .outcome = .ok, .observable_digest = 1 },
+    };
+    try std.testing.expect(!om_a.signature().?.eql(om_b.signature().?));
+}

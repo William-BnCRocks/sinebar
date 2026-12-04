@@ -513,6 +513,50 @@ fn decodeValueStrict(comptime T: type, bytes: []const u8, cursor: *usize) TraceE
     };
 }
 
+/// Maximum serialized byte size of a single `TraceStep(Action)` record payload
+/// (32-byte `StepFaultPlan` + serialized `Action` value, without framing).
+pub fn maxEncodedStepSize(comptime Action: type) usize {
+    comptime validateActionType(Action);
+    return fault_plan_byte_len + comptime maxEncodedActionSize(Action);
+}
+
+/// Encodes a single `TraceStep(Action)` (32-byte `StepFaultPlan` + serialized
+/// `Action`) into `out_buf`, validating fault-plan enum tags and reserved bytes.
+pub fn encodeStepInto(
+    comptime Action: type,
+    step: TraceStep(Action),
+    out_buf: []u8,
+) TraceError![]u8 {
+    comptime validateActionType(Action);
+    var list = std.ArrayList(u8).initBuffer(out_buf);
+    const plan_bytes = step.fault_plan.toBytes();
+    if (!isValidStepFaultPlanBytes(plan_bytes)) return error.CorruptTraceRecord;
+    list.appendSliceBounded(&plan_bytes) catch return error.BufferTooSmall;
+    try encodeValueBounded(Action, step.action, &list);
+    return list.items;
+}
+
+/// Strictly decodes a single `TraceStep(Action)` record payload produced by
+/// `encodeStepInto`, rejecting truncated, trailing, or invalid bytes.
+pub fn decodeStep(comptime Action: type, bytes: []const u8) TraceError!TraceStep(Action) {
+    comptime validateActionType(Action);
+    if (bytes.len < fault_plan_byte_len) return error.CorruptTraceRecord;
+    const plan_bytes: [fault_plan_byte_len]u8 = bytes[0..fault_plan_byte_len].*;
+    if (!isValidStepFaultPlanBytes(plan_bytes)) return error.CorruptTraceRecord;
+    const fault_plan = env.StepFaultPlan.fromBytes(plan_bytes);
+
+    var cursor: usize = fault_plan_byte_len;
+    const action = decodeValueStrict(Action, bytes, &cursor) catch |err| switch (err) {
+        error.TruncatedTrace => return error.CorruptTraceRecord,
+        else => return err,
+    };
+    if (cursor != bytes.len) return error.CorruptTraceRecord;
+    return .{
+        .fault_plan = fault_plan,
+        .action = action,
+    };
+}
+
 /// Encodes `steps` into a caller-provided buffer `out_buf` in versioned `SBTR` binary format.
 pub fn encodeTraceInto(
     comptime Action: type,
@@ -1236,4 +1280,39 @@ test "decodeFuzzBytes maps arbitrary fuzz inputs infallibly into valid TraceStep
         try std.testing.expect(hash.canonicalEql(sa, sb));
         try std.testing.expectEqual(hash.canonicalHash(sa), hash.canonicalHash(sb));
     }
+}
+
+test "encodeStepInto and decodeStep round-trip and reject invalid buffers and records" {
+    const MiniAction = union(enum) {
+        nop,
+        set: u32,
+    };
+    const step: TraceStep(MiniAction) = .{
+        .fault_plan = env.StepFaultPlan.withOom(2),
+        .action = .{ .set = 0x1234_5678 },
+    };
+
+    const max_sz = comptime maxEncodedStepSize(MiniAction);
+    var small_buf: [16]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, encodeStepInto(MiniAction, step, &small_buf));
+
+    var buf: [max_sz]u8 = undefined;
+    const encoded = try encodeStepInto(MiniAction, step, &buf);
+    const decoded = try decodeStep(MiniAction, encoded);
+    try std.testing.expect(hash.canonicalEql(step.fault_plan, decoded.fault_plan));
+    try std.testing.expect(hash.canonicalEql(step.action, decoded.action));
+
+    // Truncated payload
+    try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, encoded[0 .. encoded.len - 1]));
+
+    // Trailing byte
+    var extra: [max_sz + 1]u8 = undefined;
+    @memcpy(extra[0..encoded.len], encoded);
+    extra[encoded.len] = 0xaa;
+    try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, extra[0 .. encoded.len + 1]));
+
+    // Invalid reserved fault-plan byte
+    var bad_plan = buf;
+    bad_plan[30] = 1;
+    try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, bad_plan[0..encoded.len]));
 }
