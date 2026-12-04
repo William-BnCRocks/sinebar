@@ -527,7 +527,7 @@ fn waitPipeReadableDeadline(
         .windows => {
             while (true) {
                 var avail: std.os.windows.DWORD = 0;
-                if (win_pipe.PeekNamedPipe(file.handle, null, 0, null, &avail, null) == 0) {
+                if (win_pipe.PeekNamedPipe(file.handle, null, 0, null, &avail, null) == .FALSE) {
                     return .eof;
                 }
                 if (avail > 0) return .readable;
