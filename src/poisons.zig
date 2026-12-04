@@ -204,7 +204,7 @@ pub const boundary_lengths = [_]usize{
 pub fn decodeF32(cursor: *ByteCursor) f32 {
     const selector = cursor.nextU8();
     if ((selector & 0x3) != 0) {
-        return f32_poisons[@as(usize, selector) % f32_poisons.len];
+        return f32_poisons[@as(usize, selector >> 2) % f32_poisons.len];
     }
     return @bitCast(cursor.nextInt(u32));
 }
@@ -214,7 +214,7 @@ pub fn decodeF32(cursor: *ByteCursor) f32 {
 pub fn decodeF64(cursor: *ByteCursor) f64 {
     const selector = cursor.nextU8();
     if ((selector & 0x3) != 0) {
-        return f64_poisons[@as(usize, selector) % f64_poisons.len];
+        return f64_poisons[@as(usize, selector >> 2) % f64_poisons.len];
     }
     return @bitCast(cursor.nextInt(u64));
 }
@@ -225,7 +225,7 @@ pub fn decodeInt(comptime T: type, cursor: *ByteCursor) T {
     const pool = comptime intPoisons(T);
     const selector = cursor.nextU8();
     if ((selector & 0x3) != 0) {
-        return pool[@as(usize, selector) % pool.len];
+        return pool[@as(usize, selector >> 2) % pool.len];
     }
     return cursor.nextInt(T);
 }
@@ -235,7 +235,7 @@ pub fn decodeInt(comptime T: type, cursor: *ByteCursor) T {
 pub fn decodeFrame(cursor: *ByteCursor, out_buf: []u8) []const u8 {
     const selector = cursor.nextU8();
     if ((selector & 0x1) == 0 or out_buf.len == 0) {
-        const sample = utf8_and_frame_poisons[@as(usize, selector) % utf8_and_frame_poisons.len];
+        const sample = utf8_and_frame_poisons[@as(usize, selector >> 1) % utf8_and_frame_poisons.len];
         const n = @min(sample.len, out_buf.len);
         @memcpy(out_buf[0..n], sample[0..n]);
         return out_buf[0..n];
@@ -338,4 +338,50 @@ test "ByteCursor decoders are total and deterministic across empty, short, and n
         var buf2: [300]u8 = undefined;
         try std.testing.expectEqualSlices(u8, decodeFrame(&c1, &buf1), decodeFrame(&c2, &buf2));
     }
+}
+
+test "selector exhaustion reaches every entry in f32, f64, int, and frame poison pools" {
+    var f32_reached: [f32_poisons.len]bool = @splat(false);
+    var f64_reached: [f64_poisons.len]bool = @splat(false);
+    const u32_pool = comptime intPoisons(u32);
+    var u32_reached: [u32_pool.len]bool = @splat(false);
+    var frame_reached: [utf8_and_frame_poisons.len]bool = @splat(false);
+
+    for (0..256) |sel_usize| {
+        const sel: u8 = @intCast(sel_usize);
+
+        if ((sel & 0x3) != 0) {
+            var c_f32 = ByteCursor.init(&.{sel});
+            const v32_bits: u32 = @bitCast(decodeF32(&c_f32));
+            for (f32_poisons, 0..) |p, idx| {
+                if (@as(u32, @bitCast(p)) == v32_bits) f32_reached[idx] = true;
+            }
+
+            var c_f64 = ByteCursor.init(&.{sel});
+            const v64_bits: u64 = @bitCast(decodeF64(&c_f64));
+            for (f64_poisons, 0..) |p, idx| {
+                if (@as(u64, @bitCast(p)) == v64_bits) f64_reached[idx] = true;
+            }
+
+            var c_u32 = ByteCursor.init(&.{sel});
+            const vu32 = decodeInt(u32, &c_u32);
+            for (u32_pool, 0..) |p, idx| {
+                if (p == vu32) u32_reached[idx] = true;
+            }
+        }
+
+        if ((sel & 0x1) == 0) {
+            var c_frame = ByteCursor.init(&.{sel});
+            var out_buf: [257]u8 = undefined;
+            const frame = decodeFrame(&c_frame, &out_buf);
+            for (utf8_and_frame_poisons, 0..) |p, idx| {
+                if (std.mem.eql(u8, p, frame)) frame_reached[idx] = true;
+            }
+        }
+    }
+
+    for (f32_reached) |r| try std.testing.expect(r);
+    for (f64_reached) |r| try std.testing.expect(r);
+    for (u32_reached) |r| try std.testing.expect(r);
+    for (frame_reached) |r| try std.testing.expect(r);
 }
