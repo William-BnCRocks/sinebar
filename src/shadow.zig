@@ -396,6 +396,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             });
 
             var model = initModel(Model, StateT, config.near_limit);
+            const init_clock = env_inst.clock;
             var sut = initSut(Sut, &env_inst, config.near_limit) catch |err| {
                 return .{
                     .passed = false,
@@ -421,6 +422,28 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     env_inst.alloc.clearOdometer();
                     deinitSut(Sut, &sut);
                 }
+            }
+
+            if (env_inst.clock.mono_ns != init_clock.mono_ns or
+                env_inst.clock.wall_ns != init_clock.wall_ns)
+            {
+                env_inst.clock = init_clock;
+                return .{
+                    .passed = false,
+                    .steps_executed = 0,
+                    .oom_injections = 0,
+                    .expected_rejections = 0,
+                    .failure = .{
+                        .step_index = 0,
+                        .initial_state_failure = true,
+                        .signature = .{
+                            .failure_kind = .invariant_violation,
+                            .origin = .sut,
+                            .oom_injected = false,
+                            .failed_invariant_id = "sut_clock_mutation",
+                        },
+                    },
+                };
             }
 
             if (config.check_initial_state) {
@@ -1512,4 +1535,79 @@ test "ShadowRunner detects silent SUT clock mutations and distinguishes nested s
     try std.testing.expectEqual(@as(usize, 1), shrunk.shrunk_len);
     try std.testing.expectEqual(Action.corrupt_nested_b, shrunk.steps[0].action);
     try std.testing.expectEqualStrings("nested.b", shrunk.signature.failed_invariant_id);
+}
+
+test "ShadowRunner detects SUT clock mutations during init and initNearLimit" {
+    const Action = enum(u8) { noop };
+
+    const Model = struct {
+        pub const State = struct {};
+        pub fn init() State {
+            return .{};
+        }
+        pub fn initNearLimit(_: env.NearLimitConfig) State {
+            return .{};
+        }
+        pub fn step(_: *State, _: Action) void {}
+    };
+
+    const InitClockMutatingSut = struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        slot: *u64,
+
+        pub fn init(env_inst: *env.Env) !Self {
+            env_inst.clock.advance(500, 0);
+            const slot = try env_inst.allocator().create(u64);
+            slot.* = 1;
+            return .{ .allocator = env_inst.allocator(), .slot = slot };
+        }
+
+        pub fn initNearLimit(env_inst: *env.Env, _: env.NearLimitConfig) !Self {
+            env_inst.clock.advance(0, -250);
+            const slot = try env_inst.allocator().create(u64);
+            slot.* = 2;
+            return .{ .allocator = env_inst.allocator(), .slot = slot };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.destroy(self.slot);
+        }
+
+        pub fn step(_: *Self, _: Action) void {}
+
+        pub fn projectToModel(_: *const Self) Model.State {
+            return .{};
+        }
+    };
+
+    const Runner = ShadowRunner(Model, InitClockMutatingSut, Action);
+
+    // 1. Default init(*Env) mutating mono_ns is caught even on an empty trace
+    //    and with check_initial_state = false, while deinit cleans up allocations.
+    const init_res = Runner.runTrace(&.{}, .{
+        .backing_allocator = std.testing.allocator,
+        .check_initial_state = false,
+    });
+    try std.testing.expect(!init_res.passed);
+    try std.testing.expectEqual(@as(usize, 0), init_res.steps_executed);
+    const init_fail = init_res.failure.?;
+    try std.testing.expect(init_fail.initial_state_failure);
+    try std.testing.expectEqual(@as(usize, 0), init_fail.step_index);
+    try std.testing.expectEqual(FailureKind.invariant_violation, init_fail.signature.failure_kind);
+    try std.testing.expectEqual(FailureOrigin.sut, init_fail.signature.origin);
+    try std.testing.expectEqualStrings("sut_clock_mutation", init_fail.signature.failed_invariant_id);
+
+    // 2. initNearLimit(*Env, NearLimitConfig) mutating wall_ns is also caught.
+    const near_res = Runner.runTrace(&.{}, .{
+        .backing_allocator = std.testing.allocator,
+        .near_limit = .{},
+        .check_initial_state = false,
+    });
+    try std.testing.expect(!near_res.passed);
+    const near_fail = near_res.failure.?;
+    try std.testing.expect(near_fail.initial_state_failure);
+    try std.testing.expectEqual(FailureKind.invariant_violation, near_fail.signature.failure_kind);
+    try std.testing.expectEqual(FailureOrigin.sut, near_fail.signature.origin);
+    try std.testing.expectEqualStrings("sut_clock_mutation", near_fail.signature.failed_invariant_id);
 }
