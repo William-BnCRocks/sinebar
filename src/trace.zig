@@ -543,6 +543,7 @@ pub fn encodeTraceInto(
         const payload_start = list.items.len;
 
         const plan_bytes = step.fault_plan.toBytes();
+        if (!isValidStepFaultPlanBytes(plan_bytes)) return error.CorruptTraceRecord;
         list.appendSliceBounded(&plan_bytes) catch return error.BufferTooSmall;
         try encodeValueBounded(Action, step.action, &list);
 
@@ -1101,6 +1102,15 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     try std.testing.expectError(
         error.CorruptTraceRecord,
         decodeTrace(SampleActionV1, std.testing.allocator, bad_reserved_1),
+    );
+
+    // Encoding a StepFaultPlan with an unknown fault kind tag must fail loudly
+    var bad_plan = env.StepFaultPlan.none;
+    bad_plan.stream_fault_kind = 99;
+    const bad_enc_steps = [_]Step{.{ .fault_plan = bad_plan, .action = .reset }};
+    try std.testing.expectError(
+        error.CorruptTraceRecord,
+        encodeTrace(SampleActionV1, std.testing.allocator, &bad_enc_steps),
     );
 
     // Human-readable trace printer and .zig regression emitter
