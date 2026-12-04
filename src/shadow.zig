@@ -130,14 +130,38 @@ fn checkSutInvariants(comptime Sut: type, sut_ptr: *const Sut) ?[]const u8 {
     return null;
 }
 
+fn findStructMismatchPath(
+    comptime T: type,
+    comptime prefix: []const u8,
+    expected: T,
+    actual: T,
+) ?[]const u8 {
+    const info = @typeInfo(T);
+    if (info == .@"struct" and !@hasDecl(T, "canonicalView")) {
+        inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, FieldT| {
+            const exp_val: FieldT = @field(expected, field_name);
+            const act_val: FieldT = @field(actual, field_name);
+            if (!hash.canonicalEql(exp_val, act_val)) {
+                const path = if (prefix.len == 0) field_name else prefix ++ "." ++ field_name;
+                if (comptime (@typeInfo(FieldT) == .@"struct" and !@hasDecl(FieldT, "canonicalView"))) {
+                    if (findStructMismatchPath(FieldT, path, exp_val, act_val)) |nested| {
+                        return nested;
+                    }
+                }
+                return path;
+            }
+        }
+    }
+    return null;
+}
+
 /// Computes a stable, step-index-independent discriminator for a projection
 /// mismatch between `expected` (Model) and `actual` (SUT projection).
 ///
 /// Uses `Model.mismatchId(expected, actual)` when declared; otherwise, for
-/// canonical struct states without a custom `canonicalView`, returns the static
-/// name of the first differing top-level field. Nested plain struct fields share
-/// their enclosing top-level field ID; models that need finer-grained
-/// discrimination across nested sub-fields should declare `Model.mismatchId`.
+/// canonical struct states without a custom `canonicalView`, recurses at
+/// comptime through plain nested structs to return the static dotted path of
+/// the first differing field (e.g., `"nested.b"`).
 fn projectionMismatchId(
     comptime Model: type,
     comptime StateT: type,
@@ -166,17 +190,7 @@ fn projectionMismatchId(
         @compileError("shadow: Model.mismatchId parameters must be *const State or State");
     }
 
-    const info = @typeInfo(StateT);
-    if (info == .@"struct" and !@hasDecl(StateT, "canonicalView")) {
-        inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, FieldT| {
-            const exp_val: FieldT = @field(expected.*, field_name);
-            const act_val: FieldT = @field(actual.*, field_name);
-            if (!hash.canonicalEql(exp_val, act_val)) {
-                return field_name;
-            }
-        }
-    }
-    return "";
+    return findStructMismatchPath(StateT, "", expected.*, actual.*) orelse "";
 }
 
 fn initModel(comptime Model: type, comptime StateT: type, near_limit: ?env.NearLimitConfig) StateT {
@@ -474,15 +488,36 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 const pre_live_bytes = env_inst.alloc.liveBytes();
                 env_inst.beginStep(step.fault_plan);
                 // Snapshot the planned clock after beginStep and before the SUT
-                // runs so the model always observes the planned clock and any
-                // unintended SUT clock mutation cannot leak into later steps.
+                // runs; any SUT-side clock mutation is a SUT-origin violation.
                 const step_clock = env_inst.clock;
                 const sut_err = callSutStep(Sut, Action, &sut, &env_inst, step.action);
+                const clock_mutated = env_inst.clock.mono_ns != step_clock.mono_ns or
+                    env_inst.clock.wall_ns != step_clock.wall_ns;
                 env_inst.clock = step_clock;
                 const odo = env_inst.endStep();
 
                 if (odo.oom_injected) {
                     oom_injections += 1;
+                }
+
+                if (clock_mutated) {
+                    return .{
+                        .passed = false,
+                        .steps_executed = idx + 1,
+                        .oom_injections = oom_injections,
+                        .expected_rejections = expected_rejections,
+                        .failure = .{
+                            .step_index = idx,
+                            .oom_injected = odo.oom_injected,
+                            .signature = .{
+                                .failure_kind = .invariant_violation,
+                                .origin = .sut,
+                                .oom_injected = odo.oom_injected,
+                                .failed_invariant_id = "sut_clock_mutation",
+                                .error_code = sut_err orelse "",
+                            },
+                        },
+                    };
                 }
 
                 const is_injected_oom = odo.oom_injected and
@@ -1120,14 +1155,15 @@ test "ShadowRunner detects OOM domain corruption, OOM allocation leaks, clock dr
     try std.testing.expect(fb_res.passed);
     try std.testing.expectEqual(@as(usize, 1), fb_res.oom_injections);
 
-    // 3. Model receives pre-SUT planned clock, catching SUT's illegal clock advance.
+    // 3. Runner catches illegal SUT clock mutation directly as a SUT-origin violation.
     const clk_steps = [_]Runner.Step{
         .{ .fault_plan = .{ .mono_delta_ns = 10 }, .action = .record_time },
     };
     const clk_res = Runner.runTrace(&clk_steps, .{});
     try std.testing.expect(!clk_res.passed);
-    try std.testing.expectEqual(FailureKind.state_mismatch, clk_res.signature().?.failure_kind);
-    try std.testing.expectEqualStrings("ts", clk_res.signature().?.failed_invariant_id);
+    try std.testing.expectEqual(FailureKind.invariant_violation, clk_res.signature().?.failure_kind);
+    try std.testing.expectEqual(FailureOrigin.sut, clk_res.signature().?.origin);
+    try std.testing.expectEqualStrings("sut_clock_mutation", clk_res.signature().?.failed_invariant_id);
 
     // 4. Error-mismatch signatures distinguish expected model errors (ErrA vs ErrB).
     const err_a = Runner.runTrace(&.{.{ .action = .reject_a }}, .{}).signature().?;
@@ -1393,4 +1429,87 @@ test "ShadowRunner preserves oom_injected and model/SUT origin in FailureSignatu
     defer shrunk_leak.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), shrunk_leak.shrunk_len);
     try std.testing.expectEqual(Action.leak_on_deinit, shrunk_leak.steps[0].action);
+}
+
+test "ShadowRunner detects silent SUT clock mutations and distinguishes nested struct mismatch paths" {
+    const Action = enum(u8) {
+        silent_clock_mutate,
+        noop,
+        corrupt_nested_a,
+        corrupt_nested_b,
+    };
+
+    const Model = struct {
+        pub const Nested = struct {
+            a: u32 = 0,
+            b: u32 = 0,
+        };
+        pub const State = struct {
+            nested: Nested = .{},
+        };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn step(_: *State, _: Action) void {}
+    };
+
+    const Sut = struct {
+        const Self = @This();
+        nested: Model.Nested = .{},
+
+        pub fn init() Self {
+            return .{};
+        }
+
+        pub fn step(self: *Self, env_inst: *env.Env, action: Action) void {
+            switch (action) {
+                .silent_clock_mutate => {
+                    // Mutates env_inst.clock without writing it to projected state.
+                    env_inst.clock.advance(1000, -500);
+                },
+                .noop => {},
+                .corrupt_nested_a => self.nested.a = 1,
+                .corrupt_nested_b => self.nested.b = 2,
+            }
+        }
+
+        pub fn projectToModel(self: *const Self) Model.State {
+            return .{ .nested = self.nested };
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+
+    // 1. Silent SUT clock mutation is caught on step 0 even when projection is unchanged.
+    const clk_steps = [_]Runner.Step{
+        .{ .action = .silent_clock_mutate },
+        .{ .action = .noop },
+    };
+    const clk_res = Runner.runTrace(&clk_steps, .{});
+    try std.testing.expect(!clk_res.passed);
+    try std.testing.expectEqual(@as(usize, 0), clk_res.failure.?.step_index);
+    const clk_sig = clk_res.signature().?;
+    try std.testing.expectEqual(FailureKind.invariant_violation, clk_sig.failure_kind);
+    try std.testing.expectEqual(FailureOrigin.sut, clk_sig.origin);
+    try std.testing.expectEqualStrings("sut_clock_mutation", clk_sig.failed_invariant_id);
+
+    // 2. Nested struct subfields emit distinct dotted mismatch IDs and do not collapse during shrinking.
+    const sig_a = Runner.runTrace(&.{.{ .action = .corrupt_nested_a }}, .{}).signature().?;
+    const sig_b = Runner.runTrace(&.{.{ .action = .corrupt_nested_b }}, .{}).signature().?;
+    try std.testing.expectEqualStrings("nested.a", sig_a.failed_invariant_id);
+    try std.testing.expectEqualStrings("nested.b", sig_b.failed_invariant_id);
+    try std.testing.expect(!sig_a.eql(sig_b));
+
+    const mixed_steps = [_]Runner.Step{
+        .{ .action = .noop },
+        .{ .action = .corrupt_nested_b },
+        .{ .action = .corrupt_nested_a },
+    };
+    var shrunk = try Runner.shrinkFailure(std.testing.allocator, &mixed_steps, sig_b, .{}, .{});
+    defer shrunk.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), shrunk.shrunk_len);
+    try std.testing.expectEqual(Action.corrupt_nested_b, shrunk.steps[0].action);
+    try std.testing.expectEqualStrings("nested.b", shrunk.signature.failed_invariant_id);
 }
