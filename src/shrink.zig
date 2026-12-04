@@ -184,6 +184,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             if (try self.matches(trace_steps)) return;
             ptr.* = orig;
             if (self.hit_eval_budget) return;
+            if (comptime @typeInfo(T).int.bits < 2) return;
 
             var lo: T = 0;
             var hi: T = orig;
@@ -209,6 +210,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             if (try self.matches(trace_steps)) return;
             ptr.* = orig;
             if (self.hit_eval_budget) return;
+            if (comptime @typeInfo(T).int.bits < 2) return;
 
             // If negative, prefer flipping to positive magnitude when representable.
             var cur = orig;
@@ -315,6 +317,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                     if (try self.matches(trace_steps)) return;
                     Accessor.write(container_ctx, orig);
                     if (self.hit_eval_budget) return;
+                    if (comptime info.bits < 2) return;
 
                     const U = @Int(.unsigned, info.bits);
                     var lo: FieldT = 0;
@@ -643,10 +646,18 @@ pub fn shrinkTrace(
 
     if (config.max_evals == 0) return error.ZeroEvalBudget;
 
+    // Snapshot any caller-supplied expected_signature before invoking `oracle`
+    // so an oracle reusing a mutable scratch buffer cannot overwrite it on replay.
+    var expected_owned: ?FailureSignature = if (expected_signature) |exp|
+        try exp.dupe(allocator)
+    else
+        null;
+    defer if (expected_owned) |*exp| exp.deinitOwned(allocator);
+
     const Step = trace.TraceStep(Action);
     const initial_sig_opt = try invokeOracle(Action, context, oracle, original_steps);
     const raw_target_sig = initial_sig_opt orelse return error.FailureNotReproduced;
-    if (expected_signature) |exp| {
+    if (expected_owned) |exp| {
         if (!raw_target_sig.eql(exp)) return error.SignatureMismatch;
     }
 
@@ -1020,6 +1031,79 @@ test "shrinkTrace rejects zero eval budget and isolates mutable-buffer oracle si
     defer shrunk.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), shrunk.shrunk_len);
     try std.testing.expectEqualStrings("deep", shrunk.signature.failed_invariant_id);
+
+    // Borrowed expected_signature from MutableOracle's scratch buffer is snapshotted
+    // before replay: matching 2-step trace passes, 1-step trace returns SignatureMismatch.
+    const borrowed_deep_ok = MutableOracle.eval(&ctx, &steps).?;
+    var shrunk_expected = try shrinkTrace(
+        Action,
+        std.testing.allocator,
+        &steps,
+        borrowed_deep_ok,
+        .{},
+        &ctx,
+        MutableOracle.eval,
+    );
+    defer shrunk_expected.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("deep", shrunk_expected.signature.failed_invariant_id);
+
+    const borrowed_deep_mismatch = MutableOracle.eval(&ctx, &steps).?;
+    try std.testing.expectError(
+        error.SignatureMismatch,
+        shrinkTrace(
+            Action,
+            std.testing.allocator,
+            steps[0..1],
+            borrowed_deep_mismatch,
+            .{},
+            &ctx,
+            MutableOracle.eval,
+        ),
+    );
+}
+
+test "shrinkTrace compiles and shrinks 1-bit integer fields (aligned and packed)" {
+    const PackedBits = packed struct {
+        u_bit: u1,
+        i_bit: i1,
+        pad: u6 = 0,
+    };
+    const BitAction = union(enum) {
+        u_one: u1,
+        i_one: i1,
+        packed_bits: PackedBits,
+    };
+    const BitOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(BitAction)) ?FailureSignature {
+            for (steps) |step| {
+                switch (step.action) {
+                    .u_one => |v| if (v == 1) return .{ .failure_kind = .custom, .error_code = "u1_hit" },
+                    .i_one => |v| if (v == -1) return .{ .failure_kind = .custom, .error_code = "i1_hit" },
+                    .packed_bits => |p| if (p.u_bit == 1) return .{ .failure_kind = .custom, .error_code = "packed_u1_hit" },
+                }
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const u_steps = [_]trace.TraceStep(BitAction){.{ .action = .{ .u_one = 1 } }};
+    var shrunk_u = try shrinkTrace(BitAction, alloc, &u_steps, null, .{}, {}, BitOracle.eval);
+    defer shrunk_u.deinit(alloc);
+    try std.testing.expectEqual(@as(u1, 1), shrunk_u.steps[0].action.u_one);
+
+    const i_steps = [_]trace.TraceStep(BitAction){.{ .action = .{ .i_one = -1 } }};
+    var shrunk_i = try shrinkTrace(BitAction, alloc, &i_steps, null, .{}, {}, BitOracle.eval);
+    defer shrunk_i.deinit(alloc);
+    try std.testing.expectEqual(@as(i1, -1), shrunk_i.steps[0].action.i_one);
+
+    const p_steps = [_]trace.TraceStep(BitAction){.{
+        .action = .{ .packed_bits = .{ .u_bit = 1, .i_bit = -1 } },
+    }};
+    var shrunk_p = try shrinkTrace(BitAction, alloc, &p_steps, null, .{}, {}, BitOracle.eval);
+    defer shrunk_p.deinit(alloc);
+    try std.testing.expectEqual(@as(u1, 1), shrunk_p.steps[0].action.packed_bits.u_bit);
+    try std.testing.expectEqual(@as(i1, 0), shrunk_p.steps[0].action.packed_bits.i_bit);
 }
 
 test "shrinkTrace rejects non-reproducing trace and mismatched expected signature" {

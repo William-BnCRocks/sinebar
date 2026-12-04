@@ -135,8 +135,9 @@ fn checkSutInvariants(comptime Sut: type, sut_ptr: *const Sut) ?[]const u8 {
 ///
 /// Uses `Model.mismatchId(expected, actual)` when declared; otherwise, for
 /// canonical struct states without a custom `canonicalView`, returns the static
-/// name of the first differing field so distinct projection corruptions never
-/// collapse into the same `FailureSignature` during shrinking.
+/// name of the first differing top-level field. Nested plain struct fields share
+/// their enclosing top-level field ID; models that need finer-grained
+/// discrimination across nested sub-fields should declare `Model.mismatchId`.
 fn projectionMismatchId(
     comptime Model: type,
     comptime StateT: type,
