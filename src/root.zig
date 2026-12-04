@@ -5,6 +5,8 @@ pub const poisons = @import("poisons.zig");
 pub const hash = @import("hash.zig");
 pub const trace = @import("trace.zig");
 pub const bfs = @import("bfs.zig");
+pub const shrink = @import("shrink.zig");
+pub const shadow = @import("shadow.zig");
 
 pub const Env = env.Env;
 pub const VirtualClock = env.VirtualClock;
@@ -34,6 +36,19 @@ pub const BfsStatus = bfs.BfsStatus;
 pub const BfsConfig = bfs.BfsConfig;
 pub const BfsResult = bfs.BfsResult;
 pub const replayTrace = bfs.replayTrace;
+
+pub const FailureKind = shrink.FailureKind;
+pub const FailureOrigin = shrink.FailureOrigin;
+pub const FailureSignature = shrink.FailureSignature;
+pub const ShrinkConfig = shrink.ShrinkConfig;
+pub const ShrinkResult = shrink.ShrinkResult;
+pub const shrinkTrace = shrink.shrinkTrace;
+
+pub const ShadowRunner = shadow.ShadowRunner;
+pub const ShadowConfig = shadow.ShadowConfig;
+pub const FailureInfo = shadow.FailureInfo;
+pub const RunSummary = shadow.RunSummary;
+pub const SeededRunResult = shadow.SeededRunResult;
 
 pub const version = "0.0.0";
 pub const sbtr_magic: [4]u8 = "SBTR".*;
@@ -88,4 +103,6 @@ test {
     _ = hash;
     _ = trace;
     _ = bfs;
+    _ = shrink;
+    _ = shadow;
 }

@@ -244,10 +244,33 @@ pub fn build(b: *std.Build) void {
     });
     const run_example_lease_tests = b.addRunArtifact(example_lease_tests);
 
+    const shadow_shrink_options = b.addOptions();
+    shadow_shrink_options.addOption(bool, "is_native_target", target.query.isNative());
+    shadow_shrink_options.addOption([]const u8, "zig_exe_path", b.graph.zig_exe);
+    shadow_shrink_options.addOptionPath("sinebar_root_path", b.path("src/root.zig"));
+    shadow_shrink_options.addOptionPath("fixture_root_path", b.path("examples/shadow_shrink.zig"));
+    const shadow_shrink_options_mod = shadow_shrink_options.createModule();
+
+    const example_shadow_mod = b.createModule(.{
+        .root_source_file = b.path("examples/shadow_shrink.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "sinebar", .module = sinebar_mod },
+            .{ .name = "shadow_shrink_options", .module = shadow_shrink_options_mod },
+        },
+    });
+    const example_shadow_tests = b.addTest(.{
+        .name = "example-shadow-shrink",
+        .root_module = example_shadow_mod,
+    });
+    const run_example_shadow_tests = b.addRunArtifact(example_shadow_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_example_alloc_tests.step);
     test_step.dependOn(&run_example_lease_tests.step);
+    test_step.dependOn(&run_example_shadow_tests.step);
 
     const audit_step = b.step("audit", "Run Debug, ReleaseSafe, and ReleaseFast verification matrix");
     addAuditMatrix(b, audit_step, .{
@@ -262,6 +285,16 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("examples/alloc_store.zig"),
         .target = target,
         .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        .profile = profile,
+    });
+    addAuditMatrix(b, audit_step, .{
+        .name = "example-shadow-shrink-audit",
+        .root_source_file = b.path("examples/shadow_shrink.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sinebar", .module = sinebar_mod },
+            .{ .name = "shadow_shrink_options", .module = shadow_shrink_options_mod },
+        },
         .profile = profile,
     });
     const lease_audit_modes = [_]struct {
