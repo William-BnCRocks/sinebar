@@ -1,0 +1,1152 @@
+const std = @import("std");
+const env = @import("env.zig");
+const hash_mod = @import("hash.zig");
+const trace = @import("trace.zig");
+
+pub const BfsStatus = enum {
+    completed,
+    budget_exhausted,
+    safety_violation,
+    deadlock,
+    livelock,
+    rejected_step,
+};
+
+pub fn BfsConfig(comptime State: type) type {
+    return struct {
+        initial_state: ?State = null,
+        max_states: usize = 4096,
+        max_depth: u32 = 32,
+        /// When > 0 and `Model` declares `pub fn progressMetric(state: *const State) u64`,
+        /// flags `.livelock` when a path executes `max_stutter_steps` consecutive steps
+        /// without changing `progressMetric(&state)` or closes a non-progressing cycle.
+        max_stutter_steps: u32 = 0,
+    };
+}
+
+pub fn BfsResult(comptime State: type, comptime Action: type) type {
+    const Step = trace.TraceStep(Action);
+    return struct {
+        status: BfsStatus,
+        explored_states: usize,
+        explored_transitions: usize,
+        max_depth_reached: u32,
+        failed_invariant: ?[]const u8 = null,
+        failing_state: ?State = null,
+        counterexample: []Step = &.{},
+
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            if (self.counterexample.len > 0) {
+                allocator.free(self.counterexample);
+                self.counterexample = &.{};
+            }
+        }
+    };
+}
+
+pub fn ReplayResult(comptime State: type) type {
+    return struct {
+        status: BfsStatus,
+        failed_invariant: ?[]const u8 = null,
+        /// `null` for initial-state invariant violations (before step 0);
+        /// `0..steps.len - 1` for step failures; `steps.len` for post-trace deadlock.
+        failed_step_index: ?usize = null,
+        final_state: State,
+    };
+}
+
+fn BfsStateContext(comptime Model: type) type {
+    const State = Model.State;
+    return struct {
+        pub fn hash(self: @This(), key: State) u32 {
+            _ = self;
+            if (@hasDecl(Model, "hashOverride")) {
+                return callModelStateFn(u32, Model, "hashOverride", &key);
+            }
+            const h64 = hash_mod.canonicalHash(key);
+            return @truncate(h64 ^ (h64 >> 32));
+        }
+
+        pub fn eql(self: @This(), a: State, b: State, b_index: usize) bool {
+            _ = self;
+            _ = b_index;
+            return hash_mod.canonicalEql(a, b);
+        }
+    };
+}
+
+fn callModelStateFn(
+    comptime ReturnT: type,
+    comptime Model: type,
+    comptime decl_name: []const u8,
+    state_ptr: *const Model.State,
+) ReturnT {
+    const func = @field(Model, decl_name);
+    const fn_info = @typeInfo(@TypeOf(func)).@"fn";
+    comptime {
+        if (fn_info.param_types.len != 1) {
+            @compileError("bfs: " ++ @typeName(Model) ++ "." ++ decl_name ++ " must accept 1 state parameter");
+        }
+    }
+    const ParamT = fn_info.param_types[0] orelse return func(state_ptr);
+    if (ParamT == *const Model.State) {
+        return func(state_ptr);
+    }
+    if (ParamT == Model.State) {
+        return func(state_ptr.*);
+    }
+    @compileError("bfs: " ++ @typeName(Model) ++ "." ++ decl_name ++ " parameter must be *const State or State");
+}
+
+/// Checks all `pub fn inv_*(state) bool` predicates and optional `checkInvariants(state) ?[]const u8`
+/// on `Model`. Returns the name of the first violated invariant, or `null` if all hold.
+pub fn checkStateInvariants(comptime Model: type, state_ptr: *const Model.State) ?[]const u8 {
+    const model_info = @typeInfo(Model);
+    if (model_info != .@"struct") {
+        @compileError("bfs: Model must be a struct container: " ++ @typeName(Model));
+    }
+    inline for (model_info.@"struct".decl_names) |decl_name| {
+        if (comptime std.mem.startsWith(u8, decl_name, "inv_")) {
+            const ok = callModelStateFn(bool, Model, decl_name, state_ptr);
+            if (!ok) return decl_name;
+        }
+    }
+    if (@hasDecl(Model, "checkInvariants")) {
+        return callModelStateFn(?[]const u8, Model, "checkInvariants", state_ptr);
+    }
+    return null;
+}
+
+pub fn isStateTerminal(comptime Model: type, state_ptr: *const Model.State) bool {
+    if (@hasDecl(Model, "isTerminal")) {
+        return callModelStateFn(bool, Model, "isTerminal", state_ptr);
+    }
+    return false;
+}
+
+fn hasProgressMetric(comptime Model: type) bool {
+    return @hasDecl(Model, "progressMetric");
+}
+
+fn evalProgressMetric(comptime Model: type, state_ptr: *const Model.State) u64 {
+    if (comptime hasProgressMetric(Model)) {
+        return callModelStateFn(u64, Model, "progressMetric", state_ptr);
+    }
+    return 0;
+}
+
+fn faultPlanForAction(comptime Model: type, action: anytype) env.StepFaultPlan {
+    if (@hasDecl(Model, "traceFaultPlan")) {
+        return Model.traceFaultPlan(action);
+    }
+    return .none;
+}
+
+fn applyModelStep(comptime Model: type, state_ptr: *Model.State, action: anytype) bool {
+    const fn_info = @typeInfo(@TypeOf(Model.step)).@"fn";
+    const RetT = fn_info.return_type.?;
+    return switch (@typeInfo(RetT)) {
+        .void => {
+            Model.step(state_ptr, action);
+            return true;
+        },
+        .bool => Model.step(state_ptr, action),
+        .error_union => {
+            Model.step(state_ptr, action) catch return false;
+            return true;
+        },
+        else => @compileError("bfs: Model.step must return void, bool, or !void"),
+    };
+}
+
+/// Exhaustive small-scope Breadth-First Search model checker storing full canonical
+/// value states with exact equality on hash collision, `inv_*` safety checking,
+/// declared terminal states (`isTerminal`), livelock stutter-step and non-progressing
+/// cycle detection (`progressMetric` + `max_stutter_steps`), and unambiguous
+/// `.completed` vs. `.budget_exhausted` reporting.
+///
+/// Terminal states are always kept distinct from non-terminal states during visited
+/// deduplication (even if a custom `canonicalView()` projects them to the same value)
+/// and never participate in same-progress livelock cycles.
+pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
+    comptime {
+        if (!@hasDecl(Model, "State")) {
+            @compileError("bfs: Model must declare pub const State");
+        }
+        if (!hash_mod.isCanonicalType(Model.State)) {
+            @compileError("bfs: Model.State must satisfy canonicalHash (no raw pointers or unnormalized slices without canonicalView)");
+        }
+        _ = trace.TraceStep(Action);
+    }
+
+    const State = Model.State;
+    const Step = trace.TraceStep(Action);
+    const StateContext = BfsStateContext(Model);
+    const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
+    const no_parent: u32 = std.math.maxInt(u32);
+    const no_edge: u32 = std.math.maxInt(u32);
+
+    const VisitedKey = struct {
+        state: State,
+        stutter_run: u32,
+        progress: u64,
+        is_terminal: bool,
+    };
+
+    const VisitedKeyContext = struct {
+        pub fn hash(self: @This(), key: VisitedKey) u32 {
+            _ = self;
+            const base_h = StateContext.hash(.{}, key.state);
+            if (key.stutter_run == 0 and key.progress == 0 and !key.is_terminal) return base_h;
+            const prog_mix: u32 = @truncate(key.progress ^ (key.progress >> 32));
+            const term_mix: u32 = if (key.is_terminal) 0x85eb_ca6b else 0;
+            return base_h ^ (key.stutter_run *% 0x9e37_79b1) ^ (prog_mix *% 0xc2b2_ae35) ^ term_mix;
+        }
+
+        pub fn eql(self: @This(), a: VisitedKey, b: VisitedKey, b_index: usize) bool {
+            _ = self;
+            if (a.is_terminal != b.is_terminal or a.stutter_run != b.stutter_run or a.progress != b.progress) return false;
+            return StateContext.eql(.{}, a.state, b.state, b_index);
+        }
+    };
+
+    const ProgressStateKey = struct {
+        state: State,
+        progress: u64,
+    };
+
+    const ProgressStateContext = struct {
+        pub fn hash(self: @This(), key: ProgressStateKey) u32 {
+            _ = self;
+            const base_h = StateContext.hash(.{}, key.state);
+            const prog_mix: u32 = @truncate(key.progress ^ (key.progress >> 32));
+            return base_h ^ (prog_mix *% 0xc2b2_ae35);
+        }
+
+        pub fn eql(self: @This(), a: ProgressStateKey, b: ProgressStateKey, b_index: usize) bool {
+            _ = self;
+            if (a.progress != b.progress) return false;
+            return StateContext.eql(.{}, a.state, b.state, b_index);
+        }
+    };
+
+    const StateNode = struct {
+        parent_idx: u32 = no_parent,
+        depth: u32 = 0,
+        stutter_run: u32 = 0,
+        progress: u64 = 0,
+        state_id: u32 = 0,
+        via_action: ?Action = null,
+    };
+
+    const SameProgressEdge = struct {
+        to: u32,
+        action: Action,
+        next_edge: u32,
+    };
+
+    const VisitedMap = std.ArrayHashMapUnmanaged(VisitedKey, StateNode, VisitedKeyContext, true);
+    const StateIndexMap = std.ArrayHashMapUnmanaged(ProgressStateKey, u32, ProgressStateContext, true);
+
+    return struct {
+        pub const Config = BfsConfig(State);
+        pub const Result = BfsResult(State, Action);
+
+        fn buildPathTo(
+            allocator: std.mem.Allocator,
+            nodes: []const StateNode,
+            target_idx: u32,
+            trailing_action: ?Action,
+        ) error{OutOfMemory}![]Step {
+            const base_len: usize = if (target_idx == no_parent) 0 else @intCast(nodes[target_idx].depth);
+            const total_len = base_len + @as(usize, if (trailing_action != null) 1 else 0);
+            if (total_len == 0) return &.{};
+
+            const out = try allocator.alloc(Step, total_len);
+            if (trailing_action) |act| {
+                out[total_len - 1] = .{
+                    .fault_plan = faultPlanForAction(Model, act),
+                    .action = act,
+                };
+            }
+
+            var cursor_idx: u32 = target_idx;
+            var pos: usize = base_len;
+            while (pos > 0) {
+                pos -= 1;
+                const node = nodes[cursor_idx];
+                const act = node.via_action.?;
+                out[pos] = .{
+                    .fault_plan = faultPlanForAction(Model, act),
+                    .action = act,
+                };
+                cursor_idx = node.parent_idx;
+            }
+            return out;
+        }
+
+        fn appendUniqueSameProgressEdge(
+            edges: *std.ArrayList(SameProgressEdge),
+            first_out_edge: *std.ArrayList(u32),
+            edge_seen: *std.AutoHashMapUnmanaged(u64, void),
+            allocator: std.mem.Allocator,
+            from: u32,
+            to: u32,
+            action: Action,
+        ) error{OutOfMemory}!void {
+            const pair_key: u64 = (@as(u64, from) << 32) | @as(u64, to);
+            const gop = try edge_seen.getOrPut(allocator, pair_key);
+            if (gop.found_existing) return;
+            const new_edge_idx: u32 = @intCast(edges.items.len);
+            const prev_head = first_out_edge.items[from];
+            try edges.append(allocator, .{
+                .to = to,
+                .action = action,
+                .next_edge = prev_head,
+            });
+            first_out_edge.items[from] = new_edge_idx;
+        }
+
+        const CycleTrace = struct {
+            steps: []Step,
+            final_state: State,
+        };
+
+        /// Searches the same-progress state subgraph for a directed path `start_state_id -> ... -> goal_state_id`.
+        /// If found and verified as concrete non-progressing replay, returns an unrolled livelock
+        /// counterexample starting at `init`, reaching `start_state_id`, and repeating the cycle
+        /// until `max_stutter_steps` consecutive non-progressing steps occur.
+        fn findAndUnrollSameProgressCycle(
+            allocator: std.mem.Allocator,
+            states: []const ProgressStateKey,
+            state_first_nodes: []const u32,
+            nodes: []const StateNode,
+            edges: []const SameProgressEdge,
+            first_out_edge: []const u32,
+            start_state_id: u32,
+            goal_state_id: u32,
+            closing_action: Action,
+            max_stutter_steps: u32,
+        ) error{OutOfMemory}!?CycleTrace {
+            const state_count = states.len;
+            const prev_state = try allocator.alloc(u32, state_count);
+            defer allocator.free(prev_state);
+            @memset(prev_state, no_parent);
+
+            const prev_action = try allocator.alloc(?Action, state_count);
+            defer allocator.free(prev_action);
+            @memset(prev_action, null);
+
+            const seen = try allocator.alloc(bool, state_count);
+            defer allocator.free(seen);
+            @memset(seen, false);
+
+            var queue: std.ArrayList(u32) = .empty;
+            defer queue.deinit(allocator);
+
+            seen[start_state_id] = true;
+            try queue.append(allocator, start_state_id);
+
+            var q_head: usize = 0;
+            var found = (start_state_id == goal_state_id);
+            while (!found and q_head < queue.items.len) : (q_head += 1) {
+                const u = queue.items[q_head];
+                var edge_idx = first_out_edge[u];
+                while (edge_idx != no_edge) : (edge_idx = edges[edge_idx].next_edge) {
+                    const e = edges[edge_idx];
+                    if (seen[e.to]) continue;
+                    seen[e.to] = true;
+                    prev_state[e.to] = u;
+                    prev_action[e.to] = e.action;
+                    if (e.to == goal_state_id) {
+                        found = true;
+                        break;
+                    }
+                    try queue.append(allocator, e.to);
+                }
+            }
+
+            if (!found) return null;
+
+            // Reconstruct cycle actions: start_state_id -> ... -> goal_state_id -> start_state_id
+            var cycle_rev: std.ArrayList(Action) = .empty;
+            defer cycle_rev.deinit(allocator);
+
+            try cycle_rev.append(allocator, closing_action);
+            var walk: u32 = goal_state_id;
+            while (walk != start_state_id) {
+                try cycle_rev.append(allocator, prev_action[walk].?);
+                walk = prev_state[walk];
+            }
+
+            const cycle_len = cycle_rev.items.len;
+            const cycle_steps = try allocator.alloc(Step, cycle_len);
+            defer allocator.free(cycle_steps);
+            for (0..cycle_len) |i| {
+                const act = cycle_rev.items[cycle_len - 1 - i];
+                cycle_steps[i] = .{
+                    .fault_plan = faultPlanForAction(Model, act),
+                    .action = act,
+                };
+            }
+
+            const start_node_idx = state_first_nodes[start_state_id];
+            const prefix = try buildPathTo(allocator, nodes, start_node_idx, null);
+            defer if (prefix.len > 0) allocator.free(prefix);
+
+            const existing_stutter: usize = @intCast(nodes[start_node_idx].stutter_run);
+            const needed_stutter: usize = @intCast(max_stutter_steps);
+            const repeat_steps: usize = if (existing_stutter >= needed_stutter)
+                1
+            else
+                needed_stutter - existing_stutter;
+
+            const total_len = std.math.add(usize, prefix.len, repeat_steps) catch return error.OutOfMemory;
+            const out = try allocator.alloc(Step, total_len);
+            errdefer allocator.free(out);
+            if (prefix.len > 0) {
+                @memcpy(out[0..prefix.len], prefix);
+            }
+
+            var final_state = states[start_state_id].state;
+            const expected_progress = states[start_state_id].progress;
+            var i: usize = 0;
+            while (i < repeat_steps) : (i += 1) {
+                const step_entry = cycle_steps[i % cycle_len];
+                out[prefix.len + i] = step_entry;
+                if (isStateTerminal(Model, &final_state)) {
+                    allocator.free(out);
+                    return null;
+                }
+                if (!applyModelStep(Model, &final_state, step_entry.action)) {
+                    allocator.free(out);
+                    return null;
+                }
+                if (checkStateInvariants(Model, &final_state) != null) {
+                    allocator.free(out);
+                    return null;
+                }
+                if (evalProgressMetric(Model, &final_state) != expected_progress) {
+                    allocator.free(out);
+                    return null;
+                }
+            }
+
+            return .{
+                .steps = out,
+                .final_state = final_state,
+            };
+        }
+
+        pub fn check(allocator: std.mem.Allocator, config: Config) error{OutOfMemory}!Result {
+            if (config.max_states == 0) {
+                return .{
+                    .status = .budget_exhausted,
+                    .explored_states = 0,
+                    .explored_transitions = 0,
+                    .max_depth_reached = 0,
+                };
+            }
+
+            const init_state: State = config.initial_state orelse Model.init();
+            if (checkStateInvariants(Model, &init_state)) |inv_name| {
+                return .{
+                    .status = .safety_violation,
+                    .explored_states = 1,
+                    .explored_transitions = 0,
+                    .max_depth_reached = 0,
+                    .failed_invariant = inv_name,
+                    .failing_state = init_state,
+                    .counterexample = &.{},
+                };
+            }
+
+            const stutter_enabled = (comptime hasProgressMetric(Model)) and (config.max_stutter_steps > 0);
+
+            var visited: VisitedMap = .empty;
+            defer visited.deinit(allocator);
+
+            var state_first_node: StateIndexMap = .empty;
+            defer state_first_node.deinit(allocator);
+
+            var same_progress_edges: std.ArrayList(SameProgressEdge) = .empty;
+            defer same_progress_edges.deinit(allocator);
+
+            var first_out_edge: std.ArrayList(u32) = .empty;
+            defer first_out_edge.deinit(allocator);
+
+            var same_progress_edge_seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer same_progress_edge_seen.deinit(allocator);
+
+            const init_is_terminal = isStateTerminal(Model, &init_state);
+            const init_progress = evalProgressMetric(Model, &init_state);
+            try visited.putContext(
+                allocator,
+                .{
+                    .state = init_state,
+                    .stutter_run = 0,
+                    .progress = if (stutter_enabled) init_progress else 0,
+                    .is_terminal = init_is_terminal,
+                },
+                .{
+                    .parent_idx = no_parent,
+                    .depth = 0,
+                    .stutter_run = 0,
+                    .progress = init_progress,
+                    .state_id = 0,
+                    .via_action = null,
+                },
+                .{},
+            );
+            if (stutter_enabled and !init_is_terminal) {
+                try state_first_node.putContext(allocator, .{ .state = init_state, .progress = init_progress }, 0, .{});
+                try first_out_edge.append(allocator, no_edge);
+            }
+
+            var queue_head: usize = 0;
+            var explored_transitions: usize = 0;
+            var max_depth_reached: u32 = 0;
+            var had_unexplored_successor = false;
+
+            while (queue_head < visited.count()) : (queue_head += 1) {
+                const curr_idx: u32 = @intCast(queue_head);
+                const curr_state = visited.keys()[queue_head].state;
+                const curr_meta = visited.values()[queue_head];
+
+                if (curr_meta.depth > max_depth_reached) {
+                    max_depth_reached = curr_meta.depth;
+                }
+
+                if (isStateTerminal(Model, &curr_state)) {
+                    continue;
+                }
+
+                var actions_buf: [max_actions_per_state]Action = undefined;
+                const candidate_actions = Model.actions(&curr_state, &actions_buf);
+
+                var accepted_for_state: usize = 0;
+                for (candidate_actions) |action| {
+                    var next_state = curr_state;
+                    if (!applyModelStep(Model, &next_state, action)) {
+                        continue;
+                    }
+                    accepted_for_state += 1;
+                    explored_transitions += 1;
+
+                    if (checkStateInvariants(Model, &next_state)) |inv_name| {
+                        const trace_steps = try buildPathTo(allocator, visited.values(), curr_idx, action);
+                        return .{
+                            .status = .safety_violation,
+                            .explored_states = visited.count(),
+                            .explored_transitions = explored_transitions,
+                            .max_depth_reached = max_depth_reached,
+                            .failed_invariant = inv_name,
+                            .failing_state = next_state,
+                            .counterexample = trace_steps,
+                        };
+                    }
+
+                    const next_progress = evalProgressMetric(Model, &next_state);
+                    const same_progress = (comptime hasProgressMetric(Model)) and (next_progress == curr_meta.progress);
+                    const next_stutter: u32 = if (same_progress) curr_meta.stutter_run +| 1 else 0;
+
+                    if (stutter_enabled and next_stutter >= config.max_stutter_steps) {
+                        const trace_steps = try buildPathTo(allocator, visited.values(), curr_idx, action);
+                        return .{
+                            .status = .livelock,
+                            .explored_states = visited.count(),
+                            .explored_transitions = explored_transitions,
+                            .max_depth_reached = max_depth_reached,
+                            .failing_state = next_state,
+                            .counterexample = trace_steps,
+                        };
+                    }
+
+                    const next_is_terminal = isStateTerminal(Model, &next_state);
+                    const next_progress_key = ProgressStateKey{
+                        .state = next_state,
+                        .progress = next_progress,
+                    };
+                    if (stutter_enabled and same_progress and !next_is_terminal) {
+                        if (state_first_node.getIndexContext(next_progress_key, .{})) |existing_state_idx| {
+                            const target_state_id: u32 = @intCast(existing_state_idx);
+                            if (try findAndUnrollSameProgressCycle(
+                                allocator,
+                                state_first_node.keys(),
+                                state_first_node.values(),
+                                visited.values(),
+                                same_progress_edges.items,
+                                first_out_edge.items,
+                                target_state_id,
+                                curr_meta.state_id,
+                                action,
+                                config.max_stutter_steps,
+                            )) |cycle| {
+                                return .{
+                                    .status = .livelock,
+                                    .explored_states = visited.count(),
+                                    .explored_transitions = explored_transitions,
+                                    .max_depth_reached = max_depth_reached,
+                                    .failing_state = cycle.final_state,
+                                    .counterexample = cycle.steps,
+                                };
+                            }
+                            try appendUniqueSameProgressEdge(
+                                &same_progress_edges,
+                                &first_out_edge,
+                                &same_progress_edge_seen,
+                                allocator,
+                                curr_meta.state_id,
+                                target_state_id,
+                                action,
+                            );
+                        }
+                    }
+
+                    const next_key = VisitedKey{
+                        .state = next_state,
+                        .stutter_run = if (stutter_enabled and !next_is_terminal) next_stutter else 0,
+                        .progress = if (stutter_enabled and !next_is_terminal) next_progress else 0,
+                        .is_terminal = next_is_terminal,
+                    };
+
+                    if (visited.getIndexContext(next_key, .{})) |_| {
+                        continue;
+                    }
+
+                    if (curr_meta.depth >= config.max_depth or visited.count() >= config.max_states) {
+                        had_unexplored_successor = true;
+                        continue;
+                    }
+
+                    const next_depth = curr_meta.depth + 1;
+                    if (next_depth > max_depth_reached) {
+                        max_depth_reached = next_depth;
+                    }
+
+                    const new_idx: u32 = @intCast(visited.count());
+                    var next_state_id: u32 = 0;
+                    if (stutter_enabled and !next_is_terminal) {
+                        const gop = try state_first_node.getOrPutContext(allocator, next_progress_key, .{});
+                        if (!gop.found_existing) {
+                            gop.value_ptr.* = new_idx;
+                            try first_out_edge.append(allocator, no_edge);
+                        }
+                        next_state_id = @intCast(gop.index);
+                        if (same_progress and !gop.found_existing) {
+                            try appendUniqueSameProgressEdge(
+                                &same_progress_edges,
+                                &first_out_edge,
+                                &same_progress_edge_seen,
+                                allocator,
+                                curr_meta.state_id,
+                                next_state_id,
+                                action,
+                            );
+                        }
+                    }
+
+                    try visited.putNoClobberContext(
+                        allocator,
+                        next_key,
+                        .{
+                            .parent_idx = curr_idx,
+                            .depth = next_depth,
+                            .stutter_run = next_stutter,
+                            .progress = next_progress,
+                            .state_id = next_state_id,
+                            .via_action = action,
+                        },
+                        .{},
+                    );
+                }
+
+                if (accepted_for_state == 0 and !isStateTerminal(Model, &curr_state)) {
+                    const trace_steps = try buildPathTo(allocator, visited.values(), curr_idx, null);
+                    return .{
+                        .status = .deadlock,
+                        .explored_states = visited.count(),
+                        .explored_transitions = explored_transitions,
+                        .max_depth_reached = max_depth_reached,
+                        .failing_state = curr_state,
+                        .counterexample = trace_steps,
+                    };
+                }
+            }
+
+            return .{
+                .status = if (had_unexplored_successor) .budget_exhausted else .completed,
+                .explored_states = visited.count(),
+                .explored_transitions = explored_transitions,
+                .max_depth_reached = max_depth_reached,
+            };
+        }
+    };
+}
+
+/// Replays a sequence of `TraceStep(Action)` steps against `Model` from its initial state,
+/// verifying accepted transitions, terminal boundaries, safety invariants (`inv_*`),
+/// livelock stutter bounds (`max_stutter_steps`), and post-trace deadlock status.
+pub fn replayTrace(
+    comptime Model: type,
+    comptime Action: type,
+    steps: []const trace.TraceStep(Action),
+    config: BfsConfig(Model.State),
+) ReplayResult(Model.State) {
+    const State = Model.State;
+    const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
+
+    var state: State = config.initial_state orelse Model.init();
+    if (checkStateInvariants(Model, &state)) |inv_name| {
+        return .{
+            .status = .safety_violation,
+            .failed_invariant = inv_name,
+            .failed_step_index = null,
+            .final_state = state,
+        };
+    }
+
+    var curr_progress = evalProgressMetric(Model, &state);
+    var stutter_run: u32 = 0;
+
+    for (steps, 0..) |step, idx| {
+        if (isStateTerminal(Model, &state)) {
+            return .{
+                .status = .rejected_step,
+                .failed_step_index = idx,
+                .final_state = state,
+            };
+        }
+        var next_state = state;
+        if (!applyModelStep(Model, &next_state, step.action)) {
+            return .{
+                .status = .rejected_step,
+                .failed_step_index = idx,
+                .final_state = state,
+            };
+        }
+        state = next_state;
+
+        if (checkStateInvariants(Model, &state)) |inv_name| {
+            return .{
+                .status = .safety_violation,
+                .failed_invariant = inv_name,
+                .failed_step_index = idx,
+                .final_state = state,
+            };
+        }
+
+        if (comptime hasProgressMetric(Model)) {
+            const next_progress = evalProgressMetric(Model, &state);
+            if (next_progress == curr_progress) {
+                stutter_run +|= 1;
+            } else {
+                stutter_run = 0;
+                curr_progress = next_progress;
+            }
+            if (config.max_stutter_steps > 0 and stutter_run >= config.max_stutter_steps) {
+                return .{
+                    .status = .livelock,
+                    .failed_step_index = idx,
+                    .final_state = state,
+                };
+            }
+        }
+    }
+
+    if (!isStateTerminal(Model, &state)) {
+        var actions_buf: [max_actions_per_state]Action = undefined;
+        const candidate_actions = Model.actions(&state, &actions_buf);
+        var enabled_count: usize = 0;
+        for (candidate_actions) |act| {
+            var probe = state;
+            if (applyModelStep(Model, &probe, act)) {
+                enabled_count += 1;
+            }
+        }
+        if (enabled_count == 0) {
+            return .{
+                .status = .deadlock,
+                .failed_step_index = steps.len,
+                .final_state = state,
+            };
+        }
+    }
+
+    return .{
+        .status = .completed,
+        .final_state = state,
+    };
+}
+
+test "BfsModelChecker Exit Gate 1: forced hash collision verifies exact state equality prevents silent skips" {
+    const Action = enum(u8) { choose_left = 0, choose_right = 1, trigger_right_bug = 2 };
+
+    const ForcedCollisionModel = struct {
+        pub const State = struct {
+            branch: u8 = 0, // 0 = root, 1 = left, 2 = right (collides with left), 3 = bug
+        };
+
+        // Force every state to return the exact same 32-bit hash bucket.
+        pub fn hashOverride(_: *const State) u32 {
+            return 0x0bad_c0de;
+        }
+
+        pub fn init() State {
+            return .{ .branch = 0 };
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            switch (state.branch) {
+                0 => {
+                    out[0] = .choose_left;
+                    out[1] = .choose_right;
+                    return out[0..2];
+                },
+                1 => {
+                    out[0] = .choose_left;
+                    return out[0..1];
+                },
+                2 => {
+                    out[0] = .trigger_right_bug;
+                    return out[0..1];
+                },
+                else => return out[0..0],
+            }
+        }
+
+        pub fn step(state: *State, action: Action) void {
+            switch (action) {
+                .choose_left => state.branch = 1,
+                .choose_right => state.branch = 2,
+                .trigger_right_bug => if (state.branch == 2) {
+                    state.branch = 3;
+                },
+            }
+        }
+
+        pub fn inv_no_right_bug(state: *const State) bool {
+            return state.branch != 3;
+        }
+    };
+
+    const Checker = BfsModelChecker(ForcedCollisionModel, Action);
+    var res = try Checker.check(std.testing.allocator, .{
+        .max_states = 64,
+        .max_depth = 8,
+    });
+    defer res.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(BfsStatus.safety_violation, res.status);
+    try std.testing.expectEqualStrings("inv_no_right_bug", res.failed_invariant.?);
+    try std.testing.expectEqual(@as(usize, 2), res.counterexample.len);
+    try std.testing.expectEqual(Action.choose_right, res.counterexample[0].action);
+    try std.testing.expectEqual(Action.trigger_right_bug, res.counterexample[1].action);
+}
+
+test "BfsModelChecker Exit Gate 2: depth and state cutoffs with unexplored successor report budget_exhausted" {
+    const Action = enum(u8) { inc = 0 };
+
+    const ChainModel = struct {
+        pub const State = struct {
+            count: u32 = 0,
+        };
+
+        pub fn init() State {
+            return .{ .count = 0 };
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.count >= 5;
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            if (state.count >= 5) return out[0..0];
+            out[0] = .inc;
+            return out[0..1];
+        }
+
+        pub fn step(state: *State, action: Action) void {
+            switch (action) {
+                .inc => state.count += 1,
+            }
+        }
+    };
+
+    const Checker = BfsModelChecker(ChainModel, Action);
+
+    var depth_cut = try Checker.check(std.testing.allocator, .{
+        .max_states = 64,
+        .max_depth = 3,
+    });
+    defer depth_cut.deinit(std.testing.allocator);
+    try std.testing.expectEqual(BfsStatus.budget_exhausted, depth_cut.status);
+    try std.testing.expectEqual(@as(usize, 4), depth_cut.explored_states);
+    try std.testing.expectEqual(@as(u32, 3), depth_cut.max_depth_reached);
+
+    var state_cut = try Checker.check(std.testing.allocator, .{
+        .max_states = 3,
+        .max_depth = 16,
+    });
+    defer state_cut.deinit(std.testing.allocator);
+    try std.testing.expectEqual(BfsStatus.budget_exhausted, state_cut.status);
+    try std.testing.expectEqual(@as(usize, 3), state_cut.explored_states);
+
+    var full = try Checker.check(std.testing.allocator, .{
+        .max_states = 16,
+        .max_depth = 5,
+    });
+    defer full.deinit(std.testing.allocator);
+    try std.testing.expectEqual(BfsStatus.completed, full.status);
+    try std.testing.expectEqual(@as(usize, 6), full.explored_states);
+
+    // Replay of 5 steps completes at count=5; a 6th step past terminal must be rejected at index 5
+    const five_steps: [5]trace.TraceStep(Action) = @splat(.{ .action = .inc });
+    const replay_five = replayTrace(ChainModel, Action, &five_steps, .{});
+    try std.testing.expectEqual(BfsStatus.completed, replay_five.status);
+    try std.testing.expectEqual(@as(u32, 5), replay_five.final_state.count);
+
+    const six_steps: [6]trace.TraceStep(Action) = @splat(.{ .action = .inc });
+    const replay_six = replayTrace(ChainModel, Action, &six_steps, .{});
+    try std.testing.expectEqual(BfsStatus.rejected_step, replay_six.status);
+    try std.testing.expectEqual(@as(?usize, 5), replay_six.failed_step_index);
+    try std.testing.expectEqual(@as(u32, 5), replay_six.final_state.count);
+}
+
+test "BfsModelChecker Exit Gate 3: valid terminal state does not trigger false deadlock" {
+    const Action = enum(u8) { start = 0, finish = 1 };
+
+    const TerminalWorkflowModel = struct {
+        pub const State = enum(u8) {
+            idle = 0,
+            running = 1,
+            done = 2,
+        };
+
+        pub fn init() State {
+            return .idle;
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.* == .done;
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            switch (state.*) {
+                .idle => {
+                    out[0] = .start;
+                    return out[0..1];
+                },
+                .running => {
+                    out[0] = .finish;
+                    return out[0..1];
+                },
+                .done => return out[0..0],
+            }
+        }
+
+        pub fn step(state: *State, action: Action) bool {
+            switch (action) {
+                .start => {
+                    if (state.* != .idle) return false;
+                    state.* = .running;
+                    return true;
+                },
+                .finish => {
+                    if (state.* != .running) return false;
+                    state.* = .done;
+                    return true;
+                },
+            }
+        }
+    };
+
+    const Checker = BfsModelChecker(TerminalWorkflowModel, Action);
+    var res = try Checker.check(std.testing.allocator, .{
+        .max_states = 32,
+        .max_depth = 8,
+    });
+    defer res.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(BfsStatus.completed, res.status);
+    try std.testing.expectEqual(@as(usize, 3), res.explored_states);
+
+    // Rejected action in replayTrace must report .rejected_step rather than continuing silently.
+    const bad_steps = [_]trace.TraceStep(Action){
+        .{ .action = .finish },
+    };
+    const bad_replay = replayTrace(TerminalWorkflowModel, Action, &bad_steps, .{});
+    try std.testing.expectEqual(BfsStatus.rejected_step, bad_replay.status);
+    try std.testing.expectEqual(@as(?usize, 0), bad_replay.failed_step_index);
+}
+
+test "BfsModelChecker detects cross-branch non-progressing livelock cycle and matches replay final_state" {
+    const Action = enum(u8) { go_a = 0, go_b = 1, bounce_to_b = 2, bounce_to_a = 3 };
+
+    const SiblingCycleModel = struct {
+        pub const State = enum(u8) {
+            start = 0,
+            branch_a = 1,
+            branch_b = 2,
+        };
+
+        pub fn init() State {
+            return .start;
+        }
+
+        pub fn progressMetric(state: *const State) u64 {
+            return if (state.* == .start) 0 else 1;
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            switch (state.*) {
+                .start => {
+                    out[0] = .go_a;
+                    out[1] = .go_b;
+                    return out[0..2];
+                },
+                .branch_a => {
+                    out[0] = .bounce_to_b;
+                    return out[0..1];
+                },
+                .branch_b => {
+                    out[0] = .bounce_to_a;
+                    return out[0..1];
+                },
+            }
+        }
+
+        pub fn step(state: *State, action: Action) bool {
+            switch (action) {
+                .go_a => {
+                    if (state.* != .start) return false;
+                    state.* = .branch_a;
+                    return true;
+                },
+                .go_b => {
+                    if (state.* != .start) return false;
+                    state.* = .branch_b;
+                    return true;
+                },
+                .bounce_to_b => {
+                    if (state.* != .branch_a) return false;
+                    state.* = .branch_b;
+                    return true;
+                },
+                .bounce_to_a => {
+                    if (state.* != .branch_b) return false;
+                    state.* = .branch_a;
+                    return true;
+                },
+            }
+        }
+    };
+
+    const Checker = BfsModelChecker(SiblingCycleModel, Action);
+    var res = try Checker.check(std.testing.allocator, .{
+        .max_states = 32,
+        .max_depth = 8,
+        .max_stutter_steps = 3,
+    });
+    defer res.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(BfsStatus.livelock, res.status);
+    try std.testing.expect(res.counterexample.len >= 4);
+
+    const replay = replayTrace(SiblingCycleModel, Action, res.counterexample, .{
+        .max_stutter_steps = 3,
+    });
+    try std.testing.expectEqual(BfsStatus.livelock, replay.status);
+    try std.testing.expectEqual(res.failing_state.?, replay.final_state);
+}
+
+test "BfsModelChecker preserves alternate stutter contexts on DAG revisits" {
+    const Action = enum(u8) { to_b = 0, to_a = 1, to_c = 2, to_t = 3 };
+
+    // Graph: R->B, R->A, B->C, A->B, C->T (R lists B before A).
+    // Progress is 0 on R/A/B/C and 1 on terminal T.
+    // With max_stutter_steps=3, R->B->C only stutters 2 times, but R->A->B->C stutters 3 times.
+    const DagStutterModel = struct {
+        pub const State = enum(u8) { r = 0, a = 1, b = 2, c = 3, t = 4 };
+
+        pub fn init() State {
+            return .r;
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.* == .t;
+        }
+
+        pub fn progressMetric(state: *const State) u64 {
+            return if (state.* == .t) 1 else 0;
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            switch (state.*) {
+                .r => {
+                    out[0] = .to_b;
+                    out[1] = .to_a;
+                    return out[0..2];
+                },
+                .a => {
+                    out[0] = .to_b;
+                    return out[0..1];
+                },
+                .b => {
+                    out[0] = .to_c;
+                    return out[0..1];
+                },
+                .c => {
+                    out[0] = .to_t;
+                    return out[0..1];
+                },
+                .t => return out[0..0],
+            }
+        }
+
+        pub fn step(state: *State, action: Action) bool {
+            switch (action) {
+                .to_b => {
+                    if (state.* != .r and state.* != .a) return false;
+                    state.* = .b;
+                    return true;
+                },
+                .to_a => {
+                    if (state.* != .r) return false;
+                    state.* = .a;
+                    return true;
+                },
+                .to_c => {
+                    if (state.* != .b) return false;
+                    state.* = .c;
+                    return true;
+                },
+                .to_t => {
+                    if (state.* != .c) return false;
+                    state.* = .t;
+                    return true;
+                },
+            }
+        }
+    };
+
+    const Checker = BfsModelChecker(DagStutterModel, Action);
+    var res = try Checker.check(std.testing.allocator, .{
+        .max_states = 32,
+        .max_depth = 8,
+        .max_stutter_steps = 3,
+    });
+    defer res.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(BfsStatus.livelock, res.status);
+    try std.testing.expectEqual(@as(usize, 3), res.counterexample.len);
+    try std.testing.expectEqual(Action.to_a, res.counterexample[0].action);
+    try std.testing.expectEqual(Action.to_b, res.counterexample[1].action);
+    try std.testing.expectEqual(Action.to_c, res.counterexample[2].action);
+
+    const replay = replayTrace(DagStutterModel, Action, res.counterexample, .{
+        .max_stutter_steps = 3,
+    });
+    try std.testing.expectEqual(BfsStatus.livelock, replay.status);
+    try std.testing.expectEqual(res.failing_state.?, replay.final_state);
+}

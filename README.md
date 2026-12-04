@@ -2,14 +2,14 @@
 
 A Zig testing library for deterministic simulation, state exploration, and failure shrinking.
 
-Instead of chasing flaky bugs across wall-clock timers, random seeds, and `ReleaseFast`-only crashes, Sinebar lets you run your code under controlled faults, explore edge cases systematically, and shrink failures into small `.zig` regression tests.
+Instead of chasing flaky bugs across wall-clock timers, random seeds, and `ReleaseFast`-only crashes, Sinebar lets you run your code under controlled faults, explore edge cases systematically, and save failures as versioned binary traces and `.zig` replay templates.
 
 ## What It Gives You
 
 * **Zero Runtime Overhead:** Add Sinebar as a lazy, test-only dependency and run your test suite across `Debug`, `ReleaseSafe`, and `ReleaseFast` from one build step. Release builds never link it, and offline builds that skip verification never fetch it.
 * **Controlled Fault Injection:** Drive monotonic and wall-clock jumps, step-scoped allocation failures, partial stream reads, disk errors, and hostile float, integer, and UTF-8 inputs from a single deterministic environment.
-* **Exhaustive State Exploration *(planned)*:** Check invariants across reachable states, catch deadlocks and spin loops, and stop cleanly when a search budget is reached.
-* **Reproducible Shrinking *(planned)*:** Save failing runs to replayable trace files, shrink long failures without losing the original bug, and emit standalone `.zig` regression tests.
+* **Exhaustive State Exploration:** Check invariants across reachable value states with exact collision safety, catch deadlocks and spin loops, and stop cleanly when a search budget is reached.
+* **Replayable Traces & Shrinking:** Save failing runs to versioned binary trace files and emit `.zig` replay templates (with optional caller-supplied replay assertions); automatic trace shrinking is *(planned)*.
 * **Cross-Binary Differential Testing *(planned)*:** Compare outputs across build modes or external oracle binaries to catch panics, hangs, and silent mismatches.
 
 ## Quick Start

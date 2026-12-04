@@ -2,6 +2,9 @@ const std = @import("std");
 
 pub const env = @import("env.zig");
 pub const poisons = @import("poisons.zig");
+pub const hash = @import("hash.zig");
+pub const trace = @import("trace.zig");
+pub const bfs = @import("bfs.zig");
 
 pub const Env = env.Env;
 pub const VirtualClock = env.VirtualClock;
@@ -14,6 +17,23 @@ pub const StreamOpOutcome = env.StreamOpOutcome;
 pub const DiskFaultKind = env.DiskFaultKind;
 pub const DiskOpOutcome = env.DiskOpOutcome;
 pub const NearLimitConfig = env.NearLimitConfig;
+
+pub const canonicalHash = hash.canonicalHash;
+pub const canonicalEql = hash.canonicalEql;
+pub const isCanonicalType = hash.isCanonicalType;
+pub const CanonicalHashContext = hash.CanonicalHashContext;
+
+pub const TraceStep = trace.TraceStep;
+pub const actionSchemaHash = trace.actionSchemaHash;
+pub const encodeTrace = trace.encodeTrace;
+pub const decodeTrace = trace.decodeTrace;
+pub const decodeFuzzBytes = trace.decodeFuzzBytes;
+
+pub const BfsModelChecker = bfs.BfsModelChecker;
+pub const BfsStatus = bfs.BfsStatus;
+pub const BfsConfig = bfs.BfsConfig;
+pub const BfsResult = bfs.BfsResult;
+pub const replayTrace = bfs.replayTrace;
 
 pub const version = "0.0.0";
 pub const sbtr_magic: [4]u8 = "SBTR".*;
@@ -65,4 +85,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = env;
     _ = poisons;
+    _ = hash;
+    _ = trace;
+    _ = bfs;
 }

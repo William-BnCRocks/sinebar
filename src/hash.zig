@@ -1,0 +1,789 @@
+const std = @import("std");
+
+pub const default_seed: u64 = 0x517e_ba70_c401_c0de;
+
+/// Returns `true` at comptime if `T` can be hashed and compared by `canonicalHash`
+/// and `canonicalEql` without triggering a compile error.
+///
+/// Raw pointers (`*T`, `[*]T`, `[*c]T`) and unnormalized slices (`[]T`, `[]const T`)
+/// return `false` unless the enclosing struct, union, or enum provides an explicit
+/// `pub fn canonicalView(self: ...) ...` hook. Inside the type returned by
+/// `canonicalView`, non-volatile, non-allowzero slices `[]const Elem` / `[]Elem` of
+/// canonical value elements are permitted (hashed with an explicit 64-bit length prefix
+/// plus each element in index order), while single-item and many-item pointers remain forbidden.
+pub fn isCanonicalType(comptime T: type) bool {
+    return isCanonicalTypeImpl(T, false, &.{});
+}
+
+fn typeInSlice(comptime haystack: []const type, comptime needle: type) bool {
+    inline for (haystack) |item| {
+        if (item == needle) return true;
+    }
+    return false;
+}
+
+fn isCanonicalTypeImpl(
+    comptime T: type,
+    comptime in_canonical_view: bool,
+    comptime active_stack: []const type,
+) bool {
+    if (comptime typeInSlice(active_stack, T)) return false;
+    const next_stack = active_stack ++ &[_]type{T};
+
+    return switch (@typeInfo(T)) {
+        .void, .bool, .float, .error_set => true,
+        .int => |info| info.bits <= 128,
+        .optional => |opt| isCanonicalTypeImpl(opt.child, in_canonical_view, next_stack),
+        .error_union => |eu| isCanonicalTypeImpl(eu.payload, in_canonical_view, next_stack),
+        .array => |arr| isCanonicalTypeImpl(arr.child, in_canonical_view, next_stack),
+        .vector => |vec| isCanonicalTypeImpl(vec.child, in_canonical_view, next_stack),
+        .@"enum" => |en| blk: {
+            if (@hasDecl(T, "canonicalView")) {
+                if (comptime !hasValidCanonicalViewSig(T)) break :blk false;
+                const ViewT = CanonicalViewReturnType(T);
+                break :blk isCanonicalTypeImpl(ViewT, true, next_stack);
+            }
+            break :blk isCanonicalTypeImpl(en.tag_type, in_canonical_view, next_stack);
+        },
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => in_canonical_view and !ptr.attrs.@"allowzero" and !ptr.attrs.@"volatile" and isCanonicalTypeImpl(ptr.child, in_canonical_view, next_stack),
+            .one, .many, .c => false,
+        },
+        .@"struct" => |st| blk: {
+            if (@hasDecl(T, "canonicalView")) {
+                if (comptime !hasValidCanonicalViewSig(T)) break :blk false;
+                const ViewT = CanonicalViewReturnType(T);
+                break :blk isCanonicalTypeImpl(ViewT, true, next_stack);
+            }
+            inline for (st.field_types) |FieldT| {
+                if (!isCanonicalTypeImpl(FieldT, in_canonical_view, next_stack)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => |un| blk: {
+            if (@hasDecl(T, "canonicalView")) {
+                if (comptime !hasValidCanonicalViewSig(T)) break :blk false;
+                const ViewT = CanonicalViewReturnType(T);
+                break :blk isCanonicalTypeImpl(ViewT, true, next_stack);
+            }
+            const Tag = un.tag_type orelse break :blk false;
+            if (!isCanonicalTypeImpl(Tag, in_canonical_view, next_stack)) break :blk false;
+            inline for (un.field_types) |FieldT| {
+                if (!isCanonicalTypeImpl(FieldT, in_canonical_view, next_stack)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn typeContainsSlice(comptime V: type, comptime active_stack: []const type) bool {
+    if (comptime typeInSlice(active_stack, V)) return false;
+    const next_stack = active_stack ++ &[_]type{V};
+
+    return switch (@typeInfo(V)) {
+        .pointer => |ptr| ptr.size == .slice,
+        .optional => |opt| typeContainsSlice(opt.child, next_stack),
+        .error_union => |eu| typeContainsSlice(eu.payload, next_stack),
+        .array => |arr| typeContainsSlice(arr.child, next_stack),
+        .vector => |vec| typeContainsSlice(vec.child, next_stack),
+        .@"struct" => |st| blk: {
+            inline for (st.field_types) |FieldT| {
+                if (typeContainsSlice(FieldT, next_stack)) break :blk true;
+            }
+            break :blk false;
+        },
+        .@"union" => |un| blk: {
+            inline for (un.field_types) |FieldT| {
+                if (typeContainsSlice(FieldT, next_stack)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn hasValidCanonicalViewSig(comptime T: type) bool {
+    const fn_info = @typeInfo(@TypeOf(T.canonicalView));
+    if (fn_info != .@"fn") return false;
+    if (fn_info.@"fn".is_generic) return false;
+    if (fn_info.@"fn".param_types.len != 1) return false;
+    const ViewT = fn_info.@"fn".return_type orelse return false;
+    const ParamT = fn_info.@"fn".param_types[0] orelse return false;
+    if (ParamT == *const T) return true;
+    if (ParamT == T) return !typeContainsSlice(ViewT, &[_]type{T});
+    return false;
+}
+
+fn CanonicalViewReturnType(comptime T: type) type {
+    const fn_info = @typeInfo(@TypeOf(T.canonicalView));
+    if (fn_info != .@"fn") {
+        @compileError("canonicalHash: " ++ @typeName(T) ++ ".canonicalView must be a function");
+    }
+    if (fn_info.@"fn".is_generic) {
+        @compileError("canonicalHash: " ++ @typeName(T) ++ ".canonicalView must accept a concrete runtime receiver (" ++ @typeName(T) ++ " or *const " ++ @typeName(T) ++ ")");
+    }
+    if (fn_info.@"fn".param_types.len != 1) {
+        @compileError("canonicalHash: " ++ @typeName(T) ++ ".canonicalView must accept 1 receiver parameter");
+    }
+    const ParamT = fn_info.@"fn".param_types[0] orelse
+        @compileError("canonicalHash: " ++ @typeName(T) ++ ".canonicalView must accept a concrete runtime receiver");
+    if (ParamT != T and ParamT != *const T) {
+        @compileError("canonicalHash: " ++ @typeName(T) ++ ".canonicalView parameter must be " ++ @typeName(T) ++ " or *const " ++ @typeName(T));
+    }
+    const ViewT = fn_info.@"fn".return_type orelse
+        @compileError("canonicalHash: " ++ @typeName(T) ++ ".canonicalView must have a concrete return type");
+    if (ParamT == T and typeContainsSlice(ViewT, &[_]type{T})) {
+        @compileError(
+            "canonicalHash: " ++ @typeName(T) ++
+                ".canonicalView returns a slice-bearing view and must accept *const " ++
+                @typeName(T) ++ " instead of by-value " ++ @typeName(T),
+        );
+    }
+    return ViewT;
+}
+
+fn invokeCanonicalView(comptime T: type, value_ptr: *const T) CanonicalViewReturnType(T) {
+    const fn_info = @typeInfo(@TypeOf(T.canonicalView)).@"fn";
+    const ParamT = fn_info.param_types[0].?;
+    if (ParamT == T) {
+        return T.canonicalView(value_ptr.*);
+    }
+    if (ParamT == *const T) {
+        return T.canonicalView(value_ptr);
+    }
+    @compileError("canonicalHash: " ++ @typeName(T) ++ ".canonicalView parameter must be " ++ @typeName(T) ++ " or *const " ++ @typeName(T));
+}
+
+fn validateCanonicalType(
+    comptime T: type,
+    comptime in_canonical_view: bool,
+    comptime active_stack: []const type,
+) void {
+    if (comptime typeInSlice(active_stack, T)) {
+        @compileError("canonicalHash: cyclic canonicalView or recursive type detected involving " ++ @typeName(T));
+    }
+    const next_stack = active_stack ++ &[_]type{T};
+
+    switch (@typeInfo(T)) {
+        .void, .bool, .float, .error_set => {},
+        .int => |info| {
+            if (info.bits > 128) {
+                @compileError("canonicalHash: integer width > 128 bits is not supported: " ++ @typeName(T));
+            }
+        },
+        .optional => |opt| validateCanonicalType(opt.child, in_canonical_view, next_stack),
+        .error_union => |eu| validateCanonicalType(eu.payload, in_canonical_view, next_stack),
+        .array => |arr| validateCanonicalType(arr.child, in_canonical_view, next_stack),
+        .vector => |vec| validateCanonicalType(vec.child, in_canonical_view, next_stack),
+        .@"enum" => |en| {
+            if (@hasDecl(T, "canonicalView")) {
+                const ViewT = CanonicalViewReturnType(T);
+                validateCanonicalType(ViewT, true, next_stack);
+                return;
+            }
+            validateCanonicalType(en.tag_type, in_canonical_view, next_stack);
+        },
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => {
+                if (!in_canonical_view) {
+                    @compileError(
+                        "canonicalHash: unnormalized slice '" ++ @typeName(T) ++
+                            "' is forbidden in canonical state; use fixed-capacity value storage or provide pub fn canonicalView",
+                    );
+                }
+                if (ptr.attrs.@"allowzero") {
+                    @compileError("canonicalHash: allowzero slices are forbidden in canonicalView: " ++ @typeName(T));
+                }
+                if (ptr.attrs.@"volatile") {
+                    @compileError("canonicalHash: volatile slices are forbidden in canonicalView: " ++ @typeName(T));
+                }
+                validateCanonicalType(ptr.child, true, next_stack);
+            },
+            .one, .many, .c => @compileError(
+                "canonicalHash: raw pointer '" ++ @typeName(T) ++
+                    "' is forbidden in canonical state; provide a value projection via pub fn canonicalView",
+            ),
+        },
+        .@"struct" => |st| {
+            if (@hasDecl(T, "canonicalView")) {
+                const ViewT = CanonicalViewReturnType(T);
+                validateCanonicalType(ViewT, true, next_stack);
+                return;
+            }
+            inline for (st.field_types) |FieldT| {
+                validateCanonicalType(FieldT, in_canonical_view, next_stack);
+            }
+        },
+        .@"union" => |un| {
+            if (@hasDecl(T, "canonicalView")) {
+                const ViewT = CanonicalViewReturnType(T);
+                validateCanonicalType(ViewT, true, next_stack);
+                return;
+            }
+            const Tag = un.tag_type orelse {
+                @compileError("canonicalHash: untagged union '" ++ @typeName(T) ++ "' requires a tag or pub fn canonicalView");
+            };
+            validateCanonicalType(Tag, in_canonical_view, next_stack);
+            inline for (un.field_types) |FieldT| {
+                validateCanonicalType(FieldT, in_canonical_view, next_stack);
+            }
+        },
+        else => @compileError("canonicalHash: unsupported non-canonical type '" ++ @typeName(T) ++ "'"),
+    }
+}
+
+/// Computes a deterministic 64-bit canonical hash for `value` using the default seed.
+/// Fails at compile time if `@TypeOf(value)` contains raw pointers or unnormalized slices
+/// without an explicit `canonicalView()` hook.
+pub fn canonicalHash(value: anytype) u64 {
+    return canonicalHashWithSeed(value, default_seed);
+}
+
+/// Computes a deterministic 64-bit canonical hash for `value` using `seed`.
+pub fn canonicalHashWithSeed(value: anytype, seed: u64) u64 {
+    const T = @TypeOf(value);
+    comptime validateCanonicalType(T, false, &.{});
+    var hasher = std.hash.Wyhash.init(seed);
+    hashValueInto(&hasher, T, &value, false);
+    return hasher.final();
+}
+
+/// Feeds the canonical representation of `value` into `hasher`.
+pub fn hashValue(hasher: *std.hash.Wyhash, value: anytype) void {
+    const T = @TypeOf(value);
+    comptime validateCanonicalType(T, false, &.{});
+    hashValueInto(hasher, T, &value, false);
+}
+
+fn hashU64Le(hasher: *std.hash.Wyhash, v: u64) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, v, .little);
+    hasher.update(&buf);
+}
+
+fn hashIntCanonical(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
+    if (T == usize) {
+        hashU64Le(hasher, @intCast(value));
+        return;
+    }
+    if (T == isize) {
+        const signed64: i64 = @intCast(value);
+        hashU64Le(hasher, @bitCast(signed64));
+        return;
+    }
+    const info = @typeInfo(T).int;
+    if (info.bits == 0) {
+        hasher.update(&[_]u8{0});
+        return;
+    }
+    comptime std.debug.assert(info.bits <= 128);
+    const UnsignedRaw = @Int(.unsigned, info.bits);
+    const raw_bits: UnsignedRaw = @bitCast(value);
+    const byte_count = comptime (info.bits + 7) / 8;
+    const PaddedUnsigned = @Int(.unsigned, byte_count * 8);
+    const padded: PaddedUnsigned = @intCast(raw_bits);
+    var buf: [byte_count]u8 = undefined;
+    std.mem.writeInt(PaddedUnsigned, &buf, padded, .little);
+    hasher.update(&buf);
+}
+
+fn hashValueInto(
+    hasher: *std.hash.Wyhash,
+    comptime T: type,
+    value_ptr: *const T,
+    comptime in_canonical_view: bool,
+) void {
+    switch (@typeInfo(T)) {
+        .void => hasher.update(&[_]u8{0}),
+        .bool => hasher.update(&[_]u8{@intFromBool(value_ptr.*)}),
+        .int => hashIntCanonical(hasher, T, value_ptr.*),
+        .float => |fl| {
+            const IntBits = @Int(.unsigned, fl.bits);
+            const raw: IntBits = @bitCast(value_ptr.*);
+            hashIntCanonical(hasher, IntBits, raw);
+        },
+        .@"enum" => |en| {
+            if (@hasDecl(T, "canonicalView")) {
+                const view = invokeCanonicalView(T, value_ptr);
+                hashValueInto(hasher, @TypeOf(view), &view, true);
+                return;
+            }
+            const tag_int: en.tag_type = @backingInt(value_ptr.*);
+            hashIntCanonical(hasher, en.tag_type, tag_int);
+        },
+        .error_set => {
+            const name = @errorName(value_ptr.*);
+            hashU64Le(hasher, @intCast(name.len));
+            hasher.update(name);
+        },
+        .optional => |opt| {
+            if (value_ptr.*) |*payload| {
+                hasher.update(&[_]u8{1});
+                hashValueInto(hasher, opt.child, payload, in_canonical_view);
+            } else {
+                hasher.update(&[_]u8{0});
+            }
+        },
+        .error_union => |eu| {
+            if (value_ptr.*) |*payload| {
+                hasher.update(&[_]u8{1});
+                hashValueInto(hasher, eu.payload, payload, in_canonical_view);
+            } else |err| {
+                hasher.update(&[_]u8{0});
+                hashValueInto(hasher, anyerror, &err, in_canonical_view);
+            }
+        },
+        .array => |arr| {
+            if (arr.child == u8) {
+                hasher.update(value_ptr);
+            } else {
+                for (value_ptr) |*elem| {
+                    hashValueInto(hasher, arr.child, elem, in_canonical_view);
+                }
+            }
+        },
+        .vector => |vec| {
+            var i: usize = 0;
+            while (i < vec.len) : (i += 1) {
+                const elem = value_ptr.*[i];
+                hashValueInto(hasher, vec.child, &elem, in_canonical_view);
+            }
+        },
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => {
+                if (!in_canonical_view) unreachable;
+                const slice = value_ptr.*;
+                hashU64Le(hasher, @intCast(slice.len));
+                if (ptr.child == u8) {
+                    hasher.update(slice);
+                } else {
+                    for (slice) |*elem| {
+                        if (comptime @TypeOf(elem) == *const ptr.child or @TypeOf(elem) == *ptr.child) {
+                            hashValueInto(hasher, ptr.child, elem, true);
+                        } else {
+                            const aligned: ptr.child = elem.*;
+                            hashValueInto(hasher, ptr.child, &aligned, true);
+                        }
+                    }
+                }
+            },
+            .one, .many, .c => unreachable,
+        },
+        .@"struct" => |st| {
+            if (@hasDecl(T, "canonicalView")) {
+                const view = invokeCanonicalView(T, value_ptr);
+                hashValueInto(hasher, @TypeOf(view), &view, true);
+                return;
+            }
+            inline for (st.field_names, st.field_types) |field_name, FieldT| {
+                if (comptime st.layout != .@"packed" and @TypeOf(&@field(value_ptr, field_name)) == *const FieldT) {
+                    hashValueInto(hasher, FieldT, &@field(value_ptr, field_name), in_canonical_view);
+                } else {
+                    const field_val: FieldT = @field(value_ptr.*, field_name);
+                    hashValueInto(hasher, FieldT, &field_val, in_canonical_view);
+                }
+            }
+        },
+        .@"union" => |un| {
+            if (@hasDecl(T, "canonicalView")) {
+                const view = invokeCanonicalView(T, value_ptr);
+                hashValueInto(hasher, @TypeOf(view), &view, true);
+                return;
+            }
+            const Tag = un.tag_type.?;
+            const active_tag: Tag = value_ptr.*;
+            hashValueInto(hasher, Tag, &active_tag, in_canonical_view);
+            switch (value_ptr.*) {
+                inline else => |*payload| {
+                    const PayloadT = @TypeOf(payload.*);
+                    if (comptime @TypeOf(payload) == *const PayloadT or @TypeOf(payload) == *PayloadT) {
+                        hashValueInto(hasher, PayloadT, payload, in_canonical_view);
+                    } else {
+                        const aligned: PayloadT = payload.*;
+                        hashValueInto(hasher, PayloadT, &aligned, in_canonical_view);
+                    }
+                },
+            }
+        },
+        else => unreachable,
+    }
+}
+
+/// Compares two canonical states for exact structural equality, honoring any
+/// `canonicalView()` hook and comparing floats by exact IEEE-754 bit pattern so
+/// `canonicalEql(a, b) => canonicalHash(a) == canonicalHash(b)` always holds.
+///
+/// Any slices returned by `canonicalView()` must remain valid and unchanged until
+/// `canonicalEql` finishes, including while the other receiver's `canonicalView()`
+/// hook executes (receiver-backed buffers satisfy this requirement; shared mutable
+/// scratch buffers do not).
+pub fn canonicalEql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    comptime validateCanonicalType(T, false, &.{});
+    return canonicalEqlImpl(T, &a, &b, false);
+}
+
+fn canonicalEqlImpl(
+    comptime T: type,
+    a_ptr: *const T,
+    b_ptr: *const T,
+    comptime in_canonical_view: bool,
+) bool {
+    return switch (@typeInfo(T)) {
+        .void => true,
+        .bool, .int, .error_set => a_ptr.* == b_ptr.*,
+        .float => |fl| {
+            const IntBits = @Int(.unsigned, fl.bits);
+            return @as(IntBits, @bitCast(a_ptr.*)) == @as(IntBits, @bitCast(b_ptr.*));
+        },
+        .@"enum" => {
+            if (@hasDecl(T, "canonicalView")) {
+                const va = invokeCanonicalView(T, a_ptr);
+                const vb = invokeCanonicalView(T, b_ptr);
+                return canonicalEqlImpl(@TypeOf(va), &va, &vb, true);
+            }
+            return @backingInt(a_ptr.*) == @backingInt(b_ptr.*);
+        },
+        .optional => |opt| {
+            if (a_ptr.*) |*pa| {
+                if (b_ptr.*) |*pb| {
+                    return canonicalEqlImpl(opt.child, pa, pb, in_canonical_view);
+                }
+                return false;
+            }
+            return b_ptr.* == null;
+        },
+        .error_union => |eu| {
+            if (a_ptr.*) |*pa| {
+                if (b_ptr.*) |*pb| {
+                    return canonicalEqlImpl(eu.payload, pa, pb, in_canonical_view);
+                } else |_| return false;
+            } else |ea| {
+                if (b_ptr.*) |_| return false else |eb| return ea == eb;
+            }
+        },
+        .array => |arr| {
+            if (arr.child == u8) {
+                return std.mem.eql(u8, a_ptr, b_ptr);
+            }
+            for (a_ptr, b_ptr) |*ea, *eb| {
+                if (!canonicalEqlImpl(arr.child, ea, eb, in_canonical_view)) return false;
+            }
+            return true;
+        },
+        .vector => |vec| {
+            var i: usize = 0;
+            while (i < vec.len) : (i += 1) {
+                const ea = a_ptr.*[i];
+                const eb = b_ptr.*[i];
+                if (!canonicalEqlImpl(vec.child, &ea, &eb, in_canonical_view)) return false;
+            }
+            return true;
+        },
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => {
+                if (!in_canonical_view) unreachable;
+                const sa = a_ptr.*;
+                const sb = b_ptr.*;
+                if (sa.len != sb.len) return false;
+                if (ptr.child == u8) {
+                    return std.mem.eql(u8, sa, sb);
+                }
+                for (sa, sb) |*ea, *eb| {
+                    if (comptime @TypeOf(ea) == *const ptr.child or @TypeOf(ea) == *ptr.child) {
+                        if (!canonicalEqlImpl(ptr.child, ea, eb, true)) return false;
+                    } else {
+                        const va: ptr.child = ea.*;
+                        const vb: ptr.child = eb.*;
+                        if (!canonicalEqlImpl(ptr.child, &va, &vb, true)) return false;
+                    }
+                }
+                return true;
+            },
+            .one, .many, .c => unreachable,
+        },
+        .@"struct" => |st| {
+            if (@hasDecl(T, "canonicalView")) {
+                const va = invokeCanonicalView(T, a_ptr);
+                const vb = invokeCanonicalView(T, b_ptr);
+                return canonicalEqlImpl(@TypeOf(va), &va, &vb, true);
+            }
+            inline for (st.field_names, st.field_types) |field_name, FieldT| {
+                if (comptime st.layout != .@"packed" and @TypeOf(&@field(a_ptr, field_name)) == *const FieldT) {
+                    if (!canonicalEqlImpl(FieldT, &@field(a_ptr, field_name), &@field(b_ptr, field_name), in_canonical_view)) {
+                        return false;
+                    }
+                } else {
+                    const fa: FieldT = @field(a_ptr.*, field_name);
+                    const fb: FieldT = @field(b_ptr.*, field_name);
+                    if (!canonicalEqlImpl(FieldT, &fa, &fb, in_canonical_view)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
+        .@"union" => |un| {
+            if (@hasDecl(T, "canonicalView")) {
+                const va = invokeCanonicalView(T, a_ptr);
+                const vb = invokeCanonicalView(T, b_ptr);
+                return canonicalEqlImpl(@TypeOf(va), &va, &vb, true);
+            }
+            const Tag = un.tag_type.?;
+            const tag_a: Tag = a_ptr.*;
+            const tag_b: Tag = b_ptr.*;
+            if (@backingInt(tag_a) != @backingInt(tag_b)) return false;
+            return switch (a_ptr.*) {
+                inline else => |*pa, active_tag| {
+                    const PayloadT = @TypeOf(pa.*);
+                    const pb = &@field(b_ptr, @tagName(active_tag));
+                    if (comptime (@TypeOf(pa) == *const PayloadT or @TypeOf(pa) == *PayloadT) and (@TypeOf(pb) == *const PayloadT or @TypeOf(pb) == *PayloadT)) {
+                        return canonicalEqlImpl(PayloadT, pa, pb, in_canonical_view);
+                    } else {
+                        const va: PayloadT = pa.*;
+                        const vb: PayloadT = pb.*;
+                        return canonicalEqlImpl(PayloadT, &va, &vb, in_canonical_view);
+                    }
+                },
+            };
+        },
+        else => unreachable,
+    };
+}
+
+/// `std.ArrayHashMap` context backed by `canonicalHash` and `canonicalEql`.
+pub fn CanonicalHashContext(comptime T: type) type {
+    comptime validateCanonicalType(T, false, &.{});
+    return struct {
+        pub fn hash(self: @This(), key: T) u32 {
+            _ = self;
+            const h64 = canonicalHash(key);
+            return @truncate(h64 ^ (h64 >> 32));
+        }
+
+        pub fn eql(self: @This(), a: T, b: T, b_index: usize) bool {
+            _ = self;
+            _ = b_index;
+            return canonicalEql(a, b);
+        }
+    };
+}
+
+test "canonicalHash and canonicalEql deterministic value hashing and canonicalView support" {
+    const Tag = enum(u8) { idle = 0, active = 1 };
+    const Action = union(Tag) {
+        idle: void,
+        active: struct {
+            node_id: u16,
+            generation: u64,
+            flag: bool,
+        },
+    };
+
+    const s1 = Action{ .active = .{ .node_id = 3, .generation = 42, .flag = true } };
+    const s2 = Action{ .active = .{ .node_id = 3, .generation = 42, .flag = true } };
+    const s3 = Action{ .active = .{ .node_id = 3, .generation = 43, .flag = true } };
+
+    try std.testing.expectEqual(canonicalHash(s1), canonicalHash(s2));
+    try std.testing.expect(canonicalEql(s1, s2));
+    try std.testing.expect(canonicalHash(s1) != canonicalHash(s3));
+    try std.testing.expect(!canonicalEql(s1, s3));
+
+    // Bounded buffer state using canonicalView() to normalize unused tail capacity
+    const BoundedNameState = struct {
+        buf: [16]u8 = @splat(0),
+        len: u8 = 0,
+        epoch: u32 = 0,
+
+        pub const View = struct {
+            active_bytes: []const u8,
+            epoch: u32,
+        };
+
+        pub fn canonicalView(self: *const @This()) View {
+            return .{
+                .active_bytes = self.buf[0..self.len],
+                .epoch = self.epoch,
+            };
+        }
+    };
+
+    var b1 = BoundedNameState{ .len = 4, .epoch = 7 };
+    @memcpy(b1.buf[0..4], "node");
+    b1.buf[10] = 0xaa; // garbage past len
+
+    var b2 = BoundedNameState{ .len = 4, .epoch = 7 };
+    @memcpy(b2.buf[0..4], "node");
+    b2.buf[10] = 0xff; // different garbage past len
+
+    var b3 = BoundedNameState{ .len = 4, .epoch = 7 };
+    @memcpy(b3.buf[0..4], "peer");
+
+    try std.testing.expect(isCanonicalType(BoundedNameState));
+    try std.testing.expectEqual(canonicalHash(b1), canonicalHash(b2));
+    try std.testing.expect(canonicalEql(b1, b2));
+    // Distinct receiver-backed slices must remain live and distinct through canonicalEql
+    try std.testing.expect(!canonicalEql(b1, b3));
+    try std.testing.expect(canonicalHash(b1) != canonicalHash(b3));
+
+    // Sibling fields of the same acyclic canonicalView type must remain valid
+    const PairOfNames = struct {
+        left: BoundedNameState,
+        right: BoundedNameState,
+    };
+    try std.testing.expect(isCanonicalType(PairOfNames));
+    const pair_a = PairOfNames{ .left = b1, .right = b3 };
+    const pair_b = PairOfNames{ .left = b2, .right = b3 };
+    const pair_c = PairOfNames{ .left = b3, .right = b1 };
+    try std.testing.expect(canonicalEql(pair_a, pair_b));
+    try std.testing.expect(!canonicalEql(pair_a, pair_c));
+
+    // Packed structs and under-aligned struct fields must hash and compare cleanly
+    const PackedFlags = packed struct(u8) {
+        active: bool,
+        level: u7,
+    };
+    const UnderAligned = struct {
+        tag: u8,
+        value: u32 align(1),
+    };
+    try std.testing.expect(isCanonicalType(PackedFlags));
+    try std.testing.expect(isCanonicalType(UnderAligned));
+    const pf1 = PackedFlags{ .active = true, .level = 19 };
+    const pf2 = PackedFlags{ .active = true, .level = 19 };
+    const pf3 = PackedFlags{ .active = true, .level = 20 };
+    try std.testing.expectEqual(canonicalHash(pf1), canonicalHash(pf2));
+    try std.testing.expect(canonicalEql(pf1, pf2));
+    try std.testing.expect(!canonicalEql(pf1, pf3));
+
+    const ua1 = UnderAligned{ .tag = 1, .value = 0x1234_5678 };
+    const ua2 = UnderAligned{ .tag = 1, .value = 0x1234_5678 };
+    const ua3 = UnderAligned{ .tag = 1, .value = 0x1234_5679 };
+    try std.testing.expectEqual(canonicalHash(ua1), canonicalHash(ua2));
+    try std.testing.expect(canonicalEql(ua1, ua2));
+    try std.testing.expect(!canonicalEql(ua1, ua3));
+
+    // Under-aligned union payloads and under-aligned canonicalView slices must compile and compare cleanly
+    const UnderAlignedUnion = union(enum) {
+        word: u32 align(1),
+        none,
+    };
+    try std.testing.expect(isCanonicalType(UnderAlignedUnion));
+    const uu1 = UnderAlignedUnion{ .word = 42 };
+    const uu2 = UnderAlignedUnion{ .word = 42 };
+    const uu3 = UnderAlignedUnion{ .word = 43 };
+    try std.testing.expectEqual(canonicalHash(uu1), canonicalHash(uu2));
+    try std.testing.expect(canonicalEql(uu1, uu2));
+    try std.testing.expect(!canonicalEql(uu1, uu3));
+
+    const UnderAlignedSliceView = struct {
+        raw: [8]u8 = @splat(0),
+        pub fn canonicalView(self: *const @This()) []align(1) const u32 {
+            return std.mem.bytesAsSlice(u32, self.raw[0..]);
+        }
+    };
+    try std.testing.expect(isCanonicalType(UnderAlignedSliceView));
+    const us1 = UnderAlignedSliceView{ .raw = .{ 1, 0, 0, 0, 2, 0, 0, 0 } };
+    const us2 = UnderAlignedSliceView{ .raw = .{ 1, 0, 0, 0, 2, 0, 0, 0 } };
+    const us3 = UnderAlignedSliceView{ .raw = .{ 1, 0, 0, 0, 3, 0, 0, 0 } };
+    try std.testing.expectEqual(canonicalHash(us1), canonicalHash(us2));
+    try std.testing.expect(canonicalEql(us1, us2));
+    try std.testing.expect(!canonicalEql(us1, us3));
+}
+
+test "isCanonicalType rejects raw pointers, unnormalized or volatile slices, cycles, and non-runtime hooks" {
+    const BadPtrState = struct {
+        counter: u32,
+        ptr: *const u32,
+    };
+    const BadSliceState = struct {
+        name: []const u8,
+    };
+    const BadViewReturningPtr = struct {
+        ptr: *const u32,
+        pub fn canonicalView(self: @This()) *const u32 {
+            return self.ptr;
+        }
+    };
+    const BadEnumWithPtrView = enum(u8) {
+        a = 0,
+        pub fn canonicalView(self: @This()) *const u8 {
+            _ = self;
+            return &@as(u8, 0);
+        }
+    };
+    const BadEnumSelfView = enum(u8) {
+        a = 0,
+        pub fn canonicalView(self: @This()) @This() {
+            return self;
+        }
+    };
+    const BadVolatileSliceView = struct {
+        buf: [4]u8 = @splat(0),
+        pub fn canonicalView(self: *const @This()) []const volatile u8 {
+            return &self.buf;
+        }
+    };
+    const BadComptimeHook = struct {
+        v: u8 = 0,
+        pub fn canonicalView(comptime self: anytype) u8 {
+            return self.v;
+        }
+    };
+    const IndirectCycle = struct {
+        const A = struct {
+            v: u8 = 0,
+            pub fn canonicalView(self: @This()) B {
+                return .{ .inner = self };
+            }
+        };
+        const B = struct {
+            inner: A,
+        };
+    };
+
+    try std.testing.expect(!isCanonicalType(*u32));
+    try std.testing.expect(!isCanonicalType([]const u8));
+    try std.testing.expect(!isCanonicalType(u256));
+    try std.testing.expect(!isCanonicalType(BadPtrState));
+    try std.testing.expect(!isCanonicalType(BadSliceState));
+    try std.testing.expect(!isCanonicalType(BadViewReturningPtr));
+    try std.testing.expect(!isCanonicalType(BadEnumWithPtrView));
+    try std.testing.expect(!isCanonicalType(BadEnumSelfView));
+    try std.testing.expect(!isCanonicalType(BadVolatileSliceView));
+    const BadByValueSliceView = struct {
+        buf: [8]u8 = @splat(0),
+        len: u8 = 0,
+        pub fn canonicalView(self: @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+    const BadByValueStructSliceView = struct {
+        buf: [8]u8 = @splat(0),
+        len: u8 = 0,
+        pub const View = struct {
+            active: []const u8,
+        };
+        pub fn canonicalView(self: @This()) View {
+            return .{ .active = self.buf[0..self.len] };
+        }
+    };
+    const GoodByValueScalarView = struct {
+        raw: u32 = 0,
+        ignored: u32 = 0,
+        pub fn canonicalView(self: @This()) u32 {
+            return self.raw;
+        }
+    };
+
+    try std.testing.expect(!isCanonicalType(BadComptimeHook));
+    try std.testing.expect(!isCanonicalType(IndirectCycle.A));
+    try std.testing.expect(!isCanonicalType(BadByValueSliceView));
+    try std.testing.expect(!isCanonicalType(BadByValueStructSliceView));
+    try std.testing.expect(isCanonicalType(GoodByValueScalarView));
+    try std.testing.expect(canonicalEql(
+        GoodByValueScalarView{ .raw = 7, .ignored = 1 },
+        GoodByValueScalarView{ .raw = 7, .ignored = 2 },
+    ));
+}
