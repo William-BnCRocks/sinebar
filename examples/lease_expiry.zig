@@ -183,12 +183,11 @@ pub fn LeaseModel(comptime scenario: FaultScenario) type {
             return h.final();
         }
 
-        pub fn traceFaultPlan(action: LeaseAction) sinebar.StepFaultPlan {
-            return switch (action) {
-                .advance_mono_ns => |delta| sinebar.StepFaultPlan.withClock(delta, 0),
-                .jump_wall_ns => |delta| sinebar.StepFaultPlan.withClock(0, delta),
-                else => .none,
-            };
+        // Clock jumps are carried directly by `.advance_mono_ns` / `.jump_wall_ns`
+        // actions, so `traceFaultPlan` emits `.none` to avoid double-applying them
+        // when a runner invokes `Env.beginStep(step.fault_plan)` before `step()`.
+        pub fn traceFaultPlan(_: LeaseAction) sinebar.StepFaultPlan {
+            return .none;
         }
 
         pub fn actions(state: *const State, out: []LeaseAction) []const LeaseAction {
@@ -337,18 +336,12 @@ pub fn LeaseModel(comptime scenario: FaultScenario) type {
     };
 }
 
-fn isChildReplayProcess() bool {
-    return std.testing.environ.containsConstant("SINEBAR_CHILD_REPLAY_SBTR_HEX");
-}
-
 test "LeaseModel healthy scenario completes exhaustive BFS with dual-clock jumps and terminal states" {
-    if (isChildReplayProcess()) return;
-
     const HealthyModel = LeaseModel(.healthy);
     const Checker = sinebar.bfs.BfsModelChecker(HealthyModel, LeaseAction);
 
     var res = try Checker.check(std.testing.allocator, .{
-        .max_states = 2048,
+        .max_states = 4096,
         .max_depth = 16,
         .max_stutter_steps = 6,
     });
@@ -385,8 +378,6 @@ test "LeaseModel healthy scenario completes exhaustive BFS with dual-clock jumps
 }
 
 test "LeaseModel Exit Gate 4: seeded safety violation, seeded deadlock, and seeded livelock" {
-    if (isChildReplayProcess()) return;
-
     // 1. Seeded safety violation (split-brain lease ownership after wall-clock jump)
     {
         const SafetyModel = LeaseModel(.seeded_safety_violation);
@@ -441,41 +432,8 @@ test "LeaseModel Exit Gate 4: seeded safety violation, seeded deadlock, and seed
 }
 
 test "LeaseModel Exit Gate 5: saved .sbtr trace reproduces exact failure in a fresh process and schema mismatch fails loudly" {
+    const replay_options = @import("lease_replay_options");
     const SafetyModel = LeaseModel(.seeded_safety_violation);
-
-    var env_map = try std.testing.environ.createMap(std.testing.allocator);
-    defer env_map.deinit();
-
-    if (env_map.get("SINEBAR_CHILD_REPLAY_SBTR_HEX")) |hex_trace| {
-        const expected_step_str = env_map.get("SINEBAR_CHILD_EXPECTED_STEP") orelse return error.MissingExpectedStep;
-        const expected_step = try std.fmt.parseUnsigned(usize, expected_step_str, 10);
-
-        const raw_len = hex_trace.len / 2;
-        const sbtr_bytes = try std.testing.allocator.alloc(u8, raw_len);
-        defer std.testing.allocator.free(sbtr_bytes);
-        _ = try std.fmt.hexToBytes(sbtr_bytes, hex_trace);
-
-        const decoded_steps = try sinebar.trace.decodeTrace(LeaseAction, std.testing.allocator, sbtr_bytes);
-        defer std.testing.allocator.free(decoded_steps);
-
-        const replay = sinebar.bfs.replayTrace(SafetyModel, LeaseAction, decoded_steps, .{});
-        try std.testing.expectEqual(sinebar.BfsStatus.safety_violation, replay.status);
-        try std.testing.expectEqualStrings("inv_single_lease_owner", replay.failed_invariant.?);
-        try std.testing.expectEqual(@as(?usize, expected_step), replay.failed_step_index);
-
-        // Also replay against the concrete LeaseCoordinator SUT in this fresh child process
-        var sim_env = sinebar.Env.init(.{
-            .initial_mono_ns = 0,
-            .initial_wall_ns = 1_000,
-        });
-        var sut = LeaseCoordinator.init(.seeded_safety_violation);
-        for (decoded_steps) |step_entry| {
-            _ = sut.step(&sim_env, step_entry.action);
-        }
-        const final_projected = sut.projectToModel(sim_env.clock);
-        try std.testing.expect(!SafetyModel.inv_single_lease_owner(&final_projected));
-        return;
-    }
 
     const Checker = sinebar.bfs.BfsModelChecker(SafetyModel, LeaseAction);
     var bfs_res = try Checker.check(std.testing.allocator, .{
@@ -510,32 +468,45 @@ test "LeaseModel Exit Gate 5: saved .sbtr trace reproduces exact failure in a fr
         sinebar.trace.decodeTrace(IncompatibleLeaseAction, std.testing.allocator, sbtr_bytes),
     );
 
-    // Spawn a fresh child OS process and pass the serialized .sbtr trace to verify
-    // independent reproduction with zero shared state.
-    const hex_chars = "0123456789abcdef";
-    const hex_buf = try std.testing.allocator.alloc(u8, sbtr_bytes.len * 2);
-    defer std.testing.allocator.free(hex_buf);
-    for (sbtr_bytes, 0..) |b, i| {
-        hex_buf[i * 2] = hex_chars[b >> 4];
-        hex_buf[i * 2 + 1] = hex_chars[b & 0x0f];
-    }
+    // Foreign targets launched under an outer emulator (e.g. -fqemu) cannot directly
+    // exec a nested foreign binary without binfmt_misc; skip only the nested spawn there.
+    if (!replay_options.is_native_target) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "safety_violation.sbtr",
+        .data = sbtr_bytes,
+    });
+    const trace_path = try tmp.dir.realPathFileAlloc(
+        std.testing.io,
+        "safety_violation.sbtr",
+        std.testing.allocator,
+    );
+    defer std.testing.allocator.free(trace_path);
 
     var step_num_buf: [32]u8 = undefined;
     var step_num_list = std.ArrayList(u8).initBuffer(&step_num_buf);
     try step_num_list.printBounded("{d}", .{bfs_res.counterexample.len - 1});
 
-    try env_map.put("SINEBAR_CHILD_REPLAY_SBTR_HEX", hex_buf);
-    try env_map.put("SINEBAR_CHILD_EXPECTED_STEP", step_num_list.items);
-
-    const self_exe = try std.process.executablePathAlloc(std.testing.io, std.testing.allocator);
-    defer std.testing.allocator.free(self_exe);
-
     const child_res = try std.process.run(std.testing.allocator, std.testing.io, .{
-        .argv = &.{self_exe},
-        .environ_map = &env_map,
+        .argv = &.{
+            replay_options.replay_exe_path,
+            trace_path,
+            step_num_list.items,
+        },
     });
     defer std.testing.allocator.free(child_res.stdout);
     defer std.testing.allocator.free(child_res.stderr);
 
+    if (!std.meta.eql(std.process.Child.Term{ .exited = 0 }, child_res.term)) {
+        if (child_res.stdout.len > 0) {
+            std.debug.print("child stdout:\n{s}\n", .{child_res.stdout});
+        }
+        if (child_res.stderr.len > 0) {
+            std.debug.print("child stderr:\n{s}\n", .{child_res.stderr});
+        }
+    }
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, child_res.term);
 }

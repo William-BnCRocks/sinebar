@@ -213,11 +213,30 @@ pub fn build(b: *std.Build) void {
     });
     const run_example_alloc_tests = b.addRunArtifact(example_alloc_tests);
 
+    const lease_replay_mod = b.createModule(.{
+        .root_source_file = b.path("examples/lease_expiry_replay.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+    });
+    const lease_replay_exe = b.addExecutable(.{
+        .name = "example-lease-expiry-replay",
+        .root_module = lease_replay_mod,
+    });
+
+    const lease_replay_options = b.addOptions();
+    lease_replay_options.addOption(bool, "is_native_target", target.query.isNative());
+    lease_replay_options.addOptionPath("replay_exe_path", lease_replay_exe.getEmittedBin());
+    const lease_replay_options_mod = lease_replay_options.createModule();
+
     const example_lease_mod = b.createModule(.{
         .root_source_file = b.path("examples/lease_expiry.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        .imports = &.{
+            .{ .name = "sinebar", .module = sinebar_mod },
+            .{ .name = "lease_replay_options", .module = lease_replay_options_mod },
+        },
     });
     const example_lease_tests = b.addTest(.{
         .name = "example-lease-expiry",
@@ -249,7 +268,10 @@ pub fn build(b: *std.Build) void {
         .name = "example-lease-expiry-audit",
         .root_source_file = b.path("examples/lease_expiry.zig"),
         .target = target,
-        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        .imports = &.{
+            .{ .name = "sinebar", .module = sinebar_mod },
+            .{ .name = "lease_replay_options", .module = lease_replay_options_mod },
+        },
         .profile = profile,
     });
 }
