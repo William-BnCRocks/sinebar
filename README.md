@@ -44,7 +44,7 @@ Wire the verification matrix into your own `build.zig` step (omitting `-Denable-
 ```zig
 if (b.option(bool, "enable-audit", "Run Sinebar audit matrix") orelse false) {
     if (b.lazyImport(@This(), "sinebar")) |sinebar_build| {
-        if (b.dependencyLazy("sinebar", .{ .target = target, .optimize = optimize }) catch null) |dep| {
+        if (b.dependencyLazy("sinebar", .{}) catch null) |dep| {
             const audit = b.step("audit", "Run verification matrix");
             sinebar_build.addAuditMatrix(b, audit, .{
                 .root_source_file = b.path("src/root.zig"),

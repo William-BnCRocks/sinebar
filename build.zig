@@ -9,17 +9,61 @@ pub const AuditMatrixOptions = struct {
     name: []const u8 = "sinebar-audit",
     root_source_file: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
+    /// Imported modules (and their transitive imports) must leave `.optimize` unset
+    /// (and `.target` unset when `cross_targets` is non-empty) so each matrix leg
+    /// inherits its own optimization mode and target.
     imports: []const std.Build.Module.Import = &.{},
     cross_targets: []const std.Target.Query = &.{},
     profile: AuditProfile = .smoke,
     fmt_paths: []const std.Build.LazyPath = &.{},
 };
 
+fn validateMatrixImports(
+    allocator: std.mem.Allocator,
+    imports: []const std.Build.Module.Import,
+    check_target: bool,
+) void {
+    var visited: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    defer visited.deinit(allocator);
+
+    var stack: std.ArrayList(std.Build.Module.Import) = .empty;
+    defer stack.deinit(allocator);
+
+    stack.appendSlice(allocator, imports) catch @panic("OOM");
+    while (stack.pop()) |imp| {
+        const gop = visited.getOrPut(allocator, imp.module) catch @panic("OOM");
+        if (gop.found_existing) continue;
+
+        if (imp.module.optimize != null) {
+            std.debug.panic(
+                "addAuditMatrix: imported module '{s}' pins .optimize; leave .optimize unset so it inherits Debug, ReleaseSafe, and ReleaseFast matrix modes",
+                .{imp.name},
+            );
+        }
+        if (check_target and imp.module.resolved_target != null) {
+            std.debug.panic(
+                "addAuditMatrix: imported module '{s}' pins .target; leave .target unset when cross_targets is non-empty",
+                .{imp.name},
+            );
+        }
+
+        var it = imp.module.import_table.iterator();
+        while (it.next()) |entry| {
+            stack.append(allocator, .{
+                .name = entry.key_ptr.*,
+                .module = entry.value_ptr.*,
+            }) catch @panic("OOM");
+        }
+    }
+}
+
 pub fn addAuditMatrix(
     b: *std.Build,
     parent_step: *std.Build.Step,
     opts: AuditMatrixOptions,
 ) void {
+    validateMatrixImports(b.allocator, opts.imports, opts.cross_targets.len > 0);
+
     const modes = [_]struct {
         mode: std.builtin.OptimizeMode,
         suffix: []const u8,
@@ -83,15 +127,18 @@ pub fn build(b: *std.Build) void {
         "Time budget profile for audit suites (smoke or deep)",
     ) orelse .smoke;
 
-    const sinebar_mod = b.addModule("sinebar", .{
+    _ = b.addModule("sinebar", .{
+        .root_source_file = b.path("src/root.zig"),
+    });
+
+    const unit_test_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-
     const unit_tests = b.addTest(.{
         .name = "sinebar-test",
-        .root_module = sinebar_mod,
+        .root_module = unit_test_mod,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
