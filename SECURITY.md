@@ -12,11 +12,11 @@ Sinebar is under active pre-1.0 development targeting Zig `0.17.1+`. Until the f
 
 ## Security Scope
 
-Sinebar is a zero-dependency Zig verification, simulation, shrinking, and differential testing library. It ships no network listeners, cryptography, or TLS implementation. Security-relevant surfaces include:
+Sinebar is a zero-dependency Zig deterministic verification, simulation, and shrinking library. It ships no network listeners, cryptography, or TLS implementation. Security-relevant surfaces include:
 
-- Binary trace (`SBTR`) and pipe protocol (`SBPP`) framing/decoding on untrusted or malformed inputs (`src/trace.zig`, `src/diff.zig`).
-- Out-of-process child spawning, pipe I/O, and watchdog teardown (`src/diff.zig`).
-- Deterministic fault injection and allocator wrapping (`src/fault_alloc.zig`, `src/env.zig`).
+- Binary trace (`SBTR`) framing, decoding, and fuzz-byte parsing on untrusted or malformed inputs (`src/trace.zig`, `src/poisons.zig`).
+- Deterministic fault injection, virtual clocks, and allocator wrapping (`src/env.zig`).
+- Bounded model checking, shadow execution, canonical hashing, and trace shrinking (`src/bfs.zig`, `src/shadow.zig`, `src/hash.zig`, `src/shrink.zig`).
 - Build-time audit matrix wiring (`build.zig`).
 
 ## Reporting a Vulnerability
@@ -27,9 +27,9 @@ Instead, report vulnerabilities privately using **[GitHub Private Vulnerability 
 
 When submitting a report, please include:
 
-1. Affected module(s) (for example: `src/trace.zig`, `src/diff.zig`, `src/fault_alloc.zig`, `src/env.zig`, `src/shadow.zig`, `src/shrink.zig`, or `build.zig`).
-2. A minimal reproduction (such as a malformed trace/frame byte slice or Zig unit test).
-3. Impact assessment (out-of-bounds memory access, integer overflow, uncontrolled process/resource leak, or assertion panic on untrusted input).
+1. Affected module(s) (for example: `src/trace.zig`, `src/env.zig`, `src/poisons.zig`, `src/bfs.zig`, `src/shadow.zig`, `src/shrink.zig`, `src/hash.zig`, or `build.zig`).
+2. A minimal reproduction (such as a malformed trace byte slice or Zig unit test).
+3. Impact assessment (out-of-bounds memory access, integer overflow, uncontrolled resource leak, or assertion panic on untrusted input).
 
 ## Response Expectations
 
