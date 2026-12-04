@@ -11,6 +11,9 @@ const Mode = enum {
     startup_hang,
     shutdown_hang,
     shutdown_nonzero,
+    close_stdout_then_hang,
+    grandchild_hold_stdout,
+    silent_sleep,
     divergent_digest,
     divergent_outcome,
     invariant_fail,
@@ -19,6 +22,7 @@ const Mode = enum {
 const WorkerState = struct {
     mode: Mode,
     io: std.Io,
+    exe_path: []const u8,
     armed: bool = false,
     acc: u64 = 0,
 
@@ -38,6 +42,19 @@ const WorkerState = struct {
                     switch (self.mode) {
                         .crash_on_trigger => std.process.abort(),
                         .hang_on_trigger => {
+                            while (true) {
+                                self.io.sleep(.fromMilliseconds(500), .awake) catch {};
+                            }
+                        },
+                        .grandchild_hold_stdout => {
+                            // Spawn a short-lived helper inheriting stdout so killing the
+                            // worker alone does not close the pipe write end.
+                            _ = std.process.spawn(self.io, .{
+                                .argv = &.{ self.exe_path, "--mode=silent-sleep" },
+                                .stdin = .ignore,
+                                .stdout = .inherit,
+                                .stderr = .ignore,
+                            }) catch {};
                             while (true) {
                                 self.io.sleep(.fromMilliseconds(500), .awake) catch {};
                             }
@@ -81,6 +98,9 @@ fn parseMode(arg: []const u8) !Mode {
     if (std.mem.eql(u8, arg, "--mode=startup-hang")) return .startup_hang;
     if (std.mem.eql(u8, arg, "--mode=shutdown-hang")) return .shutdown_hang;
     if (std.mem.eql(u8, arg, "--mode=shutdown-nonzero")) return .shutdown_nonzero;
+    if (std.mem.eql(u8, arg, "--mode=close-stdout-then-hang")) return .close_stdout_then_hang;
+    if (std.mem.eql(u8, arg, "--mode=grandchild-hold-stdout")) return .grandchild_hold_stdout;
+    if (std.mem.eql(u8, arg, "--mode=silent-sleep")) return .silent_sleep;
     if (std.mem.eql(u8, arg, "--mode=divergent-digest")) return .divergent_digest;
     if (std.mem.eql(u8, arg, "--mode=divergent-outcome")) return .divergent_outcome;
     if (std.mem.eql(u8, arg, "--mode=invariant-fail")) return .invariant_fail;
@@ -91,6 +111,11 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const mode: Mode = if (args.len >= 2) try parseMode(args[1]) else .healthy;
+
+    if (mode == .silent_sleep) {
+        init.io.sleep(.fromMilliseconds(2_500), .awake) catch {};
+        return;
+    }
 
     const stdout_file = std.Io.File.stdout();
     if (mode == .startup_hang) {
@@ -117,6 +142,7 @@ pub fn main(init: std.process.Init) !void {
     var state: WorkerState = .{
         .mode = mode,
         .io = init.io,
+        .exe_path = args[0],
     };
     try sinebar.SbppChild(raster.WorkerAction).serve(
         init.io,
@@ -132,5 +158,11 @@ pub fn main(init: std.process.Init) !void {
     }
     if (mode == .shutdown_nonzero) {
         std.process.exit(7);
+    }
+    if (mode == .close_stdout_then_hang) {
+        stdout_file.close(init.io);
+        while (true) {
+            init.io.sleep(.fromMilliseconds(500), .awake) catch {};
+        }
     }
 }

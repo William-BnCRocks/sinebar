@@ -275,16 +275,10 @@ pub fn compareSlices(
     candidate: []const Elem,
     tol: Tolerance,
 ) SliceCompareResult(Elem) {
-    if (reference.len != candidate.len) {
-        return .{
-            .passed = false,
-            .compared_count = @min(reference.len, candidate.len),
-            .length_mismatch = true,
-            .mismatch_index = @min(reference.len, candidate.len),
-        };
-    }
+    const shared_len = @min(reference.len, candidate.len);
+    const len_mismatch = reference.len != candidate.len;
     var max_ulp: u64 = 0;
-    for (reference, candidate, 0..) |ref_el, cand_el, idx| {
+    for (reference[0..shared_len], candidate[0..shared_len], 0..) |ref_el, cand_el, idx| {
         var item_ulp: u64 = 0;
         const ok = valuesMatchTracked(Elem, ref_el, cand_el, tol, &item_ulp);
         if (item_ulp > max_ulp) max_ulp = item_ulp;
@@ -292,12 +286,22 @@ pub fn compareSlices(
             return .{
                 .passed = false,
                 .compared_count = idx + 1,
+                .length_mismatch = len_mismatch,
                 .max_ulp_observed = max_ulp,
                 .mismatch_index = idx,
                 .reference = ref_el,
                 .candidate = cand_el,
             };
         }
+    }
+    if (len_mismatch) {
+        return .{
+            .passed = false,
+            .compared_count = shared_len,
+            .length_mismatch = true,
+            .max_ulp_observed = max_ulp,
+            .mismatch_index = shared_len,
+        };
     }
     return .{
         .passed = true,
@@ -480,11 +484,113 @@ const ReadExactStatus = enum {
     eof,
     truncated,
     io_error,
+    timed_out,
 };
 
+const PollPipeStatus = enum {
+    readable,
+    eof,
+    timed_out,
+    io_error,
+};
+
+const win_pipe = if (builtin.os.tag == .windows) struct {
+    extern "kernel32" fn PeekNamedPipe(
+        hNamedPipe: std.os.windows.HANDLE,
+        lpBuffer: ?*anyopaque,
+        nBufferSize: std.os.windows.DWORD,
+        lpBytesRead: ?*std.os.windows.DWORD,
+        lpTotalBytesAvail: ?*std.os.windows.DWORD,
+        lpBytesLeftThisMessage: ?*std.os.windows.DWORD,
+    ) callconv(.winapi) std.os.windows.BOOL;
+} else struct {};
+
+fn computeDeadline(io: std.Io, timeout_ms: u64) std.Io.Timestamp {
+    const clamped_ns = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
+    const now = std.Io.Clock.awake.now(io);
+    return now.addDuration(.fromNanoseconds(@intCast(clamped_ns)));
+}
+
+fn remainingDeadlineNs(io: std.Io, deadline: std.Io.Timestamp) i96 {
+    return deadline.nanoseconds - std.Io.Clock.awake.now(io).nanoseconds;
+}
+
+/// Waits until `file` has data available to read, reaches EOF/HUP, or passes
+/// `deadline` on `.awake` clock — independently of child process exit so an
+/// inherited grandchild stdout writer cannot stall parent timeout handling.
+fn waitPipeReadableDeadline(
+    file: std.Io.File,
+    io: std.Io,
+    deadline: std.Io.Timestamp,
+) PollPipeStatus {
+    switch (builtin.os.tag) {
+        .windows => {
+            while (true) {
+                var avail: std.os.windows.DWORD = 0;
+                if (win_pipe.PeekNamedPipe(file.handle, null, 0, null, &avail, null) == 0) {
+                    return .eof;
+                }
+                if (avail > 0) return .readable;
+                const rem_ns = remainingDeadlineNs(io, deadline);
+                if (rem_ns <= 0) return .timed_out;
+                const sleep_ns: i96 = @min(rem_ns, @as(i96, 2 * std.time.ns_per_ms));
+                io.sleep(.fromNanoseconds(sleep_ns), .awake) catch {};
+            }
+        },
+        .wasi => {
+            if (remainingDeadlineNs(io, deadline) <= 0) return .timed_out;
+            return .readable;
+        },
+        else => {
+            while (true) {
+                const rem_ns = remainingDeadlineNs(io, deadline);
+                if (rem_ns <= 0) return .timed_out;
+                const rem_ms_i96 = @divTrunc(rem_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
+                const clamped_ms: i32 = if (rem_ms_i96 > std.math.maxInt(i32))
+                    std.math.maxInt(i32)
+                else if (rem_ms_i96 < 1)
+                    1
+                else
+                    @intCast(rem_ms_i96);
+
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = file.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&fds, clamped_ms) catch return .io_error;
+                if (ready == 0) {
+                    if (remainingDeadlineNs(io, deadline) <= 0) return .timed_out;
+                    continue;
+                }
+                if ((fds[0].revents & std.posix.POLL.IN) != 0) return .readable;
+                if ((fds[0].revents & std.posix.POLL.HUP) != 0) return .eof;
+                if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return .io_error;
+            }
+        },
+    }
+}
+
 fn readExactFile(file: std.Io.File, io: std.Io, out: []u8) ReadExactStatus {
+    return readExactFileOptDeadline(file, io, out, null);
+}
+
+fn readExactFileOptDeadline(
+    file: std.Io.File,
+    io: std.Io,
+    out: []u8,
+    deadline: ?std.Io.Timestamp,
+) ReadExactStatus {
     var total: usize = 0;
     while (total < out.len) {
+        if (deadline) |dl| {
+            switch (waitPipeReadableDeadline(file, io, dl)) {
+                .readable => {},
+                .eof => return if (total == 0) .eof else .truncated,
+                .timed_out => return .timed_out,
+                .io_error => return .io_error,
+            }
+        }
         var bufs = [_][]u8{out[total..]};
         const n = file.readStreaming(io, &bufs) catch |err| switch (err) {
             error.EndOfStream => return if (total == 0) .eof else .truncated,
@@ -519,18 +625,38 @@ const ReadFrameResult = union(enum) {
     eof,
     truncated,
     io_error,
+    timed_out,
     invalid_frame_type,
     frame_too_large,
     out_of_memory,
 };
 
 fn readFrameAlloc(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator) ReadFrameResult {
+    return readFrameAllocOptDeadline(file, io, allocator, null);
+}
+
+fn readFrameAllocDeadline(
+    file: std.Io.File,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    deadline: std.Io.Timestamp,
+) ReadFrameResult {
+    return readFrameAllocOptDeadline(file, io, allocator, deadline);
+}
+
+fn readFrameAllocOptDeadline(
+    file: std.Io.File,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    deadline: ?std.Io.Timestamp,
+) ReadFrameResult {
     var header: [frame_header_bytes]u8 = undefined;
-    switch (readExactFile(file, io, &header)) {
+    switch (readExactFileOptDeadline(file, io, &header, deadline)) {
         .ok => {},
         .eof => return .eof,
         .truncated => return .truncated,
         .io_error => return .io_error,
+        .timed_out => return .timed_out,
     }
     const frame_type: FrameType = switch (header[0]) {
         @backingInt(FrameType.hello) => .hello,
@@ -544,7 +670,7 @@ fn readFrameAlloc(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator) R
 
     const payload = allocator.alloc(u8, payload_len) catch return .out_of_memory;
     if (payload_len > 0) {
-        switch (readExactFile(file, io, payload)) {
+        switch (readExactFileOptDeadline(file, io, payload, deadline)) {
             .ok => {},
             .eof, .truncated => {
                 allocator.free(payload);
@@ -553,6 +679,10 @@ fn readFrameAlloc(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator) R
             .io_error => {
                 allocator.free(payload);
                 return .io_error;
+            },
+            .timed_out => {
+                allocator.free(payload);
+                return .timed_out;
             },
         }
     }
@@ -612,27 +742,36 @@ const StepWatchdog = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
-    fn arm(self: *StepWatchdog, timeout_ms: u64) void {
-        const clamped_ns = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
-        const now = std.Io.Clock.awake.now(self.io);
-        const target = now.addDuration(.fromNanoseconds(@intCast(clamped_ns)));
+    fn arm(self: *StepWatchdog, timeout_ms: u64) std.Io.Timestamp {
+        const target = computeDeadline(self.io, timeout_ms);
+        self.armAt(target, timeout_ms == 0);
+        return target;
+    }
 
+    fn armAt(self: *StepWatchdog, target: std.Io.Timestamp, immediate: bool) void {
         self.mutex.lockUncancelable(self.io);
         self.armed = true;
-        self.immediate_fire = (timeout_ms == 0);
+        self.immediate_fire = immediate;
         self.deadline = target;
         self.epoch +%= 1;
         self.cond.signal(self.io);
         self.mutex.unlock(self.io);
     }
 
-    fn disarm(self: *StepWatchdog) void {
+    /// Disarms the active deadline under the mutex and returns `true` if either
+    /// the watchdog already fired OR the `.awake` clock had already reached or
+    /// passed the armed deadline (eliminating any thread-scheduling race where a
+    /// late frame arrives after the deadline before the watchdog reacquires the
+    /// mutex).
+    fn disarm(self: *StepWatchdog) bool {
         self.mutex.lockUncancelable(self.io);
+        const expired = self.timed_out.load(.acquire) or (self.armed and (self.immediate_fire or remainingDeadlineNs(self.io, self.deadline) <= 0));
         self.armed = false;
         self.immediate_fire = false;
         self.epoch +%= 1;
         self.cond.signal(self.io);
         self.mutex.unlock(self.io);
+        return expired;
     }
 
     fn stop(self: *StepWatchdog) void {
@@ -746,6 +885,7 @@ pub fn SbppChild(comptime Action: type) type {
                     .io_error => return error.IoError,
                     .invalid_frame_type => return error.InvalidFrameType,
                     .frame_too_large => return error.FrameTooLarge,
+                    .timed_out => return error.IoError,
                     .out_of_memory => return error.OutOfMemory,
                 }
             }
@@ -785,6 +925,148 @@ pub fn SbppDriver(comptime Action: type) type {
             term: ?std.process.Child.Term,
         };
 
+        fn closeChildPipes(child: *std.process.Child, io: std.Io) void {
+            if (child.stdin) |f| {
+                f.close(io);
+                child.stdin = null;
+            }
+            if (child.stdout) |f| {
+                f.close(io);
+                child.stdout = null;
+            }
+            if (child.stderr) |f| {
+                f.close(io);
+                child.stderr = null;
+            }
+        }
+
+        fn posixStatusToTerm(status: u32) std.process.Child.Term {
+            return if (std.posix.W.IFEXITED(status))
+                .{ .exited = std.posix.W.EXITSTATUS(status) }
+            else if (std.posix.W.IFSIGNALED(status))
+                .{ .signal = std.posix.W.TERMSIG(status) }
+            else if (std.posix.W.IFSTOPPED(status))
+                .{ .stopped = std.posix.W.STOPSIG(status) }
+            else
+                .{ .unknown = status };
+        }
+
+        fn forceKillAndReapChild(child: *std.process.Child, io: std.Io) void {
+            const id = child.id orelse return;
+            switch (builtin.os.tag) {
+                .windows => {
+                    child.kill(io);
+                },
+                .wasi => {
+                    child.kill(io);
+                },
+                else => {
+                    forceTerminateChildId(id);
+                    var status: if (builtin.link_libc) c_int else i32 = 0;
+                    while (true) {
+                        const rc = std.posix.system.waitpid(id, &status, 0);
+                        switch (std.posix.errno(rc)) {
+                            .SUCCESS => break,
+                            .INTR => continue,
+                            else => break,
+                        }
+                    }
+                    child.id = null;
+                    closeChildPipes(child, io);
+                },
+            }
+        }
+
+        /// Waits for `child` to exit before `deadline` (after the watchdog
+        /// thread has already been stopped and joined so `child.id` is owned
+        /// exclusively by this thread). Returns `.timed_out = true` and kills
+        /// the child if it does not exit in time (e.g. if it closed stdout and
+        /// then hung during teardown).
+        fn waitChildDeadline(
+            child: *std.process.Child,
+            io: std.Io,
+            deadline: std.Io.Timestamp,
+        ) ShutdownOutcome {
+            const id = child.id orelse {
+                return .{ .timed_out = false, .wait_failed = false, .term = null };
+            };
+            switch (builtin.os.tag) {
+                .windows => {
+                    while (true) {
+                        const rem_ns = remainingDeadlineNs(io, deadline);
+                        var wait_100ns: std.os.windows.LARGE_INTEGER = if (rem_ns <= 0)
+                            0
+                        else blk: {
+                            const units_100ns = @divTrunc(rem_ns + 99, 100);
+                            const clamped: i64 = if (units_100ns > std.math.maxInt(i64))
+                                std.math.maxInt(i64)
+                            else
+                                @intCast(units_100ns);
+                            break :blk -clamped;
+                        };
+                        const status = std.os.windows.ntdll.NtWaitForSingleObject(id, .FALSE, &wait_100ns);
+                        switch (status) {
+                            .WAIT_0 => {
+                                const term = child.wait(io) catch {
+                                    forceKillAndReapChild(child, io);
+                                    return .{ .timed_out = false, .wait_failed = true, .term = null };
+                                };
+                                return .{ .timed_out = false, .wait_failed = false, .term = term };
+                            },
+                            .TIMEOUT => {
+                                if (remainingDeadlineNs(io, deadline) <= 0) {
+                                    forceKillAndReapChild(child, io);
+                                    return .{ .timed_out = true, .wait_failed = false, .term = null };
+                                }
+                            },
+                            else => {
+                                forceKillAndReapChild(child, io);
+                                return .{ .timed_out = false, .wait_failed = true, .term = null };
+                            },
+                        }
+                    }
+                },
+                .wasi => {
+                    const term = child.wait(io) catch {
+                        forceKillAndReapChild(child, io);
+                        return .{ .timed_out = false, .wait_failed = true, .term = null };
+                    };
+                    return .{ .timed_out = false, .wait_failed = false, .term = term };
+                },
+                else => {
+                    while (true) {
+                        var status: if (builtin.link_libc) c_int else i32 = 0;
+                        const rc = std.posix.system.waitpid(id, &status, std.posix.W.NOHANG);
+                        switch (std.posix.errno(rc)) {
+                            .SUCCESS => {
+                                if (rc != 0) {
+                                    child.id = null;
+                                    closeChildPipes(child, io);
+                                    return .{
+                                        .timed_out = false,
+                                        .wait_failed = false,
+                                        .term = posixStatusToTerm(@bitCast(status)),
+                                    };
+                                }
+                            },
+                            .INTR => continue,
+                            else => {
+                                forceKillAndReapChild(child, io);
+                                return .{ .timed_out = false, .wait_failed = true, .term = null };
+                            },
+                        }
+                        const rem_ns = remainingDeadlineNs(io, deadline);
+                        if (rem_ns <= 0) {
+                            forceKillAndReapChild(child, io);
+                            return .{ .timed_out = true, .wait_failed = false, .term = null };
+                        }
+                        const sleep_ns: i96 = @min(rem_ns, @as(i96, 2 * std.time.ns_per_ms));
+                        io.sleep(.fromNanoseconds(sleep_ns), .awake) catch {};
+                    }
+                },
+            }
+        }
+
         fn drainAndReap(
             child: *std.process.Child,
             stdout_file: std.Io.File,
@@ -794,30 +1076,33 @@ pub fn SbppDriver(comptime Action: type) type {
             timeout_ms: u64,
         ) ShutdownOutcome {
             closeStdin(child, io);
-            watchdog.arm(timeout_ms);
+            const deadline = watchdog.arm(timeout_ms);
+            var drain_timed_out = false;
             var drain_buf: [64]u8 = undefined;
             while (true) {
-                var bufs = [_][]u8{&drain_buf};
-                const n = stdout_file.readStreaming(io, &bufs) catch break;
-                if (n == 0) break;
+                switch (waitPipeReadableDeadline(stdout_file, io, deadline)) {
+                    .readable => {
+                        var bufs = [_][]u8{&drain_buf};
+                        const n = stdout_file.readStreaming(io, &bufs) catch break;
+                        if (n == 0) break;
+                    },
+                    .eof, .io_error => break,
+                    .timed_out => {
+                        drain_timed_out = true;
+                        break;
+                    },
+                }
             }
-            watchdog.disarm();
+            const expired = watchdog.disarm();
             watchdog.stop();
             watchdog_stopped.* = true;
 
-            if (watchdog.didTimeout()) {
-                if (child.id != null) child.kill(io);
+            if (drain_timed_out or expired or watchdog.didTimeout()) {
+                forceKillAndReapChild(child, io);
                 return .{ .timed_out = true, .wait_failed = false, .term = null };
             }
 
-            if (child.id == null) {
-                return .{ .timed_out = false, .wait_failed = false, .term = null };
-            }
-            const term = child.wait(io) catch {
-                if (child.id != null) child.kill(io);
-                return .{ .timed_out = false, .wait_failed = true, .term = null };
-            };
-            return .{ .timed_out = false, .wait_failed = false, .term = term };
+            return waitChildDeadline(child, io, deadline);
         }
 
         fn killAndReap(
@@ -831,7 +1116,7 @@ pub fn SbppDriver(comptime Action: type) type {
                 watchdog.stop();
                 watchdog_stopped.* = true;
             }
-            if (child.id != null) child.kill(io);
+            forceKillAndReapChild(child, io);
         }
 
         /// Executes `steps` against a child process speaking `SBPP` (`sinebar-pipe/1`).
@@ -899,14 +1184,14 @@ pub fn SbppDriver(comptime Action: type) type {
             };
 
             // 1. Handshake: read and validate HELLO under startup_timeout_ms.
-            watchdog.arm(cfg.startup_timeout_ms);
-            const hello_res = readFrameAlloc(stdout_file, io, allocator);
-            watchdog.disarm();
+            const startup_deadline = watchdog.arm(cfg.startup_timeout_ms);
+            const hello_res = readFrameAllocDeadline(stdout_file, io, allocator, startup_deadline);
+            const hello_expired = watchdog.disarm();
 
             switch (hello_res) {
                 .frame => |raw| {
                     defer allocator.free(raw.payload);
-                    if (watchdog.didTimeout()) {
+                    if (hello_expired or watchdog.didTimeout()) {
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
                         return .{
                             .status = .startup_error,
@@ -929,8 +1214,15 @@ pub fn SbppDriver(comptime Action: type) type {
                     }
                 },
                 .out_of_memory => return error.OutOfMemory,
+                .timed_out => {
+                    killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                    return .{
+                        .status = .startup_error,
+                        .error_detail = "startup_timeout",
+                    };
+                },
                 else => {
-                    const timed_out = watchdog.didTimeout();
+                    const timed_out = hello_expired or watchdog.didTimeout();
                     killAndReap(&child, &watchdog, &watchdog_stopped, io);
                     return .{
                         .status = .startup_error,
@@ -974,9 +1266,9 @@ pub fn SbppDriver(comptime Action: type) type {
                 };
                 const frame_payload = step_buf[0 .. 4 + encoded.len];
 
-                watchdog.arm(cfg.step_timeout_ms);
+                const step_deadline = watchdog.arm(cfg.step_timeout_ms);
                 writeFrame(stdin_file, io, .step, frame_payload) catch |err| {
-                    watchdog.disarm();
+                    const write_expired = watchdog.disarm();
                     if (err == error.FrameTooLarge) {
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
                         if (digests.len > 0) allocator.free(digests);
@@ -988,7 +1280,7 @@ pub fn SbppDriver(comptime Action: type) type {
                             .error_detail = "frame_too_large",
                         };
                     }
-                    const timed_out = watchdog.didTimeout();
+                    const timed_out = write_expired or watchdog.didTimeout();
                     const shut = if (timed_out) blk: {
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
                         break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
@@ -1005,21 +1297,14 @@ pub fn SbppDriver(comptime Action: type) type {
                 };
 
                 // 2a. Await ACK_START(step_idx)
-                const ack_res = readFrameAlloc(stdout_file, io, allocator);
+                const ack_res = readFrameAllocDeadline(stdout_file, io, allocator, step_deadline);
                 switch (ack_res) {
                     .frame => |raw| {
                         defer allocator.free(raw.payload);
-                        if (watchdog.didTimeout()) {
-                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
-                            if (digests.len > 0) allocator.free(digests);
-                            return .{
-                                .status = .timeout,
-                                .steps_executed = idx,
-                                .failed_step_index = idx,
-                                .ack_received = false,
-                                .error_detail = "pre_ack_timeout",
-                            };
-                        }
+                        // Validate ACK_START before deciding the timeout phase so a
+                        // complete, valid ACK received right as the deadline fires
+                        // is classified as acknowledged (`step_timeout`) while
+                        // malformed ACKs remain unacknowledged protocol errors.
                         if (raw.frame_type != .ack_start or raw.payload.len != ack_start_payload_bytes) {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             if (digests.len > 0) allocator.free(digests);
@@ -1043,8 +1328,31 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = "ack_step_index_mismatch",
                             };
                         }
+                        if (watchdog.didTimeout() or remainingDeadlineNs(io, step_deadline) <= 0) {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            if (digests.len > 0) allocator.free(digests);
+                            return .{
+                                .status = .timeout,
+                                .steps_executed = idx + 1,
+                                .failed_step_index = idx,
+                                .ack_received = true,
+                                .error_detail = "step_timeout",
+                            };
+                        }
                     },
                     .out_of_memory => return error.OutOfMemory,
+                    .timed_out => {
+                        _ = watchdog.disarm();
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = .timeout,
+                            .steps_executed = idx,
+                            .failed_step_index = idx,
+                            .ack_received = false,
+                            .error_detail = "pre_ack_timeout",
+                        };
+                    },
                     .invalid_frame_type, .frame_too_large => {
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
                         if (digests.len > 0) allocator.free(digests);
@@ -1057,8 +1365,8 @@ pub fn SbppDriver(comptime Action: type) type {
                         };
                     },
                     .eof, .truncated, .io_error => {
-                        watchdog.disarm();
-                        const timed_out = watchdog.didTimeout();
+                        const ack_expired = watchdog.disarm();
+                        const timed_out = ack_expired or watchdog.didTimeout();
                         const shut = if (timed_out) blk: {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
@@ -1076,12 +1384,12 @@ pub fn SbppDriver(comptime Action: type) type {
                 }
 
                 // 2b. Await STEP_RESULT(step_idx)
-                const res_frame = readFrameAlloc(stdout_file, io, allocator);
-                watchdog.disarm();
+                const res_frame = readFrameAllocDeadline(stdout_file, io, allocator, step_deadline);
+                const res_expired = watchdog.disarm();
                 switch (res_frame) {
                     .frame => |raw| {
                         defer allocator.free(raw.payload);
-                        if (watchdog.didTimeout()) {
+                        if (res_expired or watchdog.didTimeout()) {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             if (digests.len > 0) allocator.free(digests);
                             return .{
@@ -1151,6 +1459,17 @@ pub fn SbppDriver(comptime Action: type) type {
                         }
                     },
                     .out_of_memory => return error.OutOfMemory,
+                    .timed_out => {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = .timeout,
+                            .steps_executed = idx + 1,
+                            .failed_step_index = idx,
+                            .ack_received = true,
+                            .error_detail = "step_timeout",
+                        };
+                    },
                     .invalid_frame_type, .frame_too_large => {
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
                         if (digests.len > 0) allocator.free(digests);
@@ -1163,7 +1482,7 @@ pub fn SbppDriver(comptime Action: type) type {
                         };
                     },
                     .eof, .truncated, .io_error => {
-                        const timed_out = watchdog.didTimeout();
+                        const timed_out = res_expired or watchdog.didTimeout();
                         const shut = if (timed_out) blk: {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
@@ -1184,13 +1503,15 @@ pub fn SbppDriver(comptime Action: type) type {
             // 3. Clean shutdown: close stdin, wait for stdout EOF under watchdog,
             //    stop/join watchdog, then reap child with child.wait(io).
             const shut = drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
+            const last_step_index: ?usize = if (steps.len > 0) steps.len - 1 else null;
+            const had_steps = steps.len > 0;
             if (shut.timed_out) {
                 if (digests.len > 0) allocator.free(digests);
                 return .{
                     .status = .timeout,
                     .steps_executed = steps.len,
-                    .failed_step_index = if (steps.len > 0) steps.len - 1 else 0,
-                    .ack_received = true,
+                    .failed_step_index = last_step_index,
+                    .ack_received = had_steps,
                     .term = shut.term,
                     .error_detail = "shutdown_timeout",
                 };
@@ -1200,8 +1521,8 @@ pub fn SbppDriver(comptime Action: type) type {
                 return .{
                     .status = .crash,
                     .steps_executed = steps.len,
-                    .failed_step_index = if (steps.len > 0) steps.len - 1 else 0,
-                    .ack_received = true,
+                    .failed_step_index = last_step_index,
+                    .ack_received = had_steps,
                     .error_detail = "wait_failed",
                 };
             }
@@ -1211,8 +1532,8 @@ pub fn SbppDriver(comptime Action: type) type {
                     return .{
                         .status = .crash,
                         .steps_executed = steps.len,
-                        .failed_step_index = if (steps.len > 0) steps.len - 1 else 0,
-                        .ack_received = true,
+                        .failed_step_index = last_step_index,
+                        .ack_received = had_steps,
                         .term = t,
                         .error_detail = "nonzero_exit_on_shutdown",
                     };
@@ -1505,4 +1826,24 @@ test "SBPP HELLO validation and CrossBinaryResult signature separation" {
         .cand_digest = .{ .outcome = .ok, .observable_digest = 1 },
     };
     try std.testing.expect(!om_a.signature().?.eql(om_b.signature().?));
+}
+
+test "diff: compareSlices checks shared prefix before reporting length_mismatch" {
+    const a = [_]u32{ 1, 2 };
+    const b = [_]u32{ 9, 2, 3 };
+    const r1 = compareSlices(u32, &a, &b, .bit_exact);
+    try std.testing.expect(!r1.passed);
+    try std.testing.expect(r1.length_mismatch);
+    try std.testing.expectEqual(@as(?usize, 0), r1.mismatch_index);
+    try std.testing.expectEqual(@as(usize, 1), r1.compared_count);
+    try std.testing.expectEqual(@as(?u32, 1), r1.reference);
+    try std.testing.expectEqual(@as(?u32, 9), r1.candidate);
+
+    const c = [_]u32{ 1, 2, 3 };
+    const r2 = compareSlices(u32, &a, &c, .bit_exact);
+    try std.testing.expect(!r2.passed);
+    try std.testing.expect(r2.length_mismatch);
+    try std.testing.expectEqual(@as(?usize, 2), r2.mismatch_index);
+    try std.testing.expectEqual(@as(usize, 2), r2.compared_count);
+    try std.testing.expectEqual(@as(?u32, null), r2.reference);
 }

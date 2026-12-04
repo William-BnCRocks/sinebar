@@ -40,8 +40,8 @@ pub fn rasterizeFullFrame(op: RectOp) [pixel_count]f32 {
     return fb;
 }
 
-/// Tiled candidate rasterizer (4x4 tiles) using algebraically equivalent
-/// `dst + a * (src - dst)` blending (within 1 ULP of `src * a + dst * (1 - a)`).
+/// Tiled candidate rasterizer (4x4 tiles) using the same cancellation-free
+/// `src * a + dst * (1 - a)` blend as the reference full-frame rasterizer.
 pub fn rasterizeTiled(op: RectOp) [pixel_count]f32 {
     var fb: [pixel_count]f32 = @splat(0.25);
     const a = sanitizeChannel(op.alpha);
@@ -66,9 +66,31 @@ pub fn rasterizeTiled(op: RectOp) [pixel_count]f32 {
                 for (rx0..rx1) |x| {
                     const idx = y * width + x;
                     const dst = fb[idx];
-                    fb[idx] = dst + a * (src - dst);
+                    fb[idx] = src * a + dst * (1.0 - a);
                 }
             }
+        }
+    }
+    return fb;
+}
+
+/// Naive `dst + a * (src - dst)` candidate demonstrating catastrophic
+/// cancellation when `alpha == 1.0` and `intensity == 2^-28`.
+pub fn rasterizeNaiveCancel(op: RectOp) [pixel_count]f32 {
+    var fb: [pixel_count]f32 = @splat(0.25);
+    const a = sanitizeChannel(op.alpha);
+    const src = sanitizeChannel(op.intensity);
+    const x_start = @min(@as(usize, op.x0), width);
+    const x_end = @min(@as(usize, op.x1), width);
+    const y_start = @min(@as(usize, op.y0), height);
+    const y_end = @min(@as(usize, op.y1), height);
+    if (x_start >= x_end or y_start >= y_end) return fb;
+
+    for (y_start..y_end) |y| {
+        for (x_start..x_end) |x| {
+            const idx = y * width + x;
+            const dst = fb[idx];
+            fb[idx] = dst + a * (src - dst);
         }
     }
     return fb;
@@ -177,6 +199,22 @@ test "in-process DifferentialOracle verifies bit-exact and ULP-bounded rasterize
     try std.testing.expect(!slice_res.passed);
     try std.testing.expectEqual(@as(?usize, 19), slice_res.mismatch_index);
     try std.testing.expectEqual(@as(u64, 4), slice_res.max_ulp_observed);
+
+    // 4. Deterministic boundary case: alpha=1, intensity=2^-28.
+    //    rasterizeTiled matches rasterizeFullFrame; naive `dst + a * (src - dst)`
+    //    catastrophically cancels to 0.0 and is caught by DifferentialOracle.
+    const boundary = RectOp{
+        .x0 = 0,
+        .y0 = 0,
+        .x1 = 1,
+        .y1 = 1,
+        .alpha = 1.0,
+        .intensity = std.math.ldexp(@as(f32, 1.0), -28),
+    };
+    const boundary_ok = F32Oracle.compareBatch(&.{boundary}, rasterizeFullFrame, rasterizeTiled, .{ .ulp = .{ .max_ulps = 2 } });
+    try std.testing.expect(boundary_ok.passed);
+    const boundary_bug = F32Oracle.compareBatch(&.{boundary}, rasterizeFullFrame, rasterizeNaiveCancel, .{ .ulp = .{ .max_ulps = 2 } });
+    try std.testing.expect(!boundary_bug.passed);
 }
 
 test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, startup errors, invariant fails, and digest mismatches" {
@@ -382,5 +420,52 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expectEqual(sinebar.SbppRunStatus.crash, nz_res.status);
         try std.testing.expectEqualStrings("nonzero_exit_on_shutdown", nz_res.error_detail);
         try std.testing.expectEqualStrings("sbpp_shutdown_crash", nz_res.signature().?.failed_invariant_id);
+
+        // Empty-trace shutdown failures report null failed_step_index and ack_received = false.
+        var empty_nz = try Driver.runTrace(io, allocator, &.{}, nz_cfg, false);
+        defer empty_nz.deinit(allocator);
+        try std.testing.expectEqual(sinebar.SbppRunStatus.crash, empty_nz.status);
+        try std.testing.expectEqual(@as(?usize, null), empty_nz.failed_step_index);
+        try std.testing.expect(!empty_nz.ack_received);
+        try std.testing.expectEqualStrings("nonzero_exit_on_shutdown", empty_nz.error_detail);
+
+        var empty_sh = try Driver.runTrace(io, allocator, &.{}, sh_cfg, false);
+        defer empty_sh.deinit(allocator);
+        try std.testing.expectEqual(sinebar.SbppRunStatus.timeout, empty_sh.status);
+        try std.testing.expectEqual(@as(?usize, null), empty_sh.failed_step_index);
+        try std.testing.expect(!empty_sh.ack_received);
+        try std.testing.expectEqualStrings("shutdown_timeout", empty_sh.error_detail);
+
+        // Worker closes stdout early and then hangs during teardown -> bounded shutdown_timeout.
+        const close_hang_cfg: sinebar.SbppChildConfig = .{
+            .argv = &.{ opts.worker_exe_path, "--mode=close-stdout-then-hang" },
+            .startup_timeout_ms = 5_000,
+            .step_timeout_ms = 120,
+        };
+        var ch_res = try Driver.runTrace(io, allocator, &.{.{ .action = .noop }}, close_hang_cfg, false);
+        defer ch_res.deinit(allocator);
+        try std.testing.expectEqual(sinebar.SbppRunStatus.timeout, ch_res.status);
+        try std.testing.expectEqualStrings("shutdown_timeout", ch_res.error_detail);
+
+        // Worker spawns a helper inheriting stdout and hangs -> parent pipe read times out
+        // on deadline without waiting for the inherited helper to exit.
+        const gc_cfg: sinebar.SbppChildConfig = .{
+            .argv = &.{ opts.worker_exe_path, "--mode=grandchild-hold-stdout" },
+            .startup_timeout_ms = 5_000,
+            .step_timeout_ms = 120,
+        };
+        const gc_trace = [_]Driver.Step{
+            .{ .action = .{ .arm = 42 } },
+            .{ .action = .{ .trigger = 1 } },
+        };
+        const t0 = std.Io.Clock.awake.now(io);
+        var gc_res = try Driver.runTrace(io, allocator, &gc_trace, gc_cfg, false);
+        const elapsed_ns = std.Io.Clock.awake.now(io).nanoseconds - t0.nanoseconds;
+        defer gc_res.deinit(allocator);
+        try std.testing.expectEqual(sinebar.SbppRunStatus.timeout, gc_res.status);
+        try std.testing.expectEqual(@as(?usize, 1), gc_res.failed_step_index);
+        try std.testing.expect(gc_res.ack_received);
+        try std.testing.expectEqualStrings("step_timeout", gc_res.error_detail);
+        try std.testing.expect(elapsed_ns < 1_500 * std.time.ns_per_ms);
     }
 }
