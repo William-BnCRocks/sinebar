@@ -1,0 +1,982 @@
+const std = @import("std");
+const env = @import("env.zig");
+const poisons = @import("poisons.zig");
+const hash = @import("hash.zig");
+
+pub const magic: [4]u8 = "SBTR".*;
+pub const current_format_version: u16 = 1;
+pub const header_byte_len: usize = 18;
+pub const fault_plan_byte_len: usize = 32;
+
+pub const TraceError = error{
+    TruncatedTrace,
+    InvalidTraceMagic,
+    UnsupportedTraceVersion,
+    ActionSchemaMismatch,
+    CorruptTraceRecord,
+    InvalidActionPayload,
+    TrailingTraceBytes,
+    BufferTooSmall,
+    TooManyTraceSteps,
+    OutOfMemory,
+};
+
+pub const TraceHeader = struct {
+    format_version: u16,
+    action_schema_hash: u64,
+    step_count: u32,
+};
+
+/// A single step in an `SBTR` trace pairing a step-scoped `StepFaultPlan`
+/// (including `mono_delta_ns` and `wall_delta_ns`) with a domain `Action`.
+pub fn TraceStep(comptime Action: type) type {
+    comptime validateActionType(Action);
+    return struct {
+        fault_plan: env.StepFaultPlan = .none,
+        action: Action,
+
+        pub fn monoDeltaNs(self: @This()) u64 {
+            return self.fault_plan.mono_delta_ns;
+        }
+
+        pub fn wallDeltaNs(self: @This()) i64 {
+            return self.fault_plan.wall_delta_ns;
+        }
+    };
+}
+
+/// Validates at comptime that `T` is a serializable pure-value `Action` payload
+/// (no raw pointers or slices).
+pub fn isSerializableActionType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .void, .bool => true,
+        .int => |info| info.bits <= 128,
+        .float => |info| info.bits == 32 or info.bits == 64,
+        .optional => |opt| isSerializableActionType(opt.child),
+        .array => |arr| isSerializableActionType(arr.child),
+        .@"enum" => |en| en.mode == .exhaustive and @typeInfo(en.tag_type).int.bits <= 128 and en.field_names.len > 0 and en.field_names.len <= std.math.maxInt(u16),
+        .@"struct" => |st| blk: {
+            inline for (st.field_types) |FieldT| {
+                if (!isSerializableActionType(FieldT)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => |un| blk: {
+            if (un.tag_type == null) break :blk false;
+            if (un.field_names.len == 0 or un.field_names.len > std.math.maxInt(u16)) break :blk false;
+            inline for (un.field_types) |FieldT| {
+                if (!isSerializableActionType(FieldT)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn validateActionType(comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .void, .bool => {},
+        .int => |info| {
+            if (info.bits > 128) {
+                @compileError("trace: integer width > 128 bits is not supported in Action: " ++ @typeName(T));
+            }
+        },
+        .float => |info| {
+            if (info.bits != 32 and info.bits != 64) {
+                @compileError("trace: only f32 and f64 floats are supported in Action: " ++ @typeName(T));
+            }
+        },
+        .optional => |opt| validateActionType(opt.child),
+        .array => |arr| validateActionType(arr.child),
+        .@"enum" => |en| {
+            if (en.mode != .exhaustive) {
+                @compileError("trace: non-exhaustive enums are not supported in Action: " ++ @typeName(T));
+            }
+            if (@typeInfo(en.tag_type).int.bits > 128) {
+                @compileError("trace: enum backing integer width > 128 bits is not supported in Action: " ++ @typeName(T));
+            }
+            if (en.field_names.len == 0 or en.field_names.len > std.math.maxInt(u16)) {
+                @compileError("trace: enum must have 1..65535 variants: " ++ @typeName(T));
+            }
+        },
+        .@"struct" => |st| {
+            inline for (st.field_types) |FieldT| {
+                validateActionType(FieldT);
+            }
+        },
+        .@"union" => |un| {
+            if (un.tag_type == null) {
+                @compileError("trace: untagged union is not supported in Action: " ++ @typeName(T));
+            }
+            if (un.field_names.len == 0 or un.field_names.len > std.math.maxInt(u16)) {
+                @compileError("trace: tagged union must have 1..65535 variants: " ++ @typeName(T));
+            }
+            inline for (un.field_types) |FieldT| {
+                validateActionType(FieldT);
+            }
+        },
+        else => @compileError("trace: unsupported type in Action (raw pointers and slices are forbidden): " ++ @typeName(T)),
+    }
+}
+
+/// Computes a deterministic 64-bit structural fingerprint of `Action` at comptime.
+/// Any change to variant names, variant ordering, field names, or payload types
+/// produces a distinct schema hash so `.sbtr` readers reject stale traces loudly.
+pub fn actionSchemaHash(comptime Action: type) u64 {
+    comptime validateActionType(Action);
+    return comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var hasher = std.hash.Wyhash.init(0x517e_ba70_5b72_0001);
+        hashSchemaInto(&hasher, Action);
+        break :blk hasher.final();
+    };
+}
+
+fn hashSchemaU32(hasher: *std.hash.Wyhash, val: u32) void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, val, .little);
+    hasher.update(&buf);
+}
+
+fn hashSchemaU64(hasher: *std.hash.Wyhash, val: u64) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, val, .little);
+    hasher.update(&buf);
+}
+
+fn hashSchemaInto(hasher: *std.hash.Wyhash, comptime T: type) void {
+    if (T == usize) {
+        hasher.update("usize");
+        return;
+    }
+    if (T == isize) {
+        hasher.update("isize");
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .void => hasher.update("void"),
+        .bool => hasher.update("bool"),
+        .int => |info| {
+            hasher.update(if (info.signedness == .signed) "sint" else "uint");
+            hashSchemaU32(hasher, info.bits);
+        },
+        .float => |info| {
+            hasher.update("float");
+            hashSchemaU32(hasher, info.bits);
+        },
+        .optional => |opt| {
+            hasher.update("opt");
+            hashSchemaInto(hasher, opt.child);
+        },
+        .array => |arr| {
+            hasher.update("arr");
+            hashSchemaU64(hasher, @intCast(arr.len));
+            hashSchemaInto(hasher, arr.child);
+        },
+        .@"enum" => |en| {
+            hasher.update("enum");
+            hashSchemaU32(hasher, @intCast(en.field_names.len));
+            inline for (en.field_names, en.field_values) |fname, fval| {
+                hashSchemaU32(hasher, @intCast(fname.len));
+                hasher.update(fname);
+                const is_neg: u8 = if (fval < 0) 1 else 0;
+                hasher.update(&[_]u8{is_neg});
+                const mag: u128 = @intCast(if (fval < 0) -fval else fval);
+                var mag_buf: [16]u8 = undefined;
+                std.mem.writeInt(u128, &mag_buf, mag, .little);
+                hasher.update(&mag_buf);
+            }
+        },
+        .@"struct" => |st| {
+            hasher.update("struct");
+            hashSchemaU32(hasher, @intCast(st.field_names.len));
+            inline for (st.field_names, st.field_types) |fname, FieldT| {
+                hashSchemaU32(hasher, @intCast(fname.len));
+                hasher.update(fname);
+                hashSchemaInto(hasher, FieldT);
+            }
+        },
+        .@"union" => |un| {
+            hasher.update("union");
+            hashSchemaU32(hasher, @intCast(un.field_names.len));
+            inline for (un.field_names, un.field_types) |fname, FieldT| {
+                hashSchemaU32(hasher, @intCast(fname.len));
+                hasher.update(fname);
+                hashSchemaInto(hasher, FieldT);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+/// Returns the maximum serialized byte size of a single `Action` value at comptime.
+pub fn maxEncodedActionSize(comptime T: type) usize {
+    comptime validateActionType(T);
+    if (T == usize or T == isize) return 8;
+    return switch (@typeInfo(T)) {
+        .void => 0,
+        .bool => 1,
+        .int => |info| (info.bits + 7) / 8,
+        .float => |info| info.bits / 8,
+        .optional => |opt| 1 + maxEncodedActionSize(opt.child),
+        .array => |arr| arr.len * maxEncodedActionSize(arr.child),
+        .@"enum" => 2,
+        .@"struct" => |st| blk: {
+            var sum: usize = 0;
+            inline for (st.field_types) |FieldT| {
+                sum += maxEncodedActionSize(FieldT);
+            }
+            break :blk sum;
+        },
+        .@"union" => |un| blk: {
+            var max_payload: usize = 0;
+            inline for (un.field_types) |FieldT| {
+                const sz = maxEncodedActionSize(FieldT);
+                if (sz > max_payload) max_payload = sz;
+            }
+            break :blk 2 + max_payload;
+        },
+        else => unreachable,
+    };
+}
+
+fn encodeValueBounded(comptime T: type, value: T, list: *std.ArrayList(u8)) TraceError!void {
+    if (T == usize) {
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf, @intCast(value), .little);
+        list.appendSliceBounded(&buf) catch return error.BufferTooSmall;
+        return;
+    }
+    if (T == isize) {
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(i64, &buf, @intCast(value), .little);
+        list.appendSliceBounded(&buf) catch return error.BufferTooSmall;
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => {
+            list.appendBounded(@intFromBool(value)) catch return error.BufferTooSmall;
+        },
+        .int => |info| {
+            if (info.bits == 0) return;
+            const UnsignedRaw = @Int(.unsigned, info.bits);
+            const raw: UnsignedRaw = @bitCast(value);
+            const byte_count = comptime (info.bits + 7) / 8;
+            const Padded = @Int(.unsigned, byte_count * 8);
+            var buf: [byte_count]u8 = undefined;
+            std.mem.writeInt(Padded, &buf, @intCast(raw), .little);
+            list.appendSliceBounded(&buf) catch return error.BufferTooSmall;
+        },
+        .float => |info| {
+            const IntBits = @Int(.unsigned, info.bits);
+            const raw: IntBits = @bitCast(value);
+            try encodeValueBounded(IntBits, raw, list);
+        },
+        .optional => |opt| {
+            if (value) |payload| {
+                list.appendBounded(1) catch return error.BufferTooSmall;
+                try encodeValueBounded(opt.child, payload, list);
+            } else {
+                list.appendBounded(0) catch return error.BufferTooSmall;
+            }
+        },
+        .array => |arr| {
+            if (arr.child == u8) {
+                list.appendSliceBounded(&value) catch return error.BufferTooSmall;
+            } else {
+                for (value) |elem| {
+                    try encodeValueBounded(arr.child, elem, list);
+                }
+            }
+        },
+        .@"enum" => |en| {
+            var variant_idx: u16 = 0;
+            inline for (en.field_names, 0..) |fname, idx| {
+                if (value == @field(T, fname)) {
+                    variant_idx = @intCast(idx);
+                }
+            }
+            var buf: [2]u8 = undefined;
+            std.mem.writeInt(u16, &buf, variant_idx, .little);
+            list.appendSliceBounded(&buf) catch return error.BufferTooSmall;
+        },
+        .@"struct" => |st| {
+            inline for (st.field_names, st.field_types) |fname, FieldT| {
+                try encodeValueBounded(FieldT, @field(value, fname), list);
+            }
+        },
+        .@"union" => |un| {
+            switch (value) {
+                inline else => |payload, active_tag| {
+                    const tag_name = @tagName(active_tag);
+                    const variant_idx: u16 = comptime blk: {
+                        for (un.field_names, 0..) |fname, idx| {
+                            if (std.mem.eql(u8, fname, tag_name)) break :blk @intCast(idx);
+                        }
+                        unreachable;
+                    };
+                    var buf: [2]u8 = undefined;
+                    std.mem.writeInt(u16, &buf, variant_idx, .little);
+                    list.appendSliceBounded(&buf) catch return error.BufferTooSmall;
+                    try encodeValueBounded(@TypeOf(payload), payload, list);
+                },
+            }
+        },
+        else => unreachable,
+    }
+}
+
+fn decodeValueStrict(comptime T: type, bytes: []const u8, cursor: *usize) TraceError!T {
+    if (T == usize) {
+        if (bytes.len - cursor.* < 8) return error.TruncatedTrace;
+        const raw = std.mem.readInt(u64, bytes[cursor.*..][0..8], .little);
+        cursor.* += 8;
+        return std.math.cast(usize, raw) orelse return error.InvalidActionPayload;
+    }
+    if (T == isize) {
+        if (bytes.len - cursor.* < 8) return error.TruncatedTrace;
+        const raw = std.mem.readInt(i64, bytes[cursor.*..][0..8], .little);
+        cursor.* += 8;
+        return std.math.cast(isize, raw) orelse return error.InvalidActionPayload;
+    }
+    return switch (@typeInfo(T)) {
+        .void => {},
+        .bool => {
+            if (cursor.* >= bytes.len) return error.TruncatedTrace;
+            const b = bytes[cursor.*];
+            cursor.* += 1;
+            return switch (b) {
+                0 => false,
+                1 => true,
+                else => error.InvalidActionPayload,
+            };
+        },
+        .int => |info| {
+            if (info.bits == 0) return 0;
+            const byte_count = comptime (info.bits + 7) / 8;
+            if (bytes.len - cursor.* < byte_count) return error.TruncatedTrace;
+            const Padded = @Int(.unsigned, byte_count * 8);
+            const padded = std.mem.readInt(Padded, bytes[cursor.*..][0..byte_count], .little);
+            cursor.* += byte_count;
+            const UnsignedRaw = @Int(.unsigned, info.bits);
+            const raw = std.math.cast(UnsignedRaw, padded) orelse return error.InvalidActionPayload;
+            return @bitCast(raw);
+        },
+        .float => |info| {
+            const IntBits = @Int(.unsigned, info.bits);
+            const raw = try decodeValueStrict(IntBits, bytes, cursor);
+            return @bitCast(raw);
+        },
+        .optional => |opt| {
+            if (cursor.* >= bytes.len) return error.TruncatedTrace;
+            const tag = bytes[cursor.*];
+            cursor.* += 1;
+            return switch (tag) {
+                0 => null,
+                1 => try decodeValueStrict(opt.child, bytes, cursor),
+                else => error.InvalidActionPayload,
+            };
+        },
+        .array => |arr| {
+            var out: T = undefined;
+            if (arr.child == u8) {
+                if (bytes.len - cursor.* < arr.len) return error.TruncatedTrace;
+                @memcpy(&out, bytes[cursor.*..][0..arr.len]);
+                cursor.* += arr.len;
+            } else {
+                for (&out) |*elem| {
+                    elem.* = try decodeValueStrict(arr.child, bytes, cursor);
+                }
+            }
+            return out;
+        },
+        .@"enum" => |en| {
+            if (bytes.len - cursor.* < 2) return error.TruncatedTrace;
+            const variant_idx = std.mem.readInt(u16, bytes[cursor.*..][0..2], .little);
+            cursor.* += 2;
+            inline for (en.field_names, 0..) |fname, idx| {
+                if (variant_idx == idx) {
+                    return @field(T, fname);
+                }
+            }
+            return error.InvalidActionPayload;
+        },
+        .@"struct" => |st| {
+            var out: T = undefined;
+            inline for (st.field_names, st.field_types) |fname, FieldT| {
+                @field(out, fname) = try decodeValueStrict(FieldT, bytes, cursor);
+            }
+            return out;
+        },
+        .@"union" => |un| {
+            if (bytes.len - cursor.* < 2) return error.TruncatedTrace;
+            const variant_idx = std.mem.readInt(u16, bytes[cursor.*..][0..2], .little);
+            cursor.* += 2;
+            inline for (un.field_names, un.field_types, 0..) |fname, FieldT, idx| {
+                if (variant_idx == idx) {
+                    const payload = try decodeValueStrict(FieldT, bytes, cursor);
+                    return @unionInit(T, fname, payload);
+                }
+            }
+            return error.InvalidActionPayload;
+        },
+        else => unreachable,
+    };
+}
+
+/// Encodes `steps` into a caller-provided buffer `out_buf` in versioned `SBTR` binary format.
+pub fn encodeTraceInto(
+    comptime Action: type,
+    steps: []const TraceStep(Action),
+    out_buf: []u8,
+) TraceError![]u8 {
+    comptime validateActionType(Action);
+    if (steps.len > std.math.maxInt(u32)) return error.TooManyTraceSteps;
+
+    var list = std.ArrayList(u8).initBuffer(out_buf);
+    list.appendSliceBounded(&magic) catch return error.BufferTooSmall;
+
+    var u16_buf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &u16_buf, current_format_version, .little);
+    list.appendSliceBounded(&u16_buf) catch return error.BufferTooSmall;
+
+    var u64_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &u64_buf, actionSchemaHash(Action), .little);
+    list.appendSliceBounded(&u64_buf) catch return error.BufferTooSmall;
+
+    var u32_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &u32_buf, @intCast(steps.len), .little);
+    list.appendSliceBounded(&u32_buf) catch return error.BufferTooSmall;
+
+    const max_action_bytes = comptime maxEncodedActionSize(Action);
+    for (steps) |step| {
+        var action_buf: [max_action_bytes]u8 = undefined;
+        var action_list = std.ArrayList(u8).initBuffer(&action_buf);
+        try encodeValueBounded(Action, step.action, &action_list);
+
+        const rec_len: u32 = @intCast(fault_plan_byte_len + action_list.items.len);
+        std.mem.writeInt(u32, &u32_buf, rec_len, .little);
+        list.appendSliceBounded(&u32_buf) catch return error.BufferTooSmall;
+
+        const plan_bytes = step.fault_plan.toBytes();
+        list.appendSliceBounded(&plan_bytes) catch return error.BufferTooSmall;
+        list.appendSliceBounded(action_list.items) catch return error.BufferTooSmall;
+    }
+
+    return list.items;
+}
+
+/// Allocates and returns a versioned `SBTR` binary buffer encoding `steps`.
+pub fn encodeTrace(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    steps: []const TraceStep(Action),
+) TraceError![]u8 {
+    comptime validateActionType(Action);
+    if (steps.len > std.math.maxInt(u32)) return error.TooManyTraceSteps;
+
+    const max_step_bytes = 4 + fault_plan_byte_len + comptime maxEncodedActionSize(Action);
+    const body_bytes = std.math.mul(usize, steps.len, max_step_bytes) catch return error.OutOfMemory;
+    const max_total = std.math.add(usize, header_byte_len, body_bytes) catch return error.OutOfMemory;
+    const temp = try allocator.alloc(u8, max_total);
+    defer allocator.free(temp);
+
+    const written = try encodeTraceInto(Action, steps, temp);
+    return try allocator.dupe(u8, written);
+}
+
+/// Validates and decodes an `SBTR` header from `bytes`.
+pub fn decodeHeader(comptime Action: type, bytes: []const u8) TraceError!TraceHeader {
+    comptime validateActionType(Action);
+    if (bytes.len < header_byte_len) return error.TruncatedTrace;
+    if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.InvalidTraceMagic;
+
+    const version = std.mem.readInt(u16, bytes[4..6], .little);
+    if (version != current_format_version) return error.UnsupportedTraceVersion;
+
+    const schema_hash = std.mem.readInt(u64, bytes[6..14], .little);
+    if (schema_hash != actionSchemaHash(Action)) return error.ActionSchemaMismatch;
+
+    const step_count = std.mem.readInt(u32, bytes[14..18], .little);
+    return .{
+        .format_version = version,
+        .action_schema_hash = schema_hash,
+        .step_count = step_count,
+    };
+}
+
+/// Decodes a binary `SBTR` trace into caller-supplied storage `out_steps` without heap allocation.
+/// Fails loudly with `error.ActionSchemaMismatch` if the trace was recorded against a different `Action` schema.
+pub fn decodeTraceInto(
+    comptime Action: type,
+    bytes: []const u8,
+    out_steps: []TraceStep(Action),
+) TraceError![]TraceStep(Action) {
+    const hdr = try decodeHeader(Action, bytes);
+    if (hdr.step_count > out_steps.len) return error.BufferTooSmall;
+
+    var offset: usize = header_byte_len;
+    var i: usize = 0;
+    while (i < hdr.step_count) : (i += 1) {
+        if (bytes.len - offset < 4) return error.TruncatedTrace;
+        const rec_len = std.mem.readInt(u32, bytes[offset..][0..4], .little);
+        offset += 4;
+
+        if (rec_len < fault_plan_byte_len) return error.CorruptTraceRecord;
+        if (bytes.len - offset < rec_len) return error.TruncatedTrace;
+
+        const rec_bytes = bytes[offset..][0..rec_len];
+        offset += rec_len;
+
+        const plan = env.StepFaultPlan.fromBytes(rec_bytes[0..fault_plan_byte_len].*);
+        var action_cursor: usize = fault_plan_byte_len;
+        const action = try decodeValueStrict(Action, rec_bytes, &action_cursor);
+        if (action_cursor != rec_len) return error.CorruptTraceRecord;
+
+        out_steps[i] = .{
+            .fault_plan = plan,
+            .action = action,
+        };
+    }
+
+    if (offset != bytes.len) return error.TrailingTraceBytes;
+    return out_steps[0..hdr.step_count];
+}
+
+/// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`.
+/// Fails loudly with `error.ActionSchemaMismatch` if `Action` changed.
+pub fn decodeTrace(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) TraceError![]TraceStep(Action) {
+    const hdr = try decodeHeader(Action, bytes);
+    const max_possible_steps = (bytes.len - header_byte_len) / (4 + fault_plan_byte_len);
+    if (hdr.step_count > max_possible_steps) return error.TruncatedTrace;
+
+    const steps = try allocator.alloc(TraceStep(Action), hdr.step_count);
+    errdefer allocator.free(steps);
+
+    _ = try decodeTraceInto(Action, bytes, steps);
+    return steps;
+}
+
+fn decodeFuzzFaultPlan(cursor: *poisons.ByteCursor) env.StepFaultPlan {
+    const selector = cursor.nextU8();
+    // 75% of fuzz steps execute with no injected fault or clock jump
+    if ((selector & 0x03) != 0) {
+        return .none;
+    }
+    var plan: env.StepFaultPlan = .none;
+    const mode = (selector >> 2) & 0x07;
+    switch (mode) {
+        0 => {
+            plan.mono_delta_ns = poisons.decodeInt(u16, cursor);
+        },
+        1 => {
+            plan.mono_delta_ns = poisons.decodeInt(u16, cursor);
+            plan.wall_delta_ns = poisons.decodeInt(i16, cursor);
+        },
+        2 => {
+            plan.oom_on_nth_alloc = cursor.nextU8() % 16;
+        },
+        3 => {
+            const kinds = [_]env.StreamFaultKind{ .partial, .would_block, .peer_eof, .rst };
+            const kind = kinds[cursor.nextU8() % kinds.len];
+            plan.stream_fault_kind = @backingInt(kind);
+            plan.stream_target_op = cursor.nextU8() % 8;
+            plan.stream_max_bytes = if (kind == .partial) (cursor.nextU8() % 64) + 1 else 0;
+        },
+        4 => {
+            const kinds = [_]env.DiskFaultKind{ .torn_write, .fsync_err, .dir_fsync_err, .crash_now };
+            const kind = kinds[cursor.nextU8() % kinds.len];
+            plan.disk_fault_kind = @backingInt(kind);
+            plan.disk_target_op = cursor.nextU8() % 8;
+            plan.disk_max_bytes = if (kind == .torn_write) (cursor.nextU8() % 64) + 1 else 0;
+        },
+        else => {
+            plan.mono_delta_ns = cursor.nextU8();
+        },
+    }
+    return plan;
+}
+
+fn decodeFuzzValue(comptime T: type, cursor: *poisons.ByteCursor) T {
+    return switch (@typeInfo(T)) {
+        .void => {},
+        .bool => (cursor.nextU8() & 1) != 0,
+        .int => poisons.decodeInt(T, cursor),
+        .float => |info| if (info.bits == 32) poisons.decodeF32(cursor) else poisons.decodeF64(cursor),
+        .optional => |opt| if ((cursor.nextU8() & 3) == 0) null else decodeFuzzValue(opt.child, cursor),
+        .array => |arr| blk: {
+            var out: T = undefined;
+            for (&out) |*elem| {
+                elem.* = decodeFuzzValue(arr.child, cursor);
+            }
+            break :blk out;
+        },
+        .@"enum" => |en| blk: {
+            const pick = cursor.nextInt(u16) % @as(u16, @intCast(en.field_names.len));
+            inline for (en.field_names, 0..) |fname, idx| {
+                if (pick == idx) break :blk @field(T, fname);
+            }
+            break :blk @field(T, en.field_names[0]);
+        },
+        .@"struct" => |st| blk: {
+            var out: T = undefined;
+            inline for (st.field_names, st.field_types) |fname, FieldT| {
+                @field(out, fname) = decodeFuzzValue(FieldT, cursor);
+            }
+            break :blk out;
+        },
+        .@"union" => |un| blk: {
+            const pick = cursor.nextInt(u16) % @as(u16, @intCast(un.field_names.len));
+            inline for (un.field_names, un.field_types, 0..) |fname, FieldT, idx| {
+                if (pick == idx) {
+                    const payload = decodeFuzzValue(FieldT, cursor);
+                    break :blk @unionInit(T, fname, payload);
+                }
+            }
+            const FirstT = un.field_types[0];
+            break :blk @unionInit(T, un.field_names[0], decodeFuzzValue(FirstT, cursor));
+        },
+        else => unreachable,
+    };
+}
+
+/// Total, infallible mapper converting arbitrary fuzz input bytes (`std.testing.fuzz`)
+/// into a valid slice of `TraceStep(Action)` entries inside `out_steps`.
+/// Never feeds raw fuzz bytes into strict `.sbtr` decoding.
+pub fn decodeFuzzBytes(
+    comptime Action: type,
+    fuzz_bytes: []const u8,
+    out_steps: []TraceStep(Action),
+) []TraceStep(Action) {
+    comptime validateActionType(Action);
+    if (fuzz_bytes.len == 0 or out_steps.len == 0) return out_steps[0..0];
+
+    var cursor = poisons.ByteCursor.init(fuzz_bytes);
+    var count: usize = 0;
+    while (cursor.remaining() > 0 and count < out_steps.len) : (count += 1) {
+        const plan = decodeFuzzFaultPlan(&cursor);
+        const action = decodeFuzzValue(Action, &cursor);
+        out_steps[count] = .{
+            .fault_plan = plan,
+            .action = action,
+        };
+    }
+    return out_steps[0..count];
+}
+
+fn appendFormattedValue(
+    comptime T: type,
+    value: T,
+    list: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+) error{OutOfMemory}!void {
+    switch (@typeInfo(T)) {
+        .void => try list.appendSlice(gpa, "{}"),
+        .bool => try list.appendSlice(gpa, if (value) "true" else "false"),
+        .int, .float => try list.print(gpa, "{d}", .{value}),
+        .optional => |opt| {
+            if (value) |payload| {
+                try appendFormattedValue(opt.child, payload, list, gpa);
+            } else {
+                try list.appendSlice(gpa, "null");
+            }
+        },
+        .array => |arr| {
+            try list.appendSlice(gpa, ".{ ");
+            for (value, 0..) |elem, idx| {
+                if (idx > 0) try list.appendSlice(gpa, ", ");
+                try appendFormattedValue(arr.child, elem, list, gpa);
+            }
+            try list.appendSlice(gpa, " }");
+        },
+        .@"enum" => {
+            try list.print(gpa, ".{s}", .{@tagName(value)});
+        },
+        .@"struct" => |st| {
+            try list.appendSlice(gpa, ".{ ");
+            inline for (st.field_names, st.field_types, 0..) |fname, FieldT, idx| {
+                if (idx > 0) try list.appendSlice(gpa, ", ");
+                try list.print(gpa, ".{s} = ", .{fname});
+                try appendFormattedValue(FieldT, @field(value, fname), list, gpa);
+            }
+            try list.appendSlice(gpa, " }");
+        },
+        .@"union" => {
+            switch (value) {
+                inline else => |payload, active_tag| {
+                    const PayloadT = @TypeOf(payload);
+                    if (PayloadT == void) {
+                        try list.print(gpa, ".{s}", .{@tagName(active_tag)});
+                    } else {
+                        try list.print(gpa, ".{{ .{s} = ", .{@tagName(active_tag)});
+                        try appendFormattedValue(PayloadT, payload, list, gpa);
+                        try list.appendSlice(gpa, " }");
+                    }
+                },
+            }
+        },
+        else => unreachable,
+    }
+}
+
+/// Formats a human-readable summary of `steps` (including header schema hash,
+/// per-step clock deltas, active fault directives, and action values).
+pub fn formatTraceAlloc(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    steps: []const TraceStep(Action),
+) error{OutOfMemory}![]u8 {
+    comptime validateActionType(Action);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+
+    try list.print(
+        allocator,
+        "SBTR v{d} (schema_hash=0x{x:0>16}, steps={d})\n",
+        .{ current_format_version, actionSchemaHash(Action), steps.len },
+    );
+
+    for (steps, 0..) |step, idx| {
+        try list.print(
+            allocator,
+            "  [{d}] mono_delta_ns={d} wall_delta_ns={d}",
+            .{ idx, step.fault_plan.mono_delta_ns, step.fault_plan.wall_delta_ns },
+        );
+        if (step.fault_plan.oomIndex()) |oom_idx| {
+            try list.print(allocator, " oom_on_nth_alloc={d}", .{oom_idx});
+        }
+        const sk = step.fault_plan.streamKind();
+        if (sk != .none) {
+            try list.print(
+                allocator,
+                " stream_fault={s}@{d}(max={d})",
+                .{ @tagName(sk), step.fault_plan.stream_target_op, step.fault_plan.stream_max_bytes },
+            );
+        }
+        const dk = step.fault_plan.diskKind();
+        if (dk != .none) {
+            try list.print(
+                allocator,
+                " disk_fault={s}@{d}(max={d})",
+                .{ @tagName(dk), step.fault_plan.disk_target_op, step.fault_plan.disk_max_bytes },
+            );
+        }
+        try list.appendSlice(allocator, " action=");
+        try appendFormattedValue(Action, step.action, &list, allocator);
+        try list.append(allocator, '\n');
+    }
+
+    return try list.toOwnedSlice(allocator);
+}
+
+/// Emits a standalone, runnable `.zig` regression test source string embedding
+/// both the serialized `.sbtr` binary trace and the step-by-step action breakdown.
+pub fn emitZigRegressionTest(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    test_name: []const u8,
+    steps: []const TraceStep(Action),
+) TraceError![]u8 {
+    comptime validateActionType(Action);
+    const sbtr_bytes = try encodeTrace(Action, allocator, steps);
+    defer allocator.free(sbtr_bytes);
+
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+
+    try list.print(
+        allocator,
+        "// Auto-generated regression reproducer (SBTR v{d}, schema_hash=0x{x:0>16}, steps={d})\n",
+        .{ current_format_version, actionSchemaHash(Action), steps.len },
+    );
+    for (steps, 0..) |step, idx| {
+        try list.print(
+            allocator,
+            "// step[{d}]: mono=+{d}ns wall={d}ns action=",
+            .{ idx, step.fault_plan.mono_delta_ns, step.fault_plan.wall_delta_ns },
+        );
+        try appendFormattedValue(Action, step.action, &list, allocator);
+        try list.append(allocator, '\n');
+    }
+
+    try list.appendSlice(allocator, "test \"");
+    for (test_name) |ch| {
+        switch (ch) {
+            '\\' => try list.appendSlice(allocator, "\\\\"),
+            '"' => try list.appendSlice(allocator, "\\\""),
+            '\n' => try list.appendSlice(allocator, "\\n"),
+            '\r' => try list.appendSlice(allocator, "\\r"),
+            '\t' => try list.appendSlice(allocator, "\\t"),
+            else => if (ch >= 0x20 and ch <= 0x7e)
+                try list.append(allocator, ch)
+            else
+                try list.print(allocator, "\\x{x:0>2}", .{ch}),
+        }
+    }
+    try list.appendSlice(allocator, "\" {\n");
+    try list.appendSlice(allocator, "    const regression_sbtr = [_]u8{");
+    for (sbtr_bytes, 0..) |b, idx| {
+        if (idx > 0) try list.appendSlice(allocator, ",");
+        if (idx % 16 == 0) {
+            try list.appendSlice(allocator, "\n       ");
+        }
+        try list.print(allocator, " 0x{x:0>2}", .{b});
+    }
+    try list.appendSlice(allocator, "\n    };\n");
+    try list.print(
+        allocator,
+        "    try @import(\"std\").testing.expectEqual(@as(usize, {d}), regression_sbtr.len);\n",
+        .{sbtr_bytes.len},
+    );
+    try list.appendSlice(allocator, "}\n");
+
+    return try list.toOwnedSlice(allocator);
+}
+
+test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and printer/emitter" {
+    const NodeId = enum(u8) { alpha = 0, beta = 1 };
+    const SampleActionV1 = union(enum) {
+        acquire: NodeId,
+        advance_clock: u64,
+        write_payload: struct {
+            slot: u16,
+            tag: [4]u8,
+            urgent: bool,
+        },
+        reset,
+    };
+
+    const SampleActionV2 = union(enum) {
+        acquire: NodeId,
+        advance_clock: u32, // changed from u64 -> u32
+        write_payload: struct {
+            slot: u16,
+            tag: [4]u8,
+            urgent: bool,
+        },
+        reset,
+    };
+
+    try std.testing.expect(actionSchemaHash(SampleActionV1) != actionSchemaHash(SampleActionV2));
+
+    const Step = TraceStep(SampleActionV1);
+    const steps = [_]Step{
+        .{
+            .fault_plan = env.StepFaultPlan.withClock(100, -25),
+            .action = .{ .acquire = .alpha },
+        },
+        .{
+            .fault_plan = env.StepFaultPlan.withOom(2),
+            .action = .{
+                .write_payload = .{
+                    .slot = 7,
+                    .tag = "ABCD".*,
+                    .urgent = true,
+                },
+            },
+        },
+        .{
+            .fault_plan = .none,
+            .action = .reset,
+        },
+    };
+
+    const encoded = try encodeTrace(SampleActionV1, std.testing.allocator, &steps);
+    defer std.testing.allocator.free(encoded);
+
+    const decoded = try decodeTrace(SampleActionV1, std.testing.allocator, encoded);
+    defer std.testing.allocator.free(decoded);
+
+    try std.testing.expectEqual(steps.len, decoded.len);
+    for (steps, decoded) |expected, actual| {
+        try std.testing.expectEqual(expected, actual);
+    }
+
+    // Schema mismatch must fail loudly with error.ActionSchemaMismatch
+    try std.testing.expectError(
+        error.ActionSchemaMismatch,
+        decodeTrace(SampleActionV2, std.testing.allocator, encoded),
+    );
+
+    // Bad magic and unsupported version must fail loudly
+    var bad_magic = try std.testing.allocator.dupe(u8, encoded);
+    defer std.testing.allocator.free(bad_magic);
+    bad_magic[0] = 'X';
+    try std.testing.expectError(
+        error.InvalidTraceMagic,
+        decodeTrace(SampleActionV1, std.testing.allocator, bad_magic),
+    );
+
+    var bad_version = try std.testing.allocator.dupe(u8, encoded);
+    defer std.testing.allocator.free(bad_version);
+    std.mem.writeInt(u16, bad_version[4..6], 99, .little);
+    try std.testing.expectError(
+        error.UnsupportedTraceVersion,
+        decodeTrace(SampleActionV1, std.testing.allocator, bad_version),
+    );
+
+    // Human-readable trace printer and .zig regression emitter
+    const printed = try formatTraceAlloc(SampleActionV1, std.testing.allocator, decoded);
+    defer std.testing.allocator.free(printed);
+    try std.testing.expect(std.mem.indexOf(u8, printed, "SBTR v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, printed, "oom_on_nth_alloc=2") != null);
+
+    const zig_src = try emitZigRegressionTest(
+        SampleActionV1,
+        std.testing.allocator,
+        "reproduce sample regression",
+        decoded,
+    );
+    defer std.testing.allocator.free(zig_src);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "const regression_sbtr = [_]u8{") != null);
+
+    // High-bit enum(u64) values (>= 1 << 63) must hash cleanly at comptime
+    const HighBitEnum = enum(u64) {
+        low = 0,
+        high = (@as(u64, 1) << 63) + 7,
+    };
+    const HighBitAction = union(enum) {
+        tag: HighBitEnum,
+    };
+    try std.testing.expect(actionSchemaHash(HighBitAction) != 0);
+
+    // Special characters in test_name must be escaped cleanly
+    const escaped_src = try emitZigRegressionTest(
+        SampleActionV1,
+        std.testing.allocator,
+        "quote \"and\"\nnewline",
+        decoded,
+    );
+    defer std.testing.allocator.free(escaped_src);
+    try std.testing.expect(std.mem.indexOf(u8, escaped_src, "test \"quote \\\"and\\\"\\nnewline\"") != null);
+}
+
+test "decodeFuzzBytes maps arbitrary fuzz inputs infallibly into valid TraceStep slices" {
+    const FuzzAction = union(enum) {
+        nop,
+        set_delta: i32,
+        scale: f32,
+        pair: struct { a: u8, b: bool },
+    };
+
+    var out: [32]TraceStep(FuzzAction) = undefined;
+    const empty_res = decodeFuzzBytes(FuzzAction, "", &out);
+    try std.testing.expectEqual(@as(usize, 0), empty_res.len);
+
+    const noise = [_]u8{ 0x00, 0xff, 0x42, 0x13, 0x37, 0x80, 0x7f, 0x01, 0xfe, 0xca, 0x55, 0xaa };
+    const steps_a = decodeFuzzBytes(FuzzAction, &noise, &out);
+    try std.testing.expect(steps_a.len > 0);
+
+    var out_b: [32]TraceStep(FuzzAction) = undefined;
+    const steps_b = decodeFuzzBytes(FuzzAction, &noise, &out_b);
+    try std.testing.expectEqual(steps_a.len, steps_b.len);
+    for (steps_a, steps_b) |sa, sb| {
+        try std.testing.expect(hash.canonicalEql(sa, sb));
+        try std.testing.expectEqual(hash.canonicalHash(sa), hash.canonicalHash(sb));
+    }
+}
