@@ -1,5 +1,20 @@
 const std = @import("std");
 
+pub const env = @import("env.zig");
+pub const poisons = @import("poisons.zig");
+
+pub const Env = env.Env;
+pub const VirtualClock = env.VirtualClock;
+pub const StepFaultPlan = env.StepFaultPlan;
+pub const StepFaultCursor = env.StepFaultCursor;
+pub const StepOdometer = env.StepOdometer;
+pub const StepFailingAllocator = env.StepFailingAllocator;
+pub const StreamFaultKind = env.StreamFaultKind;
+pub const StreamOpOutcome = env.StreamOpOutcome;
+pub const DiskFaultKind = env.DiskFaultKind;
+pub const DiskOpOutcome = env.DiskOpOutcome;
+pub const NearLimitConfig = env.NearLimitConfig;
+
 pub const version = "0.0.0";
 pub const sbtr_magic: [4]u8 = "SBTR".*;
 pub const sbtr_format_version: u16 = 1;
@@ -48,4 +63,6 @@ test "audit profile propagation and budgets" {
 
 test {
     std.testing.refAllDecls(@This());
+    _ = env;
+    _ = poisons;
 }

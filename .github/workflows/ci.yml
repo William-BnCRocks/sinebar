@@ -25,7 +25,7 @@ jobs:
         with:
           version: 0.17.1
       - name: Check formatting
-        run: zig fmt --check build.zig build.zig.zon src
+        run: zig fmt --check build.zig build.zig.zon src examples
       - name: Run unit tests
         run: zig build test -j2 --summary all
       - name: Run audit matrix
