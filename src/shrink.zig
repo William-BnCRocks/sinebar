@@ -1688,3 +1688,170 @@ test "shrinkTrace rolls back rejected and budget-exhausted union tag shrinks (al
     try std.testing.expect(u_capped.hit_eval_budget);
     try std.testing.expectEqual(TagUnion{ .expensive = 123 }, u_capped.steps[0].action.u);
 }
+
+test "shrinkTrace property audit: randomized multi-bug traces preserve signature, budget, and fixpoint idempotence" {
+    const MetaKind = enum(u2) { low = 0, mid = 1, high = 2 };
+    const UnalignedPair = struct {
+        flag: bool,
+        val: u16 align(1),
+    };
+    const MetaAction = union(enum) {
+        arm_decoy: u8,
+        disarm_decoy,
+        set_u1: u1,
+        set_i1: i1,
+        set_enum: MetaKind,
+        set_unaligned: UnalignedPair,
+        set_float: f64,
+        trigger,
+    };
+
+    const MetaRule = struct {
+        req_u1: bool,
+        req_enum: MetaKind,
+        min_unaligned: u16,
+        min_float: f64,
+        require_oom: bool,
+
+        fn eval(rule: *const @This(), steps: []const trace.TraceStep(MetaAction)) ?FailureSignature {
+            var decoy_armed = false;
+            var got_u1 = false;
+            var got_enum = false;
+            var got_unaligned = false;
+            var got_float = false;
+            var saw_oom = false;
+
+            for (steps) |step| {
+                if (step.fault_plan.oomIndex() != null) saw_oom = true;
+                switch (step.action) {
+                    .arm_decoy => decoy_armed = true,
+                    .disarm_decoy => decoy_armed = false,
+                    .set_u1 => |v| {
+                        if (v == 1) got_u1 = true;
+                    },
+                    .set_i1 => {},
+                    .set_enum => |k| {
+                        if (@backingInt(k) >= @backingInt(rule.req_enum)) got_enum = true;
+                    },
+                    .set_unaligned => |pair| {
+                        if (pair.val >= rule.min_unaligned) got_unaligned = true;
+                    },
+                    .set_float => |f| {
+                        if (std.math.isFinite(f) and @abs(f) >= rule.min_float) got_float = true;
+                    },
+                    .trigger => {
+                        if (decoy_armed) {
+                            return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_meta_decoy" };
+                        }
+                        if ((!rule.req_u1 or got_u1) and
+                            got_enum and
+                            got_unaligned and
+                            got_float and
+                            (!rule.require_oom or saw_oom))
+                        {
+                            return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_meta_target" };
+                        }
+                    },
+                }
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const is_deep = @import("sinebar_audit_options").audit_profile == .deep;
+    const num_seeds: usize = if (is_deep) 512 else 64;
+    const eval_budgets = [_]usize{ 1, 2, 3, 8, 32, 4096 };
+    const scalar_caps = [_]usize{ 1, 4, 64 };
+
+    var seed_idx: usize = 0;
+    while (seed_idx < num_seeds) : (seed_idx += 1) {
+        var prng = std.Random.DefaultPrng.init(0x51a3_b007_0000_0000 ^ @as(u64, @intCast(seed_idx)));
+        const rand = prng.random();
+
+        const rule = MetaRule{
+            .req_u1 = rand.boolean(),
+            .req_enum = switch (rand.intRangeAtMost(u2, 0, 2)) {
+                0 => .low,
+                1 => .mid,
+                else => .high,
+            },
+            .min_unaligned = rand.intRangeAtMost(u16, 1, 500),
+            .min_float = @floatFromInt(rand.intRangeAtMost(u8, 1, 20)),
+            .require_oom = (seed_idx % 4 == 0),
+        };
+
+        const trace_len = rand.intRangeAtMost(usize, 8, 18);
+        const steps = try alloc.alloc(trace.TraceStep(MetaAction), trace_len);
+        defer alloc.free(steps);
+
+        for (steps) |*s_ptr| {
+            const plan: env.StepFaultPlan = .{
+                .mono_delta_ns = if (rand.boolean()) rand.intRangeAtMost(u64, 0, 50_000) else 0,
+                .wall_delta_ns = if (rand.boolean()) rand.intRangeAtMost(i64, -50_000, 50_000) else 0,
+                .oom_on_nth_alloc = if (rand.intRangeLessThan(u8, 0, 4) == 0) 0 else env.StepFaultPlan.no_oom,
+            };
+            const act: MetaAction = switch (rand.intRangeAtMost(u8, 0, 6)) {
+                0 => .{ .arm_decoy = rand.int(u8) },
+                1 => .disarm_decoy,
+                2 => .{ .set_u1 = rand.int(u1) },
+                3 => .{ .set_i1 = if (rand.boolean()) @as(i1, -1) else @as(i1, 0) },
+                4 => .{ .set_enum = switch (rand.intRangeAtMost(u2, 0, 2)) {
+                    0 => .low,
+                    1 => .mid,
+                    else => .high,
+                } },
+                5 => .{ .set_unaligned = .{
+                    .flag = rand.boolean(),
+                    .val = rand.intRangeAtMost(u16, 0, 2000),
+                } },
+                else => .{ .set_float = if (rand.boolean()) -42.5 else 42.5 },
+            };
+            s_ptr.* = .{ .fault_plan = plan, .action = act };
+        }
+
+        // Plant a guaranteed target-reproducing sequence with a decoy trap.
+        steps[0] = .{ .fault_plan = .{ .oom_on_nth_alloc = if (rule.require_oom) 0 else env.StepFaultPlan.no_oom }, .action = .{ .arm_decoy = 7 } };
+        steps[1] = .{ .fault_plan = .none, .action = .{ .set_u1 = 1 } };
+        steps[2] = .{ .fault_plan = .none, .action = .{ .set_enum = .high } };
+        steps[3] = .{ .fault_plan = .none, .action = .{ .set_unaligned = .{ .flag = true, .val = 1500 } } };
+        steps[4] = .{ .fault_plan = .{ .mono_delta_ns = 1234 }, .action = .{ .set_float = if (seed_idx % 2 == 0) -25.0 else 25.0 } };
+        steps[trace_len - 2] = .{ .fault_plan = .none, .action = .disarm_decoy };
+        steps[trace_len - 1] = .{ .fault_plan = .none, .action = .trigger };
+
+        const orig_sig = rule.eval(steps).?;
+        try std.testing.expectEqualStrings("inv_meta_target", orig_sig.failed_invariant_id);
+
+        const cfg = ShrinkConfig{
+            .max_evals = eval_budgets[seed_idx % eval_budgets.len],
+            .shrink_fault_plans = (seed_idx % 3 != 0),
+            .shrink_payloads = true,
+            .shrink_enum_tags = (seed_idx % 2 == 0),
+            .max_scalar_shrink_steps = scalar_caps[seed_idx % scalar_caps.len],
+        };
+
+        var shrunk = try shrinkTrace(MetaAction, alloc, steps, orig_sig, cfg, &rule, MetaRule.eval);
+        defer shrunk.deinit(alloc);
+
+        // Universal Shrinker Contract:
+        // 1. Exact signature preservation & reproduction.
+        try std.testing.expect(shrunk.signature.eql(orig_sig));
+        const recheck_sig = rule.eval(shrunk.steps) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(recheck_sig.eql(orig_sig));
+        // 2. Monotonic length & strict evaluation budget bound.
+        try std.testing.expectEqual(shrunk.shrunk_len, shrunk.steps.len);
+        try std.testing.expect(shrunk.shrunk_len <= steps.len);
+        try std.testing.expect(shrunk.evaluations <= cfg.max_evals);
+
+        // 3. Fixpoint idempotence when shrinking converged within budget.
+        if (!shrunk.hit_eval_budget and cfg.max_evals == 4096) {
+            var second = try shrinkTrace(MetaAction, alloc, shrunk.steps, orig_sig, cfg, &rule, MetaRule.eval);
+            defer second.deinit(alloc);
+            try std.testing.expect(!second.hit_eval_budget);
+            try std.testing.expectEqual(shrunk.shrunk_len, second.shrunk_len);
+            for (shrunk.steps, second.steps) |a, b| {
+                try std.testing.expect(std.meta.eql(a, b));
+            }
+        }
+    }
+}
