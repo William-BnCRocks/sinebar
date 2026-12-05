@@ -412,6 +412,17 @@ fn crashTermErrorCode(term: ?std.process.Child.Term, fallback: []const u8) []con
     return fallback;
 }
 
+fn crashTermRawCode(term: ?std.process.Child.Term) ?u32 {
+    if (term) |t| {
+        return switch (t) {
+            .exited => |code| if (code == 0) null else @as(u32, code),
+            .unknown => |code| if (code == 0) null else code,
+            .signal, .stopped => null,
+        };
+    }
+    return null;
+}
+
 fn isHostStartupError(detail: []const u8) bool {
     return std.mem.eql(u8, detail, "spawn_failed") or
         std.mem.eql(u8, detail, "missing_child_id") or
@@ -464,6 +475,7 @@ pub const ChildRunResult = struct {
                 else
                     "sbpp_pre_ack_crash",
                 .error_code = crashTermErrorCode(self.term, self.error_detail),
+                .exit_code = crashTermRawCode(self.term),
             },
             .timeout => .{
                 .failure_kind = .timeout,
@@ -799,7 +811,7 @@ fn writeAllFileDeadline(
             }
             return switch (err) {
                 error.BrokenPipe => .broken_pipe,
-                error.Canceled => .timed_out,
+                error.Canceled => if (remainingDeadlineNs(io, deadline) <= 0) .timed_out else .io_error,
                 else => .io_error,
             };
         };
@@ -1201,6 +1213,8 @@ pub fn SbppChild(comptime Action: type) type {
 /// Parent-side crash-safe `SBPP` (`sinebar-pipe/1`) driver for out-of-process
 /// trace execution, watchdog-guarded hang detection, cross-binary differential
 /// replay, and signature-locked shrinking.
+var linux_fork_mutex: std.Io.Mutex = .init;
+
 pub fn SbppDriver(comptime Action: type) type {
     comptime {
         if (!trace.isSerializableActionType(Action)) {
@@ -1475,7 +1489,8 @@ pub fn SbppDriver(comptime Action: type) type {
             io: std.Io,
             allocator: std.mem.Allocator,
             argv: []const []const u8,
-        ) error{ OutOfMemory, SpawnFailed }!std.process.Child {
+            startup_deadline: std.Io.Timestamp,
+        ) error{ OutOfMemory, SpawnFailed, StartupTimeout }!std.process.Child {
             if (builtin.os.tag != .linux) unreachable;
             if (argv.len == 0 or argv[0].len == 0) return error.SpawnFailed;
 
@@ -1505,16 +1520,18 @@ pub fn SbppDriver(comptime Action: type) type {
                 }
             } else {
                 var env_bytes: std.ArrayList(u8) = .empty;
-                if (std.Io.Dir.openFileAbsolute(io, "/proc/self/environ", .{})) |ef| {
-                    defer ef.close(io);
-                    var tmp: [4096]u8 = undefined;
-                    while (true) {
-                        var bufs = [_][]u8{&tmp};
-                        const n = ef.readStreaming(io, &bufs) catch break;
-                        if (n == 0) break;
-                        try env_bytes.appendSlice(arena, tmp[0..n]);
-                    }
-                } else |_| {}
+                const ef = std.Io.Dir.openFileAbsolute(io, "/proc/self/environ", .{}) catch return error.SpawnFailed;
+                defer ef.close(io);
+                var tmp: [4096]u8 = undefined;
+                while (true) {
+                    var bufs = [_][]u8{&tmp};
+                    const n = ef.readStreaming(io, &bufs) catch |err| switch (err) {
+                        error.EndOfStream => break,
+                        else => return error.SpawnFailed,
+                    };
+                    if (n == 0) break;
+                    try env_bytes.appendSlice(arena, tmp[0..n]);
+                }
                 // Ensure trailing NUL if non-empty.
                 if (env_bytes.items.len > 0 and env_bytes.items[env_bytes.items.len - 1] != 0) {
                     try env_bytes.append(arena, 0);
@@ -1564,11 +1581,18 @@ pub fn SbppDriver(comptime Action: type) type {
 
             if (linux.errno(linux.pipe2(&stdin_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
             if (linux.errno(linux.pipe2(&stdout_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
-            if (linux.errno(linux.pipe2(&err_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
 
             const null_rc = linux.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
             if (linux.errno(null_rc) != .SUCCESS) return error.SpawnFailed;
             dev_null = @intCast(null_rc);
+
+            // Serialize err_pipe creation + fork + parent err_pipe[1] close so concurrent
+            // launches in the same process never inherit another launch's err_pipe writer.
+            linux_fork_mutex.lockUncancelable(io);
+            var fork_locked = true;
+            errdefer if (fork_locked) linux_fork_mutex.unlock(io);
+
+            if (linux.errno(linux.pipe2(&err_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
 
             const fork_rc = linux.fork();
             if (linux.errno(fork_rc) != .SUCCESS) return error.SpawnFailed;
@@ -1617,8 +1641,9 @@ pub fn SbppDriver(comptime Action: type) type {
                     _ = linux.execve(argv_z[0].?, argv_z.ptr, envp_ptr);
                 } else {
                     var path_buf: [std.posix.PATH_MAX]u8 = undefined;
-                    var it = std.mem.tokenizeScalar(u8, path_env, ':');
-                    while (it.next()) |dir| {
+                    var it = std.mem.splitScalar(u8, path_env, ':');
+                    while (it.next()) |raw_dir| {
+                        const dir = if (raw_dir.len == 0) "." else raw_dir;
                         const full_len = dir.len + 1 + arg0.len;
                         if (full_len + 1 > path_buf.len) continue;
                         @memcpy(path_buf[0..dir.len], dir);
@@ -1636,22 +1661,50 @@ pub fn SbppDriver(comptime Action: type) type {
                 bail(c_err);
             }
 
-            // Parent process: close child-only fds immediately.
+            // Parent process: close child-only fds immediately, then release fork lock.
             closeIfOpen(&err_pipe[1]);
+            linux_fork_mutex.unlock(io);
+            fork_locked = false;
             closeIfOpen(&stdin_pipe[0]);
             closeIfOpen(&stdout_pipe[1]);
             closeIfOpen(&dev_null);
 
-            // Check err_pipe: EOF means execve succeeded (CLOEXEC closed write end);
-            // any byte means execve failed and we must close parent pipes and reap.
+            // Check err_pipe under startup_deadline: EOF means execve succeeded
+            // (CLOEXEC closed write end); any byte means execve failed.
             var err_byte: [1]u8 = undefined;
             var exec_failed = false;
+            var exec_timed_out = false;
             while (true) {
-                const rc = linux.read(err_pipe[0], &err_byte, 1);
-                switch (linux.errno(rc)) {
+                const rem_ns = remainingDeadlineNs(io, startup_deadline);
+                if (rem_ns <= 0) {
+                    exec_timed_out = true;
+                    break;
+                }
+                const timeout_ms: i32 = @intCast(@min(@max(@divTrunc(rem_ns + 999_999, 1_000_000), 1), std.math.maxInt(i32)));
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = err_pipe[0],
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const prc = linux.poll(&fds, 1, timeout_ms);
+                switch (linux.errno(prc)) {
                     .SUCCESS => {
-                        if (rc > 0) exec_failed = true;
-                        break;
+                        if (prc == 0) {
+                            exec_timed_out = true;
+                            break;
+                        }
+                        const rc = linux.read(err_pipe[0], &err_byte, 1);
+                        switch (linux.errno(rc)) {
+                            .SUCCESS => {
+                                if (rc > 0) exec_failed = true;
+                                break;
+                            },
+                            .INTR => continue,
+                            else => {
+                                exec_failed = true;
+                                break;
+                            },
+                        }
                     },
                     .INTR => continue,
                     else => {
@@ -1662,19 +1715,28 @@ pub fn SbppDriver(comptime Action: type) type {
             }
             closeIfOpen(&err_pipe[0]);
 
-            if (exec_failed) {
+            if (exec_failed or exec_timed_out) {
                 closeIfOpen(&stdin_pipe[1]);
                 closeIfOpen(&stdout_pipe[0]);
+                if (exec_timed_out) {
+                    _ = linux.kill(-pid, std.posix.SIG.KILL);
+                    _ = linux.kill(pid, std.posix.SIG.KILL);
+                }
                 var status: i32 = 0;
+                const reap_deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(1000));
                 while (true) {
-                    const rc = linux.waitpid(pid, &status, 0);
+                    const rc = linux.waitpid(pid, &status, std.posix.W.NOHANG);
                     switch (linux.errno(rc)) {
-                        .SUCCESS => break,
+                        .SUCCESS => {
+                            if (rc > 0) break;
+                            if (remainingDeadlineNs(io, reap_deadline) <= 0) break;
+                            io.sleep(.fromMilliseconds(1), .awake) catch {};
+                        },
                         .INTR => continue,
                         else => break,
                     }
                 }
-                return error.SpawnFailed;
+                return if (exec_timed_out) error.StartupTimeout else error.SpawnFailed;
             }
 
             const parent_stdin_fd = stdin_pipe[1];
@@ -1705,12 +1767,17 @@ pub fn SbppDriver(comptime Action: type) type {
                     .error_detail = "spawn_failed",
                 };
             }
+            const launch_deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(@intCast(cfg.startup_timeout_ms)));
             var child = if (builtin.os.tag == .linux)
-                spawnLinuxWorker(io, allocator, cfg.argv) catch |err| switch (err) {
+                spawnLinuxWorker(io, allocator, cfg.argv, launch_deadline) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.SpawnFailed => return .{
                         .status = .startup_error,
                         .error_detail = "spawn_failed",
+                    },
+                    error.StartupTimeout => return .{
+                        .status = .startup_error,
+                        .error_detail = "startup_timeout",
                     },
                 }
             else
@@ -1808,8 +1875,17 @@ pub fn SbppDriver(comptime Action: type) type {
                 };
             };
 
-            // 1. Handshake: read and validate HELLO under startup_timeout_ms.
-            const startup_deadline = watchdog.arm(cfg.startup_timeout_ms);
+            // 1. Handshake: read and validate HELLO under remaining startup_timeout_ms.
+            const hello_rem_ns = remainingDeadlineNs(io, launch_deadline);
+            if (hello_rem_ns <= 0) {
+                killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                return .{
+                    .status = .startup_error,
+                    .error_detail = "startup_timeout",
+                };
+            }
+            const hello_rem_ms: u64 = @intCast(@max(@divTrunc(hello_rem_ns + 999_999, 1_000_000), 1));
+            const startup_deadline = watchdog.arm(hello_rem_ms);
             var hello_payload: [hello_payload_bytes]u8 = undefined;
             const hello_res = readFixedFrameDeadline(
                 stdout_file,
@@ -2833,6 +2909,42 @@ test "diff: CrossBinaryResult.signature keeps runner origin and isolates ref vs 
 
     // Wide nonzero Windows exit code (e.g. 256) preserved in .unknown is never collapsed to fallback.
     try std.testing.expectEqualStrings("exit_nonzero_wide", crashTermErrorCode(.{ .unknown = 256 }, "step_crash"));
+
+    // Distinct wide Windows crash codes (e.g. 0xC0000005 vs 0xC00000FD, or 256 vs 257)
+    // must produce unequal FailureSignatures so shrinking cannot collapse different crashes.
+    const sig_av = (ChildRunResult{
+        .status = .crash,
+        .ack_received = true,
+        .term = .{ .unknown = 0xC0000005 },
+        .error_detail = "step_crash",
+    }).signature().?;
+    const sig_so = (ChildRunResult{
+        .status = .crash,
+        .ack_received = true,
+        .term = .{ .unknown = 0xC00000FD },
+        .error_detail = "step_crash",
+    }).signature().?;
+    const sig_256 = (ChildRunResult{
+        .status = .crash,
+        .ack_received = true,
+        .term = .{ .unknown = 256 },
+        .error_detail = "step_crash",
+    }).signature().?;
+    const sig_257 = (ChildRunResult{
+        .status = .crash,
+        .ack_received = true,
+        .term = .{ .unknown = 257 },
+        .error_detail = "step_crash",
+    }).signature().?;
+
+    try std.testing.expect(!sig_av.eql(sig_so));
+    try std.testing.expect(!sig_256.eql(sig_257));
+    try std.testing.expectEqual(@as(?u32, 0xC0000005), sig_av.exit_code);
+    try std.testing.expectEqual(@as(?u32, 0xC00000FD), sig_so.exit_code);
+    var duped = try sig_av.dupe(std.testing.allocator);
+    defer duped.deinitOwned(std.testing.allocator);
+    try std.testing.expect(sig_av.eql(duped));
+    try std.testing.expect(!duped.eql(sig_so));
 }
 
 test "diff: Linux failed bare-name launch reaps child and closes pipes" {
@@ -2843,17 +2955,20 @@ test "diff: Linux failed bare-name launch reaps child and closes pipes" {
     const allocator = std.testing.allocator;
 
     const countOpenFds = struct {
-        fn f(io_ctx: std.Io) usize {
-            var dir = std.Io.Dir.openDirAbsolute(io_ctx, "/proc/self/fd", .{ .iterate = true }) catch return 0;
+        fn f(io_ctx: std.Io) !usize {
+            var dir = std.Io.Dir.openDirAbsolute(io_ctx, "/proc/self/fd", .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound, error.AccessDenied => return error.SkipZigTest,
+                else => return err,
+            };
             defer dir.close(io_ctx);
             var it = dir.iterate();
             var count: usize = 0;
-            while (it.next(io_ctx) catch null) |_| count += 1;
+            while (try it.next(io_ctx)) |_| count += 1;
             return count;
         }
     }.f;
 
-    const fds_before = countOpenFds(io);
+    const fds_before = try countOpenFds(io);
     const cfg: ChildConfig = .{
         .argv = &.{"sinebar_nonexistent_bare_binary_xyz_99999"},
         .startup_timeout_ms = 500,
@@ -2871,6 +2986,6 @@ test "diff: Linux failed bare-name launch reaps child and closes pipes" {
     var status: i32 = 0;
     const wrc = std.os.linux.waitpid(-1, &status, std.posix.W.NOHANG);
     try std.testing.expect(std.os.linux.errno(wrc) == .CHILD or wrc == 0);
-    const fds_after = countOpenFds(io);
+    const fds_after = try countOpenFds(io);
     try std.testing.expectEqual(fds_before, fds_after);
 }
