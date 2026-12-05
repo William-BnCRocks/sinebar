@@ -10,6 +10,7 @@ pub const BfsStatus = enum {
     deadlock,
     livelock,
     rejected_step,
+    insufficient_coverage,
 };
 
 pub fn BfsConfig(comptime State: type) type {
@@ -17,6 +18,12 @@ pub fn BfsConfig(comptime State: type) type {
         initial_state: ?State = null,
         max_states: usize = 4096,
         max_depth: u32 = 32,
+        /// Minimum exploration depth required when `check` terminates via
+        /// `.budget_exhausted`. If `min_depth_reached > 0` and budget runs out
+        /// before reaching `min_depth_reached`, `check` returns
+        /// `.insufficient_coverage` instead of `.budget_exhausted`.
+        /// Ignored when the full reachable graph finishes (`.completed`).
+        min_depth_reached: u32 = 0,
         /// When > 0 and `Model` declares `pub fn progressMetric(state: *const State) u64`,
         /// flags `.livelock` when a path executes `max_stutter_steps` consecutive steps
         /// without changing `progressMetric(&state)` or closes a non-progressing cycle.
@@ -39,6 +46,21 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             if (self.counterexample.len > 0) {
                 allocator.free(self.counterexample);
                 self.counterexample = &.{};
+            }
+        }
+
+        /// Asserts that exploration did not fail with `.insufficient_coverage`
+        /// and reached at least `min_states` states and `min_depth` depth.
+        pub fn expectExploredAtLeast(
+            self: @This(),
+            min_states: usize,
+            min_depth: u32,
+        ) error{InsufficientCoverage}!void {
+            if (self.status == .insufficient_coverage or
+                self.explored_states < min_states or
+                self.max_depth_reached < min_depth)
+            {
+                return error.InsufficientCoverage;
             }
         }
     };
@@ -142,21 +164,83 @@ fn faultPlanForAction(comptime Model: type, action: anytype) env.StepFaultPlan {
     return .none;
 }
 
-fn applyModelStep(comptime Model: type, state_ptr: *Model.State, action: anytype) bool {
+/// Checks optional two-state transition invariant `Model.checkTransition(before, after, action) ?[]const u8`.
+/// Returns the violated invariant name, or `null` if `Model` does not declare `checkTransition` or it holds.
+pub fn checkStateTransition(
+    comptime Model: type,
+    before_ptr: *const Model.State,
+    after_ptr: *const Model.State,
+    action: anytype,
+) ?[]const u8 {
+    if (!@hasDecl(Model, "checkTransition")) return null;
+    const func = Model.checkTransition;
+    const fn_info = @typeInfo(@TypeOf(func)).@"fn";
+    comptime {
+        if (fn_info.param_types.len != 3) {
+            @compileError("bfs: " ++ @typeName(Model) ++ ".checkTransition must accept 3 parameters (before, after, action)");
+        }
+    }
+    const BeforeT = fn_info.param_types[0] orelse *const Model.State;
+    const AfterT = fn_info.param_types[1] orelse *const Model.State;
+    const before_arg = if (BeforeT == *const Model.State)
+        before_ptr
+    else if (BeforeT == Model.State)
+        before_ptr.*
+    else
+        @compileError("bfs: " ++ @typeName(Model) ++ ".checkTransition `before` parameter must be *const State or State");
+    const after_arg = if (AfterT == *const Model.State)
+        after_ptr
+    else if (AfterT == Model.State)
+        after_ptr.*
+    else
+        @compileError("bfs: " ++ @typeName(Model) ++ ".checkTransition `after` parameter must be *const State or State");
+    return func(before_arg, after_arg, action);
+}
+
+fn applyModelStep(
+    comptime Model: type,
+    state_ptr: *Model.State,
+    action: anytype,
+    fault_plan: env.StepFaultPlan,
+) bool {
     const fn_info = @typeInfo(@TypeOf(Model.step)).@"fn";
     const RetT = fn_info.return_type.?;
-    return switch (@typeInfo(RetT)) {
-        .void => {
-            Model.step(state_ptr, action);
-            return true;
-        },
-        .bool => Model.step(state_ptr, action),
-        .error_union => {
-            Model.step(state_ptr, action) catch return false;
-            return true;
-        },
-        else => @compileError("bfs: Model.step must return void, bool, or !void"),
-    };
+    if (comptime fn_info.param_types.len == 2) {
+        return switch (@typeInfo(RetT)) {
+            .void => {
+                Model.step(state_ptr, action);
+                return true;
+            },
+            .bool => Model.step(state_ptr, action),
+            .error_union => {
+                Model.step(state_ptr, action) catch return false;
+                return true;
+            },
+            else => @compileError("bfs: Model.step must return void, bool, or !void"),
+        };
+    } else if (comptime fn_info.param_types.len == 3) {
+        const PlanT = fn_info.param_types[2] orelse env.StepFaultPlan;
+        const plan_arg = if (PlanT == env.StepFaultPlan)
+            fault_plan
+        else if (PlanT == *const env.StepFaultPlan)
+            &fault_plan
+        else
+            @compileError("bfs: Model.step 3rd parameter must be env.StepFaultPlan or *const env.StepFaultPlan");
+        return switch (@typeInfo(RetT)) {
+            .void => {
+                Model.step(state_ptr, action, plan_arg);
+                return true;
+            },
+            .bool => Model.step(state_ptr, action, plan_arg),
+            .error_union => {
+                Model.step(state_ptr, action, plan_arg) catch return false;
+                return true;
+            },
+            else => @compileError("bfs: Model.step must return void, bool, or !void"),
+        };
+    } else {
+        @compileError("bfs: Model.step must accept 2 (state, action) or 3 (state, action, fault_plan) parameters");
+    }
 }
 
 /// Exhaustive small-scope Breadth-First Search model checker storing full canonical
@@ -418,11 +502,14 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     allocator.free(out);
                     return null;
                 }
-                if (!applyModelStep(Model, &final_state, step_entry.action)) {
+                const before_state = final_state;
+                if (!applyModelStep(Model, &final_state, step_entry.action, step_entry.fault_plan)) {
                     allocator.free(out);
                     return null;
                 }
-                if (checkStateInvariants(Model, &final_state) != null) {
+                if (checkStateInvariants(Model, &final_state) != null or
+                    checkStateTransition(Model, &before_state, &final_state, step_entry.action) != null)
+                {
                     allocator.free(out);
                     return null;
                 }
@@ -441,7 +528,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
         pub fn check(allocator: std.mem.Allocator, config: Config) error{OutOfMemory}!Result {
             if (config.max_states == 0) {
                 return .{
-                    .status = .budget_exhausted,
+                    .status = if (config.min_depth_reached > 0) .insufficient_coverage else .budget_exhausted,
                     .explored_states = 0,
                     .explored_transitions = 0,
                     .max_depth_reached = 0,
@@ -527,13 +614,15 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 var accepted_for_state: usize = 0;
                 for (candidate_actions) |action| {
                     var next_state = curr_state;
-                    if (!applyModelStep(Model, &next_state, action)) {
+                    if (!applyModelStep(Model, &next_state, action, faultPlanForAction(Model, action))) {
                         continue;
                     }
                     accepted_for_state += 1;
                     explored_transitions += 1;
 
-                    if (checkStateInvariants(Model, &next_state)) |inv_name| {
+                    const violated_inv = checkStateInvariants(Model, &next_state) orelse
+                        checkStateTransition(Model, &curr_state, &next_state, action);
+                    if (violated_inv) |inv_name| {
                         const trace_steps = try buildPathTo(allocator, visited.values(), curr_idx, action);
                         return .{
                             .status = .safety_violation,
@@ -674,8 +763,13 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 }
             }
 
+            const final_status: BfsStatus = if (had_unexplored_successor)
+                (if (max_depth_reached < config.min_depth_reached) .insufficient_coverage else .budget_exhausted)
+            else
+                .completed;
+
             return .{
-                .status = if (had_unexplored_successor) .budget_exhausted else .completed,
+                .status = final_status,
                 .explored_states = visited.count(),
                 .explored_transitions = explored_transitions,
                 .max_depth_reached = max_depth_reached,
@@ -718,16 +812,19 @@ pub fn replayTrace(
             };
         }
         var next_state = state;
-        if (!applyModelStep(Model, &next_state, step.action)) {
+        if (!applyModelStep(Model, &next_state, step.action, step.fault_plan)) {
             return .{
                 .status = .rejected_step,
                 .failed_step_index = idx,
                 .final_state = state,
             };
         }
+
+        const violated_inv = checkStateInvariants(Model, &next_state) orelse
+            checkStateTransition(Model, &state, &next_state, step.action);
         state = next_state;
 
-        if (checkStateInvariants(Model, &state)) |inv_name| {
+        if (violated_inv) |inv_name| {
             return .{
                 .status = .safety_violation,
                 .failed_invariant = inv_name,
@@ -760,7 +857,7 @@ pub fn replayTrace(
         var enabled_count: usize = 0;
         for (candidate_actions) |act| {
             var probe = state;
-            if (applyModelStep(Model, &probe, act)) {
+            if (applyModelStep(Model, &probe, act, faultPlanForAction(Model, act))) {
                 enabled_count += 1;
             }
         }
@@ -1149,4 +1246,216 @@ test "BfsModelChecker preserves alternate stutter contexts on DAG revisits" {
     });
     try std.testing.expectEqual(BfsStatus.livelock, replay.status);
     try std.testing.expectEqual(res.failing_state.?, replay.final_state);
+}
+
+test "BfsModelChecker and replayTrace enforce two-state checkTransition invariants" {
+    const Action = enum(u8) { advance = 0, regress = 1, finish = 2 };
+
+    const MonotonicAttemptModel = struct {
+        pub const State = struct {
+            attempt: u8 = 0,
+            done: bool = false,
+        };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.done;
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            if (state.done) return out[0..0];
+            out[0] = .advance;
+            out[1] = .regress;
+            out[2] = .finish;
+            return out[0..3];
+        }
+
+        pub fn step(state: *State, action: Action) bool {
+            switch (action) {
+                .advance => {
+                    if (state.attempt >= 3) return false;
+                    state.attempt += 1;
+                    return true;
+                },
+                .regress => {
+                    if (state.attempt < 2) return false;
+                    state.attempt -= 1;
+                    return true;
+                },
+                .finish => {
+                    state.done = true;
+                    return true;
+                },
+            }
+        }
+
+        pub fn inv_attempt_in_range(state: *const State) bool {
+            return state.attempt <= 3;
+        }
+
+        pub fn checkTransition(before: *const State, after: *const State, action: Action) ?[]const u8 {
+            _ = action;
+            if (after.attempt < before.attempt) return "trans_attempt_monotonic";
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const Checker = BfsModelChecker(MonotonicAttemptModel, Action);
+    var res = try Checker.check(alloc, .{ .max_states = 64, .max_depth = 8 });
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.safety_violation, res.status);
+    try std.testing.expectEqualStrings("trans_attempt_monotonic", res.failed_invariant.?);
+    try std.testing.expectEqual(@as(usize, 3), res.counterexample.len);
+    try std.testing.expectEqual(Action.advance, res.counterexample[0].action);
+    try std.testing.expectEqual(Action.advance, res.counterexample[1].action);
+    try std.testing.expectEqual(Action.regress, res.counterexample[2].action);
+    try std.testing.expectEqual(@as(u8, 1), res.failing_state.?.attempt);
+
+    // replayTrace reproduces the exact same transition violation at step index 2.
+    const replay = replayTrace(MonotonicAttemptModel, Action, res.counterexample, .{});
+    try std.testing.expectEqual(BfsStatus.safety_violation, replay.status);
+    try std.testing.expectEqualStrings("trans_attempt_monotonic", replay.failed_invariant.?);
+    try std.testing.expectEqual(@as(?usize, 2), replay.failed_step_index);
+    try std.testing.expectEqual(@as(u8, 1), replay.final_state.attempt);
+}
+
+test "BfsModelChecker min_depth_reached prevents false-pass on budget_exhausted and supports expectExploredAtLeast" {
+    const Action = enum(u8) { inc = 0 };
+
+    const ChainModel = struct {
+        pub const State = struct { n: u8 = 0 };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.n >= 5;
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            if (state.n >= 5) return out[0..0];
+            out[0] = .inc;
+            return out[0..1];
+        }
+
+        pub fn step(state: *State, _: Action) bool {
+            if (state.n >= 5) return false;
+            state.n += 1;
+            return true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const Checker = BfsModelChecker(ChainModel, Action);
+
+    // Zero state budget with min_depth_reached > 0 reports .insufficient_coverage.
+    var zero_cut = try Checker.check(alloc, .{ .max_states = 0, .min_depth_reached = 1 });
+    defer zero_cut.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.insufficient_coverage, zero_cut.status);
+    try std.testing.expectError(error.InsufficientCoverage, zero_cut.expectExploredAtLeast(1, 1));
+
+    // Budget cut at depth 2 when min_depth_reached = 4 reports .insufficient_coverage.
+    var shallow_cut = try Checker.check(alloc, .{ .max_states = 3, .max_depth = 10, .min_depth_reached = 4 });
+    defer shallow_cut.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.insufficient_coverage, shallow_cut.status);
+    try std.testing.expectEqual(@as(u32, 2), shallow_cut.max_depth_reached);
+    try std.testing.expectError(error.InsufficientCoverage, shallow_cut.expectExploredAtLeast(1, 1));
+
+    // Budget cut at depth 3 when min_depth_reached = 3 reports .budget_exhausted.
+    var enough_cut = try Checker.check(alloc, .{ .max_states = 4, .max_depth = 10, .min_depth_reached = 3 });
+    defer enough_cut.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.budget_exhausted, enough_cut.status);
+    try std.testing.expectEqual(@as(u32, 3), enough_cut.max_depth_reached);
+    try enough_cut.expectExploredAtLeast(4, 3);
+    try std.testing.expectError(error.InsufficientCoverage, enough_cut.expectExploredAtLeast(5, 3));
+
+    // Completed finite graph stays .completed even if min_depth_reached > graph diameter.
+    var full = try Checker.check(alloc, .{ .max_states = 16, .max_depth = 10, .min_depth_reached = 99 });
+    defer full.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.completed, full.status);
+    try full.expectExploredAtLeast(6, 5);
+    try std.testing.expectError(error.InsufficientCoverage, full.expectExploredAtLeast(6, 6));
+}
+
+test "bfs.replayTrace passes decoded StepFaultPlan to 3-arg Model.step" {
+    const Action = enum(u8) { tick = 0, finish = 1 };
+
+    const FaultAwareModel = struct {
+        pub const State = struct {
+            clock_ns: u64 = 0,
+            saw_oom: bool = false,
+            done: bool = false,
+        };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.done;
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            if (state.done) return out[0..0];
+            out[0] = .tick;
+            out[1] = .finish;
+            return out[0..2];
+        }
+
+        pub fn traceFaultPlan(action: Action) env.StepFaultPlan {
+            return switch (action) {
+                .tick => .{ .mono_delta_ns = 100 },
+                .finish => .none,
+            };
+        }
+
+        pub fn step(state: *State, action: Action, fault_plan: env.StepFaultPlan) bool {
+            state.clock_ns +|= fault_plan.mono_delta_ns;
+            if (fault_plan.oomIndex() != null) {
+                state.saw_oom = true;
+            }
+            switch (action) {
+                .tick => return state.clock_ns <= 1000,
+                .finish => {
+                    state.done = true;
+                    return true;
+                },
+            }
+        }
+
+        pub fn inv_clock_within_limit(state: *const State) bool {
+            return !(state.saw_oom and state.clock_ns >= 500);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const Checker = BfsModelChecker(FaultAwareModel, Action);
+    var bfs_res = try Checker.check(alloc, .{ .max_states = 64, .max_depth = 16 });
+    defer bfs_res.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.completed, bfs_res.status);
+
+    // Replay with an explicit recorded StepFaultPlan (mono_delta_ns = 500 + OOM at alloc 0)
+    // must deliver the decoded fault_plan directly to FaultAwareModel.step.
+    const steps = [_]trace.TraceStep(Action){
+        .{
+            .fault_plan = .{ .mono_delta_ns = 500, .oom_on_nth_alloc = 0 },
+            .action = .tick,
+        },
+        .{
+            .fault_plan = .none,
+            .action = .finish,
+        },
+    };
+    const replay = replayTrace(FaultAwareModel, Action, &steps, .{});
+    try std.testing.expectEqual(BfsStatus.safety_violation, replay.status);
+    try std.testing.expectEqualStrings("inv_clock_within_limit", replay.failed_invariant.?);
+    try std.testing.expectEqual(@as(?usize, 0), replay.failed_step_index);
+    try std.testing.expectEqual(@as(u64, 500), replay.final_state.clock_ns);
+    try std.testing.expect(replay.final_state.saw_oom);
 }
