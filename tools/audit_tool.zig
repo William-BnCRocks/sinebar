@@ -289,6 +289,57 @@ const forbidden_io_members = [_][]const u8{
     "net",
 };
 
+fn classifyInitExpr(
+    tree: *const std.zig.Ast,
+    alloc: std.mem.Allocator,
+    aliases: []const ScopedAlias,
+    node: std.zig.Ast.Node.Index,
+) !AliasKind {
+    const tag = tree.nodeTag(node);
+    switch (tag) {
+        .grouped_expression => {
+            const inner = tree.nodeData(node).node_and_token[0];
+            return classifyInitExpr(tree, alloc, aliases, inner);
+        },
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+            var buf: [2]std.zig.Ast.Node.Index = undefined;
+            const params = tree.builtinCallParams(&buf, node) orelse return .other;
+            const builtin_tok = tree.nodeMainToken(node);
+            if (params.len == 1 and
+                std.mem.eql(u8, tree.tokenSlice(builtin_tok), "@import") and
+                tree.nodeTag(params[0]) == .string_literal and
+                std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(params[0])), "\"std\""))
+            {
+                return .std_root;
+            }
+            return .other;
+        },
+        .identifier => {
+            const name = try identName(alloc, tree.tokenSlice(tree.nodeMainToken(node)));
+            return lookupAlias(aliases, name) orelse .other;
+        },
+        .field_access => {
+            const lhs, const field_tok = tree.nodeData(node).node_and_token;
+            const lhs_kind = try classifyInitExpr(tree, alloc, aliases, lhs);
+            if (lhs_kind == .std_root) {
+                const field_name = try identName(alloc, tree.tokenSlice(field_tok));
+                if (std.mem.eql(u8, field_name, "Io")) return .std_io;
+            }
+            return .other;
+        },
+        .if_simple, .@"if" => {
+            const full_if = tree.fullIf(node) orelse return .other;
+            const then_kind = try classifyInitExpr(tree, alloc, aliases, full_if.ast.then_expr);
+            if (then_kind != .other) return then_kind;
+            if (full_if.ast.else_expr.unwrap()) |else_node| {
+                return classifyInitExpr(tree, alloc, aliases, else_node);
+            }
+            return .other;
+        },
+        else => return .other,
+    }
+}
+
 fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, file: CollectedFile) !void {
     const source = try root_dir.readFileAllocOptions(
         io,
@@ -308,17 +359,66 @@ fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, f
     const token_tags = tree.tokens.items(.tag);
     const in_test = try alloc.alloc(bool, token_tags.len);
     @memset(in_test, false);
+
+    // Map `mut_token` (`const`/`var`) to its AST var_decl node so typed, untyped,
+    // and conditional declarations are all resolved accurately via `fullVarDecl`.
+    var var_decl_by_tok: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index) = .empty;
     for (0..tree.nodes.len) |node_idx_usize| {
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(node_idx_usize));
-        if (tree.nodeTag(node) != .test_decl) continue;
-        const first_tok = tree.firstToken(node);
-        const last_tok = tree.lastToken(node);
-        @memset(in_test[first_tok .. last_tok + 1], true);
+        const ntag = tree.nodeTag(node);
+        if (ntag == .test_decl) {
+            const first_tok = tree.firstToken(node);
+            const last_tok = tree.lastToken(node);
+            @memset(in_test[first_tok .. last_tok + 1], true);
+            continue;
+        }
+        if (tree.fullVarDecl(node)) |vd| {
+            try var_decl_by_tok.put(alloc, vd.ast.mut_token, node);
+        }
     }
 
     var aliases: std.ArrayList(ScopedAlias) = .empty;
-    var depth: usize = 0;
 
+    // Pass 1: Resolve all order-independent file-level (`depth == 0`) var decls
+    // to a bounded fixpoint so bottom-of-file `const std = @import("std");` and
+    // alias chains are visible to functions declared earlier in the file.
+    const max_passes = tree.rootDecls().len + 1;
+    var pass: usize = 0;
+    var changed = true;
+    while (changed and pass < max_passes) : (pass += 1) {
+        changed = false;
+        for (tree.rootDecls()) |decl| {
+            const vd = tree.fullVarDecl(decl) orelse continue;
+            const name_tok = vd.ast.mut_token + 1;
+            if (name_tok >= token_tags.len or token_tags[name_tok] != .identifier) continue;
+            const bound_name = try identName(alloc, tree.tokenSlice(name_tok));
+            const init_node = vd.ast.init_node.unwrap() orelse continue;
+            const kind = try classifyInitExpr(&tree, alloc, aliases.items, init_node);
+            if (kind == .other) continue;
+            var updated_existing = false;
+            for (aliases.items) |*entry| {
+                if (entry.depth == 0 and std.mem.eql(u8, entry.name, bound_name)) {
+                    if (entry.kind != kind) {
+                        entry.kind = kind;
+                        changed = true;
+                    }
+                    updated_existing = true;
+                    break;
+                }
+            }
+            if (!updated_existing) {
+                try aliases.append(alloc, .{
+                    .depth = 0,
+                    .name = bound_name,
+                    .kind = kind,
+                });
+                changed = true;
+            }
+        }
+    }
+
+    // Pass 2: Lexical scan enforcing scope-aware aliases and forbidden primitives.
+    var depth: usize = 0;
     var tok: usize = 0;
     while (tok < token_tags.len) : (tok += 1) {
         if (in_test[tok]) continue;
@@ -345,59 +445,25 @@ fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, f
             return error.BoundaryViolation;
         }
 
-        // Track lexical-scope `const`/`var` aliases (including chains and shadowing).
-        if ((token_tags[tok] == .keyword_const or token_tags[tok] == .keyword_var) and
-            tok + 3 < token_tags.len and
-            token_tags[tok + 1] == .identifier and
-            token_tags[tok + 2] == .equal)
-        {
-            const bound_name = try identName(alloc, tree.tokenSlice(@intCast(tok + 1)));
-            var bound_kind: AliasKind = .other;
-
-            // Case 1: `= @import("std")` or `= @import("std").Io`
-            if (tok + 6 < token_tags.len and
-                token_tags[tok + 3] == .builtin and
-                token_tags[tok + 4] == .l_paren and
-                token_tags[tok + 5] == .string_literal and
-                token_tags[tok + 6] == .r_paren and
-                std.mem.eql(u8, tree.tokenSlice(@intCast(tok + 3)), "@import") and
-                std.mem.eql(u8, tree.tokenSlice(@intCast(tok + 5)), "\"std\""))
-            {
-                if (tok + 7 < token_tags.len and token_tags[tok + 7] == .period) {
-                    if (tok + 8 < token_tags.len and token_tags[tok + 8] == .identifier) {
-                        const sub = try identName(alloc, tree.tokenSlice(@intCast(tok + 8)));
-                        const followed_by_dot = tok + 9 < token_tags.len and token_tags[tok + 9] == .period;
-                        if (std.mem.eql(u8, sub, "Io") and !followed_by_dot) {
-                            bound_kind = .std_io;
-                        }
-                    }
-                } else {
-                    bound_kind = .std_root;
-                }
-            } else if (token_tags[tok + 3] == .identifier) {
-                // Case 2: `= <alias>` or `= <std_alias>.Io`
-                const rhs_base = try identName(alloc, tree.tokenSlice(@intCast(tok + 3)));
-                if (lookupAlias(aliases.items, rhs_base)) |rhs_kind| {
-                    if (tok + 4 < token_tags.len and token_tags[tok + 4] == .period) {
-                        if (rhs_kind == .std_root and tok + 5 < token_tags.len and token_tags[tok + 5] == .identifier) {
-                            const sub = try identName(alloc, tree.tokenSlice(@intCast(tok + 5)));
-                            const followed_by_dot = tok + 6 < token_tags.len and token_tags[tok + 6] == .period;
-                            if (std.mem.eql(u8, sub, "Io") and !followed_by_dot) {
-                                bound_kind = .std_io;
-                            }
-                        }
-                    } else if (rhs_kind == .std_root or rhs_kind == .std_io) {
-                        bound_kind = rhs_kind;
+        // Track inner-scope `const`/`var` aliases (typed, untyped, chained, conditional, or shadowing).
+        if (depth > 0) {
+            if (var_decl_by_tok.get(@intCast(tok))) |vd_node| {
+                if (tree.fullVarDecl(vd_node)) |vd| {
+                    const name_tok = vd.ast.mut_token + 1;
+                    if (name_tok < token_tags.len and token_tags[name_tok] == .identifier) {
+                        const bound_name = try identName(alloc, tree.tokenSlice(name_tok));
+                        const bound_kind: AliasKind = if (vd.ast.init_node.unwrap()) |init_node|
+                            try classifyInitExpr(&tree, alloc, aliases.items, init_node)
+                        else
+                            .other;
+                        try aliases.append(alloc, .{
+                            .depth = depth,
+                            .name = bound_name,
+                            .kind = bound_kind,
+                        });
                     }
                 }
             }
-
-            try aliases.append(alloc, .{
-                .depth = depth,
-                .name = bound_name,
-                .kind = bound_kind,
-            });
-            continue;
         }
 
         // Direct `@import("std").<member>` and `@import("std").Io.<io_member>` checks.
