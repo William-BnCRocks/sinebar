@@ -455,12 +455,12 @@ pub const CrossBinaryResult = struct {
             .passed => null,
             .ref_failed => blk: {
                 var sig = self.ref_result.signature() orelse break :blk null;
-                sig.origin = .model;
+                if (sig.origin != .runner) sig.origin = .model;
                 break :blk sig;
             },
             .cand_failed => blk: {
                 var sig = self.cand_result.signature() orelse break :blk null;
-                sig.origin = .sut;
+                if (sig.origin != .runner) sig.origin = .sut;
                 break :blk sig;
             },
             .digest_mismatch => .{
@@ -528,7 +528,7 @@ fn waitPipeReadableDeadline(
             while (true) {
                 var avail: std.os.windows.DWORD = 0;
                 if (win_pipe.PeekNamedPipe(file.handle, null, 0, null, &avail, null) == .FALSE) {
-                    return .eof;
+                    return if (std.os.windows.GetLastError() == .BROKEN_PIPE) .eof else .io_error;
                 }
                 if (avail > 0) return .readable;
                 const rem_ns = remainingDeadlineNs(io, deadline);
@@ -604,6 +604,115 @@ fn readExactFileOptDeadline(
     return .ok;
 }
 
+const PollWriteStatus = enum {
+    writable,
+    broken_pipe,
+    timed_out,
+    io_error,
+};
+
+const WriteDeadlineStatus = enum {
+    ok,
+    frame_too_large,
+    broken_pipe,
+    timed_out,
+    io_error,
+};
+
+/// Waits until `file` can accept a non-blocking pipe write chunk, detects a
+/// broken pipe, or passes `deadline` on `.awake` clock.
+fn waitPipeWritableDeadline(
+    file: std.Io.File,
+    io: std.Io,
+    deadline: std.Io.Timestamp,
+) PollWriteStatus {
+    switch (builtin.os.tag) {
+        .windows, .wasi => {
+            if (remainingDeadlineNs(io, deadline) <= 0) return .timed_out;
+            return .writable;
+        },
+        else => {
+            while (true) {
+                const rem_ns = remainingDeadlineNs(io, deadline);
+                if (rem_ns <= 0) return .timed_out;
+                const rem_ms_i96 = @divTrunc(rem_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
+                const clamped_ms: i32 = if (rem_ms_i96 > std.math.maxInt(i32))
+                    std.math.maxInt(i32)
+                else if (rem_ms_i96 < 1)
+                    1
+                else
+                    @intCast(rem_ms_i96);
+
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = file.handle,
+                    .events = std.posix.POLL.OUT,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&fds, clamped_ms) catch return .io_error;
+                if (ready == 0) {
+                    if (remainingDeadlineNs(io, deadline) <= 0) return .timed_out;
+                    continue;
+                }
+                if ((fds[0].revents & std.posix.POLL.NVAL) != 0) return .io_error;
+                if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP)) != 0) return .broken_pipe;
+                if ((fds[0].revents & std.posix.POLL.OUT) != 0) return .writable;
+            }
+        },
+    }
+}
+
+/// Writes `data` in bounded chunks while honoring `deadline` so an unread pipe
+/// held open by a grandchild helper cannot stall parent timeout handling.
+fn writeAllFileDeadline(
+    file: std.Io.File,
+    io: std.Io,
+    data: []const u8,
+    deadline: std.Io.Timestamp,
+) WriteDeadlineStatus {
+    // POSIX guarantees `PIPE_BUF >= 512` bytes are writable without blocking
+    // whenever `poll(POLL.OUT)` reports readiness.
+    const posix_chunk_cap: usize = 512;
+    var written: usize = 0;
+    while (written < data.len) {
+        switch (waitPipeWritableDeadline(file, io, deadline)) {
+            .writable => {},
+            .broken_pipe => return .broken_pipe,
+            .timed_out => return .timed_out,
+            .io_error => return .io_error,
+        }
+        const chunk_len = if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+            data.len - written
+        else
+            @min(data.len - written, posix_chunk_cap);
+        const n = file.writeStreaming(io, &.{}, &.{data[written .. written + chunk_len]}, 1) catch |err| switch (err) {
+            error.BrokenPipe => return .broken_pipe,
+            else => return .io_error,
+        };
+        if (n == 0) return .io_error;
+        written += n;
+    }
+    return .ok;
+}
+
+fn writeFrameDeadline(
+    file: std.Io.File,
+    io: std.Io,
+    frame_type: FrameType,
+    payload: []const u8,
+    deadline: std.Io.Timestamp,
+) WriteDeadlineStatus {
+    if (payload.len > max_frame_payload_bytes) return .frame_too_large;
+    var header: [frame_header_bytes]u8 = undefined;
+    header[0] = @backingInt(frame_type);
+    std.mem.writeInt(u32, header[1..5], @intCast(payload.len), .little);
+    const hdr_status = writeAllFileDeadline(file, io, &header, deadline);
+    if (hdr_status != .ok) return hdr_status;
+    if (payload.len > 0) {
+        return writeAllFileDeadline(file, io, payload, deadline);
+    }
+    return .ok;
+}
+
 fn writeFrame(file: std.Io.File, io: std.Io, frame_type: FrameType, payload: []const u8) !void {
     if (payload.len > max_frame_payload_bytes) return error.FrameTooLarge;
     var header: [frame_header_bytes]u8 = undefined;
@@ -631,25 +740,39 @@ const ReadFrameResult = union(enum) {
     out_of_memory,
 };
 
-fn readFrameAlloc(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator) ReadFrameResult {
-    return readFrameAllocOptDeadline(file, io, allocator, null);
+const ReadFixedFrameStatus = enum {
+    ok,
+    eof,
+    truncated,
+    io_error,
+    timed_out,
+    invalid_frame_type,
+    frame_too_large,
+    unexpected_frame_type,
+    unexpected_payload_len,
+};
+
+fn parseFrameTypeByte(byte: u8) ?FrameType {
+    return switch (byte) {
+        @backingInt(FrameType.hello) => .hello,
+        @backingInt(FrameType.step) => .step,
+        @backingInt(FrameType.ack_start) => .ack_start,
+        @backingInt(FrameType.step_result) => .step_result,
+        else => null,
+    };
 }
 
-fn readFrameAllocDeadline(
+/// Reads a fixed-size protocol frame from the child under `deadline`, rejecting
+/// mismatched frame types or impossible payload lengths from the 5-byte header
+/// before allocating or reading any payload bytes.
+fn readFixedFrameDeadline(
     file: std.Io.File,
     io: std.Io,
-    allocator: std.mem.Allocator,
+    expected_type: FrameType,
+    comptime expected_len: usize,
+    out_payload: *[expected_len]u8,
     deadline: std.Io.Timestamp,
-) ReadFrameResult {
-    return readFrameAllocOptDeadline(file, io, allocator, deadline);
-}
-
-fn readFrameAllocOptDeadline(
-    file: std.Io.File,
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    deadline: ?std.Io.Timestamp,
-) ReadFrameResult {
+) ReadFixedFrameStatus {
     var header: [frame_header_bytes]u8 = undefined;
     switch (readExactFileOptDeadline(file, io, &header, deadline)) {
         .ok => {},
@@ -658,19 +781,39 @@ fn readFrameAllocOptDeadline(
         .io_error => return .io_error,
         .timed_out => return .timed_out,
     }
-    const frame_type: FrameType = switch (header[0]) {
-        @backingInt(FrameType.hello) => .hello,
-        @backingInt(FrameType.step) => .step,
-        @backingInt(FrameType.ack_start) => .ack_start,
-        @backingInt(FrameType.step_result) => .step_result,
-        else => return .invalid_frame_type,
-    };
+    const frame_type = parseFrameTypeByte(header[0]) orelse return .invalid_frame_type;
+    const payload_len = std.mem.readInt(u32, header[1..5], .little);
+    if (payload_len > max_frame_payload_bytes) return .frame_too_large;
+    if (frame_type != expected_type) return .unexpected_frame_type;
+    if (payload_len != expected_len) return .unexpected_payload_len;
+
+    if (expected_len > 0) {
+        switch (readExactFileOptDeadline(file, io, out_payload, deadline)) {
+            .ok => {},
+            .eof, .truncated => return .truncated,
+            .io_error => return .io_error,
+            .timed_out => return .timed_out,
+        }
+    }
+    return .ok;
+}
+
+fn readFrameAlloc(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator) ReadFrameResult {
+    var header: [frame_header_bytes]u8 = undefined;
+    switch (readExactFile(file, io, &header)) {
+        .ok => {},
+        .eof => return .eof,
+        .truncated => return .truncated,
+        .io_error => return .io_error,
+        .timed_out => return .timed_out,
+    }
+    const frame_type = parseFrameTypeByte(header[0]) orelse return .invalid_frame_type;
     const payload_len = std.mem.readInt(u32, header[1..5], .little);
     if (payload_len > max_frame_payload_bytes) return .frame_too_large;
 
     const payload = allocator.alloc(u8, payload_len) catch return .out_of_memory;
     if (payload_len > 0) {
-        switch (readExactFileOptDeadline(file, io, payload, deadline)) {
+        switch (readExactFile(file, io, payload)) {
             .ok => {},
             .eof, .truncated => {
                 allocator.free(payload);
@@ -922,6 +1065,7 @@ pub fn SbppDriver(comptime Action: type) type {
         const ShutdownOutcome = struct {
             timed_out: bool,
             wait_failed: bool,
+            drain_io_error: bool = false,
             term: ?std.process.Child.Term,
         };
 
@@ -1078,15 +1222,26 @@ pub fn SbppDriver(comptime Action: type) type {
             closeStdin(child, io);
             const deadline = watchdog.arm(timeout_ms);
             var drain_timed_out = false;
+            var drain_io_error = false;
             var drain_buf: [64]u8 = undefined;
             while (true) {
                 switch (waitPipeReadableDeadline(stdout_file, io, deadline)) {
                     .readable => {
                         var bufs = [_][]u8{&drain_buf};
-                        const n = stdout_file.readStreaming(io, &bufs) catch break;
+                        const n = stdout_file.readStreaming(io, &bufs) catch |err| switch (err) {
+                            error.EndOfStream => break,
+                            else => {
+                                drain_io_error = true;
+                                break;
+                            },
+                        };
                         if (n == 0) break;
                     },
-                    .eof, .io_error => break,
+                    .eof => break,
+                    .io_error => {
+                        drain_io_error = true;
+                        break;
+                    },
                     .timed_out => {
                         drain_timed_out = true;
                         break;
@@ -1099,10 +1254,12 @@ pub fn SbppDriver(comptime Action: type) type {
 
             if (drain_timed_out or expired or watchdog.didTimeout()) {
                 forceKillAndReapChild(child, io);
-                return .{ .timed_out = true, .wait_failed = false, .term = null };
+                return .{ .timed_out = true, .wait_failed = false, .drain_io_error = drain_io_error, .term = null };
             }
 
-            return waitChildDeadline(child, io, deadline);
+            var outcome = waitChildDeadline(child, io, deadline);
+            outcome.drain_io_error = drain_io_error;
+            return outcome;
         }
 
         fn killAndReap(
@@ -1185,12 +1342,19 @@ pub fn SbppDriver(comptime Action: type) type {
 
             // 1. Handshake: read and validate HELLO under startup_timeout_ms.
             const startup_deadline = watchdog.arm(cfg.startup_timeout_ms);
-            const hello_res = readFrameAllocDeadline(stdout_file, io, allocator, startup_deadline);
+            var hello_payload: [hello_payload_bytes]u8 = undefined;
+            const hello_res = readFixedFrameDeadline(
+                stdout_file,
+                io,
+                .hello,
+                hello_payload_bytes,
+                &hello_payload,
+                startup_deadline,
+            );
             const hello_expired = watchdog.disarm();
 
             switch (hello_res) {
-                .frame => |raw| {
-                    defer allocator.free(raw.payload);
+                .ok => {
                     if (hello_expired or watchdog.didTimeout()) {
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
                         return .{
@@ -1198,14 +1362,7 @@ pub fn SbppDriver(comptime Action: type) type {
                             .error_detail = "startup_timeout",
                         };
                     }
-                    if (raw.frame_type != .hello) {
-                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
-                        return .{
-                            .status = .startup_error,
-                            .error_detail = "expected_hello_frame",
-                        };
-                    }
-                    if (validateHelloPayload(raw.payload, trace.actionSchemaHash(Action))) |detail| {
+                    if (validateHelloPayload(&hello_payload, trace.actionSchemaHash(Action))) |detail| {
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
                         return .{
                             .status = .startup_error,
@@ -1213,12 +1370,39 @@ pub fn SbppDriver(comptime Action: type) type {
                         };
                     }
                 },
-                .out_of_memory => return error.OutOfMemory,
                 .timed_out => {
                     killAndReap(&child, &watchdog, &watchdog_stopped, io);
                     return .{
                         .status = .startup_error,
                         .error_detail = "startup_timeout",
+                    };
+                },
+                .unexpected_frame_type => {
+                    killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                    return .{
+                        .status = .startup_error,
+                        .error_detail = "expected_hello_frame",
+                    };
+                },
+                .unexpected_payload_len => {
+                    killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                    return .{
+                        .status = .startup_error,
+                        .error_detail = "invalid_hello_length",
+                    };
+                },
+                .io_error => {
+                    const timed_out = hello_expired or watchdog.didTimeout();
+                    killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                    if (timed_out) {
+                        return .{
+                            .status = .startup_error,
+                            .error_detail = "startup_timeout",
+                        };
+                    }
+                    return .{
+                        .status = .protocol_error,
+                        .error_detail = "hello_read_io_error",
                     };
                 },
                 else => {
@@ -1267,9 +1451,10 @@ pub fn SbppDriver(comptime Action: type) type {
                 const frame_payload = step_buf[0 .. 4 + encoded.len];
 
                 const step_deadline = watchdog.arm(cfg.step_timeout_ms);
-                writeFrame(stdin_file, io, .step, frame_payload) catch |err| {
-                    const write_expired = watchdog.disarm();
-                    if (err == error.FrameTooLarge) {
+                switch (writeFrameDeadline(stdin_file, io, .step, frame_payload, step_deadline)) {
+                    .ok => {},
+                    .frame_too_large => {
+                        _ = watchdog.disarm();
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
                         if (digests.len > 0) allocator.free(digests);
                         return .{
@@ -1279,44 +1464,88 @@ pub fn SbppDriver(comptime Action: type) type {
                             .ack_received = false,
                             .error_detail = "frame_too_large",
                         };
-                    }
-                    const timed_out = write_expired or watchdog.didTimeout();
-                    const shut = if (timed_out) blk: {
+                    },
+                    .timed_out => {
+                        _ = watchdog.disarm();
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
-                        break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
-                    } else drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
-                    if (digests.len > 0) allocator.free(digests);
-                    return .{
-                        .status = if (timed_out or shut.timed_out) .timeout else .crash,
-                        .steps_executed = idx,
-                        .failed_step_index = idx,
-                        .ack_received = false,
-                        .term = shut.term,
-                        .error_detail = if (timed_out or shut.timed_out) "step_write_timeout" else "step_write_broken_pipe",
-                    };
-                };
-
-                // 2a. Await ACK_START(step_idx)
-                const ack_res = readFrameAllocDeadline(stdout_file, io, allocator, step_deadline);
-                switch (ack_res) {
-                    .frame => |raw| {
-                        defer allocator.free(raw.payload);
-                        // Validate ACK_START before deciding the timeout phase so a
-                        // complete, valid ACK received right as the deadline fires
-                        // is classified as acknowledged (`step_timeout`) while
-                        // malformed ACKs remain unacknowledged protocol errors.
-                        if (raw.frame_type != .ack_start or raw.payload.len != ack_start_payload_bytes) {
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = .timeout,
+                            .steps_executed = idx,
+                            .failed_step_index = idx,
+                            .ack_received = false,
+                            .error_detail = "step_write_timeout",
+                        };
+                    },
+                    .io_error => {
+                        const write_expired = watchdog.disarm();
+                        const timed_out = write_expired or watchdog.didTimeout();
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = if (timed_out) .timeout else .protocol_error,
+                            .steps_executed = idx,
+                            .failed_step_index = idx,
+                            .ack_received = false,
+                            .error_detail = if (timed_out) "step_write_timeout" else "step_write_io_error",
+                        };
+                    },
+                    .broken_pipe => {
+                        const write_expired = watchdog.disarm();
+                        const timed_out = write_expired or watchdog.didTimeout();
+                        const shut = if (timed_out) blk: {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
-                            if (digests.len > 0) allocator.free(digests);
+                            break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
+                        } else drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
+                        if (digests.len > 0) allocator.free(digests);
+                        if (timed_out or shut.timed_out) {
+                            return .{
+                                .status = .timeout,
+                                .steps_executed = idx,
+                                .failed_step_index = idx,
+                                .ack_received = false,
+                                .term = shut.term,
+                                .error_detail = "step_write_timeout",
+                            };
+                        }
+                        if (shut.wait_failed or shut.drain_io_error) {
                             return .{
                                 .status = .protocol_error,
                                 .steps_executed = idx,
                                 .failed_step_index = idx,
                                 .ack_received = false,
-                                .error_detail = "expected_ack_start",
+                                .term = shut.term,
+                                .error_detail = if (shut.wait_failed) "wait_failed" else "shutdown_drain_io_error",
                             };
                         }
-                        const ack_idx = std.mem.readInt(u32, raw.payload[0..4], .little);
+                        return .{
+                            .status = .crash,
+                            .steps_executed = idx,
+                            .failed_step_index = idx,
+                            .ack_received = false,
+                            .term = shut.term,
+                            .error_detail = "step_write_broken_pipe",
+                        };
+                    },
+                }
+
+                // 2a. Await ACK_START(step_idx)
+                var ack_payload: [ack_start_payload_bytes]u8 = undefined;
+                const ack_res = readFixedFrameDeadline(
+                    stdout_file,
+                    io,
+                    .ack_start,
+                    ack_start_payload_bytes,
+                    &ack_payload,
+                    step_deadline,
+                );
+                switch (ack_res) {
+                    .ok => {
+                        // Validate ACK_START before deciding the timeout phase so a
+                        // complete, valid ACK received right as the deadline fires
+                        // is classified as acknowledged (`step_timeout`) while
+                        // malformed ACKs remain unacknowledged protocol errors.
+                        const ack_idx = std.mem.readInt(u32, ack_payload[0..4], .little);
                         if (ack_idx != step_idx) {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             if (digests.len > 0) allocator.free(digests);
@@ -1340,7 +1569,6 @@ pub fn SbppDriver(comptime Action: type) type {
                             };
                         }
                     },
-                    .out_of_memory => return error.OutOfMemory,
                     .timed_out => {
                         _ = watchdog.disarm();
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
@@ -1364,7 +1592,31 @@ pub fn SbppDriver(comptime Action: type) type {
                             .error_detail = "malformed_ack_frame",
                         };
                     },
-                    .eof, .truncated, .io_error => {
+                    .unexpected_frame_type, .unexpected_payload_len => {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = .protocol_error,
+                            .steps_executed = idx,
+                            .failed_step_index = idx,
+                            .ack_received = false,
+                            .error_detail = "expected_ack_start",
+                        };
+                    },
+                    .io_error => {
+                        const ack_expired = watchdog.disarm();
+                        const timed_out = ack_expired or watchdog.didTimeout();
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = if (timed_out) .timeout else .protocol_error,
+                            .steps_executed = idx,
+                            .failed_step_index = idx,
+                            .ack_received = false,
+                            .error_detail = if (timed_out) "pre_ack_timeout" else "ack_read_io_error",
+                        };
+                    },
+                    .eof, .truncated => {
                         const ack_expired = watchdog.disarm();
                         const timed_out = ack_expired or watchdog.didTimeout();
                         const shut = if (timed_out) blk: {
@@ -1372,23 +1624,50 @@ pub fn SbppDriver(comptime Action: type) type {
                             break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
                         } else drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
                         if (digests.len > 0) allocator.free(digests);
+                        if (timed_out or shut.timed_out) {
+                            return .{
+                                .status = .timeout,
+                                .steps_executed = idx,
+                                .failed_step_index = idx,
+                                .ack_received = false,
+                                .term = shut.term,
+                                .error_detail = "pre_ack_timeout",
+                            };
+                        }
+                        if (shut.wait_failed or shut.drain_io_error) {
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx,
+                                .failed_step_index = idx,
+                                .ack_received = false,
+                                .term = shut.term,
+                                .error_detail = if (shut.wait_failed) "wait_failed" else "shutdown_drain_io_error",
+                            };
+                        }
                         return .{
-                            .status = if (timed_out or shut.timed_out) .timeout else .crash,
+                            .status = .crash,
                             .steps_executed = idx,
                             .failed_step_index = idx,
                             .ack_received = false,
                             .term = shut.term,
-                            .error_detail = if (timed_out or shut.timed_out) "pre_ack_timeout" else "pre_ack_crash",
+                            .error_detail = "pre_ack_crash",
                         };
                     },
                 }
 
                 // 2b. Await STEP_RESULT(step_idx)
-                const res_frame = readFrameAllocDeadline(stdout_file, io, allocator, step_deadline);
+                var res_payload: [step_result_payload_bytes]u8 = undefined;
+                const res_frame = readFixedFrameDeadline(
+                    stdout_file,
+                    io,
+                    .step_result,
+                    step_result_payload_bytes,
+                    &res_payload,
+                    step_deadline,
+                );
                 const res_expired = watchdog.disarm();
                 switch (res_frame) {
-                    .frame => |raw| {
-                        defer allocator.free(raw.payload);
+                    .ok => {
                         if (res_expired or watchdog.didTimeout()) {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             if (digests.len > 0) allocator.free(digests);
@@ -1400,18 +1679,7 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = "step_timeout",
                             };
                         }
-                        if (raw.frame_type != .step_result or raw.payload.len != step_result_payload_bytes) {
-                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
-                            if (digests.len > 0) allocator.free(digests);
-                            return .{
-                                .status = .protocol_error,
-                                .steps_executed = idx + 1,
-                                .failed_step_index = idx,
-                                .ack_received = true,
-                                .error_detail = "expected_step_result",
-                            };
-                        }
-                        const res_idx = std.mem.readInt(u32, raw.payload[0..4], .little);
+                        const res_idx = std.mem.readInt(u32, res_payload[0..4], .little);
                         if (res_idx != step_idx) {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             if (digests.len > 0) allocator.free(digests);
@@ -1423,7 +1691,7 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = "result_step_index_mismatch",
                             };
                         }
-                        const outcome: StepOutcome = switch (raw.payload[4]) {
+                        const outcome: StepOutcome = switch (res_payload[4]) {
                             @backingInt(StepOutcome.ok) => .ok,
                             @backingInt(StepOutcome.expected_err) => .expected_err,
                             @backingInt(StepOutcome.invariant_fail) => .invariant_fail,
@@ -1439,7 +1707,7 @@ pub fn SbppDriver(comptime Action: type) type {
                                 };
                             },
                         };
-                        const digest = std.mem.readInt(u64, raw.payload[5..13], .little);
+                        const digest = std.mem.readInt(u64, res_payload[5..13], .little);
                         if (digests.len > 0) {
                             digests[idx] = .{ .outcome = outcome, .observable_digest = digest };
                         }
@@ -1458,7 +1726,6 @@ pub fn SbppDriver(comptime Action: type) type {
                             };
                         }
                     },
-                    .out_of_memory => return error.OutOfMemory,
                     .timed_out => {
                         killAndReap(&child, &watchdog, &watchdog_stopped, io);
                         if (digests.len > 0) allocator.free(digests);
@@ -1481,20 +1748,63 @@ pub fn SbppDriver(comptime Action: type) type {
                             .error_detail = "malformed_result_frame",
                         };
                     },
-                    .eof, .truncated, .io_error => {
+                    .unexpected_frame_type, .unexpected_payload_len => {
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = .protocol_error,
+                            .steps_executed = idx + 1,
+                            .failed_step_index = idx,
+                            .ack_received = true,
+                            .error_detail = "expected_step_result",
+                        };
+                    },
+                    .io_error => {
+                        const timed_out = res_expired or watchdog.didTimeout();
+                        killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                        if (digests.len > 0) allocator.free(digests);
+                        return .{
+                            .status = if (timed_out) .timeout else .protocol_error,
+                            .steps_executed = idx + 1,
+                            .failed_step_index = idx,
+                            .ack_received = true,
+                            .error_detail = if (timed_out) "step_timeout" else "result_read_io_error",
+                        };
+                    },
+                    .eof, .truncated => {
                         const timed_out = res_expired or watchdog.didTimeout();
                         const shut = if (timed_out) blk: {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             break :blk ShutdownOutcome{ .timed_out = true, .wait_failed = false, .term = null };
                         } else drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
                         if (digests.len > 0) allocator.free(digests);
+                        if (timed_out or shut.timed_out) {
+                            return .{
+                                .status = .timeout,
+                                .steps_executed = idx + 1,
+                                .failed_step_index = idx,
+                                .ack_received = true,
+                                .term = shut.term,
+                                .error_detail = "step_timeout",
+                            };
+                        }
+                        if (shut.wait_failed or shut.drain_io_error) {
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx + 1,
+                                .failed_step_index = idx,
+                                .ack_received = true,
+                                .term = shut.term,
+                                .error_detail = if (shut.wait_failed) "wait_failed" else "shutdown_drain_io_error",
+                            };
+                        }
                         return .{
-                            .status = if (timed_out or shut.timed_out) .timeout else .crash,
+                            .status = .crash,
                             .steps_executed = idx + 1,
                             .failed_step_index = idx,
                             .ack_received = true,
                             .term = shut.term,
-                            .error_detail = if (timed_out or shut.timed_out) "step_timeout" else "step_crash",
+                            .error_detail = "step_crash",
                         };
                     },
                 }
@@ -1519,11 +1829,22 @@ pub fn SbppDriver(comptime Action: type) type {
             if (shut.wait_failed) {
                 if (digests.len > 0) allocator.free(digests);
                 return .{
-                    .status = .crash,
+                    .status = .protocol_error,
                     .steps_executed = steps.len,
                     .failed_step_index = last_step_index,
                     .ack_received = had_steps,
                     .error_detail = "wait_failed",
+                };
+            }
+            if (shut.drain_io_error) {
+                if (digests.len > 0) allocator.free(digests);
+                return .{
+                    .status = .protocol_error,
+                    .steps_executed = steps.len,
+                    .failed_step_index = last_step_index,
+                    .ack_received = had_steps,
+                    .term = shut.term,
+                    .error_detail = "shutdown_drain_io_error",
                 };
             }
             if (shut.term) |t| {
@@ -1615,8 +1936,8 @@ pub fn SbppDriver(comptime Action: type) type {
             cfg: ChildConfig,
         };
 
-        fn singleChildOracle(ctx: SingleChildShrinkCtx, steps: []const Step) ?shrink.FailureSignature {
-            var res = runTrace(ctx.io, ctx.allocator, steps, ctx.cfg, false) catch return null;
+        fn singleChildOracle(ctx: SingleChildShrinkCtx, steps: []const Step) error{OutOfMemory}!?shrink.FailureSignature {
+            var res = try runTrace(ctx.io, ctx.allocator, steps, ctx.cfg, false);
             defer res.deinit(ctx.allocator);
             return res.signature();
         }
@@ -1649,8 +1970,8 @@ pub fn SbppDriver(comptime Action: type) type {
             cand_cfg: ChildConfig,
         };
 
-        fn crossBinaryOracle(ctx: CrossBinaryShrinkCtx, steps: []const Step) ?shrink.FailureSignature {
-            var res = compareChildren(ctx.io, ctx.allocator, steps, ctx.ref_cfg, ctx.cand_cfg) catch return null;
+        fn crossBinaryOracle(ctx: CrossBinaryShrinkCtx, steps: []const Step) error{OutOfMemory}!?shrink.FailureSignature {
+            var res = try compareChildren(ctx.io, ctx.allocator, steps, ctx.ref_cfg, ctx.cand_cfg);
             defer res.deinit(ctx.allocator);
             return res.signature();
         }
@@ -1846,4 +2167,83 @@ test "diff: compareSlices checks shared prefix before reporting length_mismatch"
     try std.testing.expectEqual(@as(?usize, 2), r2.mismatch_index);
     try std.testing.expectEqual(@as(usize, 2), r2.compared_count);
     try std.testing.expectEqual(@as(?u32, null), r2.reference);
+}
+
+test "diff: CrossBinaryResult.signature preserves runner origin on host/protocol errors" {
+    const runner_res: ChildRunResult = .{
+        .status = .protocol_error,
+        .error_detail = "frame_too_large",
+    };
+    const ok_res: ChildRunResult = .{ .status = .passed };
+    const ref_runner: CrossBinaryResult = .{
+        .status = .ref_failed,
+        .ref_result = runner_res,
+        .cand_result = ok_res,
+    };
+    const cand_runner: CrossBinaryResult = .{
+        .status = .cand_failed,
+        .ref_result = ok_res,
+        .cand_result = runner_res,
+    };
+    try std.testing.expectEqual(shrink.FailureOrigin.runner, ref_runner.signature().?.origin);
+    try std.testing.expectEqual(shrink.FailureOrigin.runner, cand_runner.signature().?.origin);
+
+    const crash_res: ChildRunResult = .{
+        .status = .crash,
+        .ack_received = true,
+        .error_detail = "step_crash",
+    };
+    const ref_crash: CrossBinaryResult = .{
+        .status = .ref_failed,
+        .ref_result = crash_res,
+        .cand_result = ok_res,
+    };
+    const cand_crash: CrossBinaryResult = .{
+        .status = .cand_failed,
+        .ref_result = ok_res,
+        .cand_result = crash_res,
+    };
+    try std.testing.expectEqual(shrink.FailureOrigin.model, ref_crash.signature().?.origin);
+    try std.testing.expectEqual(shrink.FailureOrigin.sut, cand_crash.signature().?.origin);
+}
+
+test "diff: readFixedFrameDeadline rejects mismatched header before reading payload" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Write only a 5-byte header claiming an ACK_START frame with a bogus 4096-byte payload
+    // and zero payload bytes following. readFixedFrameDeadline must reject on header alone.
+    {
+        var f = try tmp.dir.createFile(io, "bad_len.bin", .{});
+        defer f.close(io);
+        var hdr: [frame_header_bytes]u8 = undefined;
+        hdr[0] = @backingInt(FrameType.ack_start);
+        std.mem.writeInt(u32, hdr[1..5], 4096, .little);
+        try f.writeStreamingAll(io, &hdr);
+    }
+    {
+        var f = try tmp.dir.openFile(io, "bad_len.bin", .{});
+        defer f.close(io);
+        var out: [ack_start_payload_bytes]u8 = undefined;
+        const st = readFixedFrameDeadline(f, io, .ack_start, ack_start_payload_bytes, &out, computeDeadline(io, 1_000));
+        try std.testing.expectEqual(ReadFixedFrameStatus.unexpected_payload_len, st);
+    }
+
+    // Write only a 5-byte header with wrong frame type (.step_result when .ack_start expected).
+    {
+        var f = try tmp.dir.createFile(io, "bad_type.bin", .{});
+        defer f.close(io);
+        var hdr: [frame_header_bytes]u8 = undefined;
+        hdr[0] = @backingInt(FrameType.step_result);
+        std.mem.writeInt(u32, hdr[1..5], step_result_payload_bytes, .little);
+        try f.writeStreamingAll(io, &hdr);
+    }
+    {
+        var f = try tmp.dir.openFile(io, "bad_type.bin", .{});
+        defer f.close(io);
+        var out: [ack_start_payload_bytes]u8 = undefined;
+        const st = readFixedFrameDeadline(f, io, .ack_start, ack_start_payload_bytes, &out, computeDeadline(io, 1_000));
+        try std.testing.expectEqual(ReadFixedFrameStatus.unexpected_frame_type, st);
+    }
 }

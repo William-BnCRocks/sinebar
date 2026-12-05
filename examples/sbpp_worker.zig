@@ -30,7 +30,20 @@ const WorkerState = struct {
         switch (step.action) {
             .noop => {},
             .arm => |v| {
-                if (v == 42) self.armed = true;
+                if (v == 42) {
+                    if (self.mode == .grandchild_hold_stdout and !self.armed) {
+                        // Spawn a short-lived helper inheriting stdout so killing the
+                        // worker alone does not close the pipe write end. Fail hard if
+                        // helper startup fails so the test cannot pass trivially.
+                        _ = std.process.spawn(self.io, .{
+                            .argv = &.{ self.exe_path, "--mode=silent-sleep" },
+                            .stdin = .ignore,
+                            .stdout = .inherit,
+                            .stderr = .ignore,
+                        }) catch std.process.abort();
+                    }
+                    self.armed = true;
+                }
                 self.acc +%= v;
             },
             .accumulate => |v| {
@@ -47,14 +60,6 @@ const WorkerState = struct {
                             }
                         },
                         .grandchild_hold_stdout => {
-                            // Spawn a short-lived helper inheriting stdout so killing the
-                            // worker alone does not close the pipe write end.
-                            _ = std.process.spawn(self.io, .{
-                                .argv = &.{ self.exe_path, "--mode=silent-sleep" },
-                                .stdin = .ignore,
-                                .stdout = .inherit,
-                                .stderr = .ignore,
-                            }) catch {};
                             while (true) {
                                 self.io.sleep(.fromMilliseconds(500), .awake) catch {};
                             }
