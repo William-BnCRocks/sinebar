@@ -344,6 +344,14 @@ fn callModelOnOom(comptime Model: type, comptime StateT: type, comptime Action: 
 ///   leaked bytes on injected OOM) and valid post-OOM domain state.
 /// - Direct integration with `shrink.shrinkTrace` and `std.testing.fuzz`.
 ///
+/// Execution boundary: `ShadowRunner` executes `Sut` in-process, so Zig safety
+/// panics (`@panic`, `unreachable`, integer overflow, or bounds checks) abort
+/// the test process rather than returning a `RunSummary`. When panic-, signal-,
+/// or hang-safe capture (`FailureKind.crash` / `FailureKind.timeout`) is
+/// required, run the SUT out-of-process through `diff.SbppDriver(Action)`
+/// (`runTrace` / `compareChildren` and `shrinkChildFailure` /
+/// `shrinkCrossBinaryFailure`) over SBPP.
+///
 /// Lifetime contract: optional `Model.checkInvariants`, `Sut.checkInvariants`,
 /// and `Model.mismatchId` hooks must return static string literals (or slices
 /// that outlive `RunSummary` after `Sut.deinit` runs), matching `@errorName`
@@ -382,48 +390,52 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
         pub const FuzzContext = struct {
             allocator: std.mem.Allocator,
             config: ShadowConfig = .{},
+            /// When true, `fuzzTestOne` logs the failing `FailureInfo` and
+            /// formatted failing trace prefix via `std.log.err` before
+            /// returning `error.ShadowVerificationFailed`. Set to `false` in
+            /// negative tests that deliberately catch `error.ShadowVerificationFailed`,
+            /// since Zig's default test runner treats `std.log.err` output as a
+            /// test-run failure.
+            log_failures: bool = true,
+            /// Optional callback invoked on failure before `fuzzTestOne`
+            /// returns `error.ShadowVerificationFailed`. Receives the
+            /// `RunSummary` and the exact failing prefix slice
+            /// (`steps[0..summary.steps_executed]`), which is valid for the
+            /// duration of the callback.
+            on_failure: ?*const fn (
+                ctx: ?*anyopaque,
+                summary: RunSummary,
+                failing_prefix: []const Step,
+            ) void = null,
+            on_failure_ctx: ?*anyopaque = null,
         };
 
-        /// Executes `steps` against a fresh `(Env, Model, Sut)` triple, verifying
-        /// outcome parity, projected-state equality, allocation balance on
-        /// injected OOM, and all `inv_*` predicates after every step.
-        pub fn runTrace(steps: []const Step, config: ShadowConfig) RunSummary {
-            var env_inst = env.Env.init(.{
-                .seed = config.seed,
-                .backing_allocator = config.backing_allocator,
-                .initial_mono_ns = config.initial_mono_ns,
-                .initial_wall_ns = config.initial_wall_ns,
-            });
-
-            var model = initModel(Model, StateT, config.near_limit);
-            const init_clock = env_inst.clock;
-            var sut = initSut(Sut, &env_inst, config.near_limit) catch |err| {
-                return .{
-                    .passed = false,
-                    .steps_executed = 0,
-                    .oom_injections = 0,
-                    .expected_rejections = 0,
-                    .failure = .{
-                        .step_index = 0,
-                        .initial_state_failure = true,
-                        .signature = .{
-                            .failure_kind = .startup_error,
-                            .origin = .sut,
-                            .oom_injected = false,
-                            .error_code = @errorName(err),
-                        },
+        fn startupErrorSummary(err: anyerror) RunSummary {
+            return .{
+                .passed = false,
+                .steps_executed = 0,
+                .oom_injections = 0,
+                .expected_rejections = 0,
+                .failure = .{
+                    .step_index = 0,
+                    .initial_state_failure = true,
+                    .signature = .{
+                        .failure_kind = .startup_error,
+                        .origin = .sut,
+                        .oom_injected = false,
+                        .error_code = @errorName(err),
                     },
-                };
+                },
             };
-            var sut_deinited = false;
-            defer {
-                if (!sut_deinited) {
-                    env_inst.alloc.disarm();
-                    env_inst.alloc.clearOdometer();
-                    deinitSut(Sut, &sut);
-                }
-            }
+        }
 
+        fn checkInitialState(
+            env_inst: *env.Env,
+            init_clock: env.VirtualClock,
+            model: *const StateT,
+            sut: *const Sut,
+            config: ShadowConfig,
+        ) ?RunSummary {
             if (env_inst.clock.mono_ns != init_clock.mono_ns or
                 env_inst.clock.wall_ns != init_clock.wall_ns)
             {
@@ -448,7 +460,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             if (config.check_initial_state) {
                 const init_proj = sut.projectToModel();
-                if (!hash.canonicalEql(init_proj, model)) {
+                if (!hash.canonicalEql(init_proj, model.*)) {
                     return .{
                         .passed = false,
                         .steps_executed = 0,
@@ -461,12 +473,12 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .failure_kind = .state_mismatch,
                                 .origin = .sut,
                                 .oom_injected = false,
-                                .failed_invariant_id = projectionMismatchId(Model, StateT, &model, &init_proj),
+                                .failed_invariant_id = projectionMismatchId(Model, StateT, model, &init_proj),
                             },
                         },
                     };
                 }
-                if (checkModelInvariants(Model, StateT, &model)) |inv_name| {
+                if (checkModelInvariants(Model, StateT, model)) |inv_name| {
                     return .{
                         .passed = false,
                         .steps_executed = 0,
@@ -484,7 +496,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         },
                     };
                 }
-                if (checkSutInvariants(Sut, &sut)) |inv_name| {
+                if (checkSutInvariants(Sut, sut)) |inv_name| {
                     return .{
                         .passed = false,
                         .steps_executed = 0,
@@ -504,279 +516,297 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 }
             }
 
-            var oom_injections: usize = 0;
-            var expected_rejections: usize = 0;
+            return null;
+        }
 
-            for (steps, 0..) |step, idx| {
-                const pre_live_bytes = env_inst.alloc.liveBytes();
-                env_inst.beginStep(step.fault_plan);
-                // Snapshot the planned clock after beginStep and before the SUT
-                // runs; any SUT-side clock mutation is a SUT-origin violation.
-                const step_clock = env_inst.clock;
-                const sut_err = callSutStep(Sut, Action, &sut, &env_inst, step.action);
-                const clock_mutated = env_inst.clock.mono_ns != step_clock.mono_ns or
-                    env_inst.clock.wall_ns != step_clock.wall_ns;
-                env_inst.clock = step_clock;
-                const odo = env_inst.endStep();
+        fn executeStep(
+            env_inst: *env.Env,
+            model: *StateT,
+            sut: *Sut,
+            step: Step,
+            idx: usize,
+            oom_injections: *usize,
+            expected_rejections: *usize,
+        ) ?RunSummary {
+            const pre_live_bytes = env_inst.alloc.liveBytes();
+            env_inst.beginStep(step.fault_plan);
+            // Snapshot the planned clock after beginStep and before the SUT
+            // runs; any SUT-side clock mutation is a SUT-origin violation.
+            const step_clock = env_inst.clock;
+            const sut_err = callSutStep(Sut, Action, sut, env_inst, step.action);
+            const clock_mutated = env_inst.clock.mono_ns != step_clock.mono_ns or
+                env_inst.clock.wall_ns != step_clock.wall_ns;
+            env_inst.clock = step_clock;
+            const odo = env_inst.endStep();
 
-                if (odo.oom_injected) {
-                    oom_injections += 1;
-                }
+            if (odo.oom_injected) {
+                oom_injections.* += 1;
+            }
 
-                if (clock_mutated) {
+            if (clock_mutated) {
+                return .{
+                    .passed = false,
+                    .steps_executed = idx + 1,
+                    .oom_injections = oom_injections.*,
+                    .expected_rejections = expected_rejections.*,
+                    .failure = .{
+                        .step_index = idx,
+                        .oom_injected = odo.oom_injected,
+                        .signature = .{
+                            .failure_kind = .invariant_violation,
+                            .origin = .sut,
+                            .oom_injected = odo.oom_injected,
+                            .failed_invariant_id = "sut_clock_mutation",
+                            .error_code = sut_err orelse "",
+                        },
+                    },
+                };
+            }
+
+            const is_injected_oom = odo.oom_injected and
+                sut_err != null and
+                std.mem.eql(u8, sut_err.?, "OutOfMemory");
+
+            if (is_injected_oom) {
+                // Check allocation balance independently of projection parity so
+                // partial allocations leaked before an injected OOM fail in
+                // RunSummary and are visible to shrinkOracle.
+                if (env_inst.alloc.liveBytes() > pre_live_bytes) {
                     return .{
                         .passed = false,
                         .steps_executed = idx + 1,
-                        .oom_injections = oom_injections,
-                        .expected_rejections = expected_rejections,
+                        .oom_injections = oom_injections.*,
+                        .expected_rejections = expected_rejections.*,
                         .failure = .{
                             .step_index = idx,
-                            .oom_injected = odo.oom_injected,
+                            .oom_injected = true,
                             .signature = .{
-                                .failure_kind = .invariant_violation,
+                                .failure_kind = .oom_corruption,
                                 .origin = .sut,
-                                .oom_injected = odo.oom_injected,
-                                .failed_invariant_id = "sut_clock_mutation",
-                                .error_code = sut_err orelse "",
+                                .oom_injected = true,
+                                .failed_invariant_id = "oom_allocation_leak",
+                                .error_code = "OutOfMemory",
                             },
                         },
                     };
                 }
 
-                const is_injected_oom = odo.oom_injected and
-                    sut_err != null and
-                    std.mem.eql(u8, sut_err.?, "OutOfMemory");
+                callModelOnOom(Model, StateT, Action, model, step.action);
 
-                if (is_injected_oom) {
-                    // Check allocation balance independently of projection parity so
-                    // partial allocations leaked before an injected OOM fail in
-                    // RunSummary and are visible to shrinkOracle.
-                    if (env_inst.alloc.liveBytes() > pre_live_bytes) {
-                        return .{
-                            .passed = false,
-                            .steps_executed = idx + 1,
-                            .oom_injections = oom_injections,
-                            .expected_rejections = expected_rejections,
-                            .failure = .{
-                                .step_index = idx,
-                                .oom_injected = true,
-                                .signature = .{
-                                    .failure_kind = .oom_corruption,
-                                    .origin = .sut,
-                                    .oom_injected = true,
-                                    .failed_invariant_id = "oom_allocation_leak",
-                                    .error_code = "OutOfMemory",
-                                },
-                            },
-                        };
-                    }
-
-                    callModelOnOom(Model, StateT, Action, &model, step.action);
-
-                    const projected = sut.projectToModel();
-                    if (!hash.canonicalEql(projected, model)) {
-                        return .{
-                            .passed = false,
-                            .steps_executed = idx + 1,
-                            .oom_injections = oom_injections,
-                            .expected_rejections = expected_rejections,
-                            .failure = .{
-                                .step_index = idx,
-                                .oom_injected = true,
-                                .signature = .{
-                                    .failure_kind = .oom_corruption,
-                                    .origin = .sut,
-                                    .oom_injected = true,
-                                    .failed_invariant_id = projectionMismatchId(Model, StateT, &model, &projected),
-                                    .error_code = "OutOfMemory",
-                                },
-                            },
-                        };
-                    }
-                    if (checkModelInvariants(Model, StateT, &model)) |inv_name| {
-                        return .{
-                            .passed = false,
-                            .steps_executed = idx + 1,
-                            .oom_injections = oom_injections,
-                            .expected_rejections = expected_rejections,
-                            .failure = .{
-                                .step_index = idx,
-                                .oom_injected = true,
-                                .signature = .{
-                                    .failure_kind = .oom_corruption,
-                                    .origin = .model,
-                                    .oom_injected = true,
-                                    .failed_invariant_id = inv_name,
-                                    .error_code = "OutOfMemory",
-                                },
-                            },
-                        };
-                    }
-                    if (checkSutInvariants(Sut, &sut)) |inv_name| {
-                        return .{
-                            .passed = false,
-                            .steps_executed = idx + 1,
-                            .oom_injections = oom_injections,
-                            .expected_rejections = expected_rejections,
-                            .failure = .{
-                                .step_index = idx,
-                                .oom_injected = true,
-                                .signature = .{
-                                    .failure_kind = .oom_corruption,
-                                    .origin = .sut,
-                                    .oom_injected = true,
-                                    .failed_invariant_id = inv_name,
-                                    .error_code = "OutOfMemory",
-                                },
-                            },
-                        };
-                    }
-                    continue;
-                }
-
-                var model_faults: env.StepFaultCursor = .{};
-                model_faults.reset(step.fault_plan);
-                const model_err = callModelStep(
-                    Model,
-                    StateT,
-                    Action,
-                    &model,
-                    &step_clock,
-                    &model_faults,
-                    step.action,
-                );
-
-                if (model_err == null and sut_err != null) {
+                const projected = sut.projectToModel();
+                if (!hash.canonicalEql(projected, model.*)) {
                     return .{
                         .passed = false,
                         .steps_executed = idx + 1,
-                        .oom_injections = oom_injections,
-                        .expected_rejections = expected_rejections,
+                        .oom_injections = oom_injections.*,
+                        .expected_rejections = expected_rejections.*,
+                        .failure = .{
+                            .step_index = idx,
+                            .oom_injected = true,
+                            .signature = .{
+                                .failure_kind = .oom_corruption,
+                                .origin = .sut,
+                                .oom_injected = true,
+                                .failed_invariant_id = projectionMismatchId(Model, StateT, model, &projected),
+                                .error_code = "OutOfMemory",
+                            },
+                        },
+                    };
+                }
+                if (checkModelInvariants(Model, StateT, model)) |inv_name| {
+                    return .{
+                        .passed = false,
+                        .steps_executed = idx + 1,
+                        .oom_injections = oom_injections.*,
+                        .expected_rejections = expected_rejections.*,
+                        .failure = .{
+                            .step_index = idx,
+                            .oom_injected = true,
+                            .signature = .{
+                                .failure_kind = .oom_corruption,
+                                .origin = .model,
+                                .oom_injected = true,
+                                .failed_invariant_id = inv_name,
+                                .error_code = "OutOfMemory",
+                            },
+                        },
+                    };
+                }
+                if (checkSutInvariants(Sut, sut)) |inv_name| {
+                    return .{
+                        .passed = false,
+                        .steps_executed = idx + 1,
+                        .oom_injections = oom_injections.*,
+                        .expected_rejections = expected_rejections.*,
+                        .failure = .{
+                            .step_index = idx,
+                            .oom_injected = true,
+                            .signature = .{
+                                .failure_kind = .oom_corruption,
+                                .origin = .sut,
+                                .oom_injected = true,
+                                .failed_invariant_id = inv_name,
+                                .error_code = "OutOfMemory",
+                            },
+                        },
+                    };
+                }
+                return null;
+            }
+
+            var model_faults: env.StepFaultCursor = .{};
+            model_faults.reset(step.fault_plan);
+            const model_err = callModelStep(
+                Model,
+                StateT,
+                Action,
+                model,
+                &step_clock,
+                &model_faults,
+                step.action,
+            );
+
+            if (model_err == null and sut_err != null) {
+                return .{
+                    .passed = false,
+                    .steps_executed = idx + 1,
+                    .oom_injections = oom_injections.*,
+                    .expected_rejections = expected_rejections.*,
+                    .failure = .{
+                        .step_index = idx,
+                        .oom_injected = odo.oom_injected,
+                        .signature = .{
+                            .failure_kind = .unexpected_sut_error,
+                            .origin = .sut,
+                            .oom_injected = odo.oom_injected,
+                            .error_code = sut_err.?,
+                        },
+                    },
+                };
+            }
+            if (model_err != null and sut_err == null) {
+                return .{
+                    .passed = false,
+                    .steps_executed = idx + 1,
+                    .oom_injections = oom_injections.*,
+                    .expected_rejections = expected_rejections.*,
+                    .failure = .{
+                        .step_index = idx,
+                        .oom_injected = odo.oom_injected,
+                        .signature = .{
+                            .failure_kind = .missing_expected_error,
+                            .origin = .sut,
+                            .oom_injected = odo.oom_injected,
+                            .expected_error_code = model_err.?,
+                            .error_code = model_err.?,
+                        },
+                    },
+                };
+            }
+            if (model_err != null and sut_err != null) {
+                if (!std.mem.eql(u8, model_err.?, sut_err.?)) {
+                    return .{
+                        .passed = false,
+                        .steps_executed = idx + 1,
+                        .oom_injections = oom_injections.*,
+                        .expected_rejections = expected_rejections.*,
                         .failure = .{
                             .step_index = idx,
                             .oom_injected = odo.oom_injected,
                             .signature = .{
-                                .failure_kind = .unexpected_sut_error,
+                                .failure_kind = .error_mismatch,
                                 .origin = .sut,
                                 .oom_injected = odo.oom_injected,
                                 .error_code = sut_err.?,
-                            },
-                        },
-                    };
-                }
-                if (model_err != null and sut_err == null) {
-                    return .{
-                        .passed = false,
-                        .steps_executed = idx + 1,
-                        .oom_injections = oom_injections,
-                        .expected_rejections = expected_rejections,
-                        .failure = .{
-                            .step_index = idx,
-                            .oom_injected = odo.oom_injected,
-                            .signature = .{
-                                .failure_kind = .missing_expected_error,
-                                .origin = .sut,
-                                .oom_injected = odo.oom_injected,
                                 .expected_error_code = model_err.?,
-                                .error_code = model_err.?,
                             },
                         },
                     };
                 }
-                if (model_err != null and sut_err != null) {
-                    if (!std.mem.eql(u8, model_err.?, sut_err.?)) {
-                        return .{
-                            .passed = false,
-                            .steps_executed = idx + 1,
-                            .oom_injections = oom_injections,
-                            .expected_rejections = expected_rejections,
-                            .failure = .{
-                                .step_index = idx,
-                                .oom_injected = odo.oom_injected,
-                                .signature = .{
-                                    .failure_kind = .error_mismatch,
-                                    .origin = .sut,
-                                    .oom_injected = odo.oom_injected,
-                                    .error_code = sut_err.?,
-                                    .expected_error_code = model_err.?,
-                                },
-                            },
-                        };
-                    }
-                    expected_rejections += 1;
-                }
-
-                const projected = sut.projectToModel();
-                if (!hash.canonicalEql(projected, model)) {
-                    return .{
-                        .passed = false,
-                        .steps_executed = idx + 1,
-                        .oom_injections = oom_injections,
-                        .expected_rejections = expected_rejections,
-                        .failure = .{
-                            .step_index = idx,
-                            .oom_injected = odo.oom_injected,
-                            .signature = .{
-                                .failure_kind = .state_mismatch,
-                                .origin = .sut,
-                                .oom_injected = odo.oom_injected,
-                                .failed_invariant_id = projectionMismatchId(Model, StateT, &model, &projected),
-                            },
-                        },
-                    };
-                }
-
-                if (checkModelInvariants(Model, StateT, &model)) |inv_name| {
-                    return .{
-                        .passed = false,
-                        .steps_executed = idx + 1,
-                        .oom_injections = oom_injections,
-                        .expected_rejections = expected_rejections,
-                        .failure = .{
-                            .step_index = idx,
-                            .oom_injected = odo.oom_injected,
-                            .signature = .{
-                                .failure_kind = .invariant_violation,
-                                .origin = .model,
-                                .oom_injected = odo.oom_injected,
-                                .failed_invariant_id = inv_name,
-                            },
-                        },
-                    };
-                }
-                if (checkSutInvariants(Sut, &sut)) |inv_name| {
-                    return .{
-                        .passed = false,
-                        .steps_executed = idx + 1,
-                        .oom_injections = oom_injections,
-                        .expected_rejections = expected_rejections,
-                        .failure = .{
-                            .step_index = idx,
-                            .oom_injected = odo.oom_injected,
-                            .signature = .{
-                                .failure_kind = .invariant_violation,
-                                .origin = .sut,
-                                .oom_injected = odo.oom_injected,
-                                .failed_invariant_id = inv_name,
-                            },
-                        },
-                    };
-                }
+                expected_rejections.* += 1;
             }
 
+            const projected = sut.projectToModel();
+            if (!hash.canonicalEql(projected, model.*)) {
+                return .{
+                    .passed = false,
+                    .steps_executed = idx + 1,
+                    .oom_injections = oom_injections.*,
+                    .expected_rejections = expected_rejections.*,
+                    .failure = .{
+                        .step_index = idx,
+                        .oom_injected = odo.oom_injected,
+                        .signature = .{
+                            .failure_kind = .state_mismatch,
+                            .origin = .sut,
+                            .oom_injected = odo.oom_injected,
+                            .failed_invariant_id = projectionMismatchId(Model, StateT, model, &projected),
+                        },
+                    },
+                };
+            }
+
+            if (checkModelInvariants(Model, StateT, model)) |inv_name| {
+                return .{
+                    .passed = false,
+                    .steps_executed = idx + 1,
+                    .oom_injections = oom_injections.*,
+                    .expected_rejections = expected_rejections.*,
+                    .failure = .{
+                        .step_index = idx,
+                        .oom_injected = odo.oom_injected,
+                        .signature = .{
+                            .failure_kind = .invariant_violation,
+                            .origin = .model,
+                            .oom_injected = odo.oom_injected,
+                            .failed_invariant_id = inv_name,
+                        },
+                    },
+                };
+            }
+            if (checkSutInvariants(Sut, sut)) |inv_name| {
+                return .{
+                    .passed = false,
+                    .steps_executed = idx + 1,
+                    .oom_injections = oom_injections.*,
+                    .expected_rejections = expected_rejections.*,
+                    .failure = .{
+                        .step_index = idx,
+                        .oom_injected = odo.oom_injected,
+                        .signature = .{
+                            .failure_kind = .invariant_violation,
+                            .origin = .sut,
+                            .oom_injected = odo.oom_injected,
+                            .failed_invariant_id = inv_name,
+                        },
+                    },
+                };
+            }
+
+            return null;
+        }
+
+        fn finalizeDeinit(
+            env_inst: *env.Env,
+            sut: *Sut,
+            sut_deinited: *bool,
+            steps_executed: usize,
+            oom_injections: usize,
+            expected_rejections: usize,
+        ) RunSummary {
             env_inst.alloc.disarm();
             env_inst.alloc.clearOdometer();
-            deinitSut(Sut, &sut);
-            sut_deinited = true;
+            deinitSut(Sut, sut);
+            sut_deinited.* = true;
 
             if (env_inst.alloc.liveBytes() > 0) {
                 return .{
                     .passed = false,
-                    .steps_executed = steps.len,
+                    .steps_executed = steps_executed,
                     .oom_injections = oom_injections,
                     .expected_rejections = expected_rejections,
                     .failure = .{
-                        .step_index = if (steps.len > 0) steps.len - 1 else 0,
+                        .step_index = if (steps_executed > 0) steps_executed - 1 else 0,
                         .oom_injected = false,
                         .signature = .{
                             .failure_kind = .invariant_violation,
@@ -790,10 +820,91 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             return .{
                 .passed = true,
-                .steps_executed = steps.len,
+                .steps_executed = steps_executed,
                 .oom_injections = oom_injections,
                 .expected_rejections = expected_rejections,
             };
+        }
+
+        fn deinitSutEarly(env_inst: *env.Env, sut: *Sut, sut_deinited: *bool) void {
+            if (!sut_deinited.*) {
+                env_inst.alloc.disarm();
+                env_inst.alloc.clearOdometer();
+                deinitSut(Sut, sut);
+                sut_deinited.* = true;
+            }
+        }
+
+        fn trimGeneratedSteps(
+            allocator: std.mem.Allocator,
+            generated: []Step,
+            keep_len: usize,
+        ) error{OutOfMemory}![]Step {
+            if (keep_len >= generated.len) return generated;
+            if (keep_len == 0) {
+                allocator.free(generated);
+                return &.{};
+            }
+            if (allocator.resize(generated, keep_len)) {
+                return generated[0..keep_len];
+            }
+            return allocator.realloc(generated, keep_len);
+        }
+
+        /// Executes `steps` against a fresh `(Env, Model, Sut)` triple, verifying
+        /// outcome parity, projected-state equality, allocation balance on
+        /// injected OOM, and all `inv_*` predicates after every step.
+        pub fn runTrace(steps: []const Step, config: ShadowConfig) RunSummary {
+            var env_inst = env.Env.init(.{
+                .seed = config.seed,
+                .backing_allocator = config.backing_allocator,
+                .initial_mono_ns = config.initial_mono_ns,
+                .initial_wall_ns = config.initial_wall_ns,
+            });
+
+            var model = initModel(Model, StateT, config.near_limit);
+            const init_clock = env_inst.clock;
+            var sut = initSut(Sut, &env_inst, config.near_limit) catch |err| {
+                return startupErrorSummary(err);
+            };
+            var sut_deinited = false;
+            defer {
+                if (!sut_deinited) {
+                    env_inst.alloc.disarm();
+                    env_inst.alloc.clearOdometer();
+                    deinitSut(Sut, &sut);
+                }
+            }
+
+            if (checkInitialState(&env_inst, init_clock, &model, &sut, config)) |fail_summary| {
+                return fail_summary;
+            }
+
+            var oom_injections: usize = 0;
+            var expected_rejections: usize = 0;
+
+            for (steps, 0..) |step, idx| {
+                if (executeStep(
+                    &env_inst,
+                    &model,
+                    &sut,
+                    step,
+                    idx,
+                    &oom_injections,
+                    &expected_rejections,
+                )) |fail_summary| {
+                    return fail_summary;
+                }
+            }
+
+            return finalizeDeinit(
+                &env_inst,
+                &sut,
+                &sut_deinited,
+                steps.len,
+                oom_injections,
+                expected_rejections,
+            );
         }
 
         /// Oracle adapter suitable for passing directly to `shrink.shrinkTrace`.
@@ -834,7 +945,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             comptime nextStep: fn (ctx: @TypeOf(gen_ctx), prng: *std.Random.SplitMix64, step_idx: usize) Step,
         ) error{OutOfMemory}!SeededRunResult(Action) {
             var prng = std.Random.SplitMix64.init(seed);
-            var generated = try allocator.alloc(Step, step_count);
+            const generated = try allocator.alloc(Step, step_count);
             errdefer allocator.free(generated);
 
             for (0..step_count) |i| {
@@ -843,9 +954,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             const summary = runTrace(generated, config);
             if (!summary.passed and summary.steps_executed < generated.len) {
-                const prefix = try allocator.alloc(Step, summary.steps_executed);
-                @memcpy(prefix, generated[0..summary.steps_executed]);
-                allocator.free(generated);
+                const prefix = try trimGeneratedSteps(allocator, generated, summary.steps_executed);
                 return .{
                     .summary = summary,
                     .steps = prefix,
@@ -855,6 +964,156 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 .summary = summary,
                 .steps = generated,
             };
+        }
+
+        /// Generates a deterministic `SplitMix64`-driven trace of up to
+        /// `step_count` steps, passing the live reference `*const State` into
+        /// `nextStep(gen_ctx, &prng, &model, step_idx)` before each step.
+        ///
+        /// Because `nextStep` observes the evolving model state (including
+        /// after expected rejections and injected OOM rollbacks via `onOom`),
+        /// generators can target valid live handles, keys, or deep
+        /// state-dependent transitions without blind guessing.
+        ///
+        /// Every executed step is recorded in the returned `steps` slice so
+        /// failures can be replayed identically with `runTrace` and minimized
+        /// with `shrinkFailure`. On failure, `steps` is trimmed to the exact
+        /// failing prefix (`0..summary.steps_executed`). When using a bounded
+        /// `config.backing_allocator`, pass an independent trace `allocator` so
+        /// trace storage does not compete with the SUT's memory budget.
+        pub fn runGuided(
+            allocator: std.mem.Allocator,
+            seed: u64,
+            step_count: usize,
+            config: ShadowConfig,
+            gen_ctx: anytype,
+            comptime nextStep: fn (
+                ctx: @TypeOf(gen_ctx),
+                prng: *std.Random.SplitMix64,
+                model_state: *const State,
+                step_idx: usize,
+            ) Step,
+        ) error{OutOfMemory}!SeededRunResult(Action) {
+            var prng = std.Random.SplitMix64.init(seed);
+            const generated = try allocator.alloc(Step, step_count);
+            errdefer allocator.free(generated);
+
+            var env_inst = env.Env.init(.{
+                .seed = config.seed,
+                .backing_allocator = config.backing_allocator,
+                .initial_mono_ns = config.initial_mono_ns,
+                .initial_wall_ns = config.initial_wall_ns,
+            });
+
+            var model = initModel(Model, StateT, config.near_limit);
+            const init_clock = env_inst.clock;
+            var sut = initSut(Sut, &env_inst, config.near_limit) catch |err| {
+                const trimmed = try trimGeneratedSteps(allocator, generated, 0);
+                return .{
+                    .summary = startupErrorSummary(err),
+                    .steps = trimmed,
+                };
+            };
+            var sut_deinited = false;
+            defer {
+                if (!sut_deinited) {
+                    env_inst.alloc.disarm();
+                    env_inst.alloc.clearOdometer();
+                    deinitSut(Sut, &sut);
+                }
+            }
+
+            if (checkInitialState(&env_inst, init_clock, &model, &sut, config)) |fail_summary| {
+                deinitSutEarly(&env_inst, &sut, &sut_deinited);
+                const trimmed = try trimGeneratedSteps(allocator, generated, 0);
+                return .{
+                    .summary = fail_summary,
+                    .steps = trimmed,
+                };
+            }
+
+            var oom_injections: usize = 0;
+            var expected_rejections: usize = 0;
+
+            for (0..step_count) |idx| {
+                const step = nextStep(gen_ctx, &prng, &model, idx);
+                generated[idx] = step;
+                if (executeStep(
+                    &env_inst,
+                    &model,
+                    &sut,
+                    step,
+                    idx,
+                    &oom_injections,
+                    &expected_rejections,
+                )) |fail_summary| {
+                    deinitSutEarly(&env_inst, &sut, &sut_deinited);
+                    const trimmed = try trimGeneratedSteps(allocator, generated, fail_summary.steps_executed);
+                    return .{
+                        .summary = fail_summary,
+                        .steps = trimmed,
+                    };
+                }
+            }
+
+            const summary = finalizeDeinit(
+                &env_inst,
+                &sut,
+                &sut_deinited,
+                step_count,
+                oom_injections,
+                expected_rejections,
+            );
+            return .{
+                .summary = summary,
+                .steps = generated,
+            };
+        }
+
+        /// Formats a human-readable diagnostic report containing the failing
+        /// `FailureInfo` metadata and the formatted failing trace prefix from
+        /// `trace.formatTraceAlloc`.
+        pub fn formatFailureAlloc(
+            allocator: std.mem.Allocator,
+            summary: RunSummary,
+            failing_prefix: []const Step,
+        ) error{OutOfMemory}![]u8 {
+            var list: std.ArrayList(u8) = .empty;
+            errdefer list.deinit(allocator);
+
+            if (summary.failure) |f| {
+                const actual_error = if (f.signature.failure_kind == .missing_expected_error)
+                    ""
+                else
+                    f.signature.error_code;
+                try list.print(
+                    allocator,
+                    "sinebar shadow failure: kind={s} origin={s} step={d} initial={any} oom={any} invariant='{s}' error='{s}' expected_error='{s}' (steps_executed={d})\n",
+                    .{
+                        @tagName(f.signature.failure_kind),
+                        @tagName(f.signature.origin),
+                        f.step_index,
+                        f.initial_state_failure,
+                        f.oom_injected,
+                        f.signature.failed_invariant_id,
+                        actual_error,
+                        f.signature.expected_error_code,
+                        summary.steps_executed,
+                    },
+                );
+            } else {
+                try list.print(
+                    allocator,
+                    "sinebar shadow failure: passed={any} steps_executed={d}\n",
+                    .{ summary.passed, summary.steps_executed },
+                );
+            }
+
+            const formatted_trace = try trace.formatTraceAlloc(Action, allocator, failing_prefix);
+            defer allocator.free(formatted_trace);
+            try list.appendSlice(allocator, formatted_trace);
+
+            return list.toOwnedSlice(allocator);
         }
 
         /// `std.testing.fuzz` byte bridge: decodes arbitrary fuzz bytes via
@@ -887,9 +1146,45 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
         }
 
         /// Direct callback for `std.testing.fuzz(Runner.FuzzContext{ ... }, Runner.fuzzTestOne, .{})`.
+        ///
+        /// On failure, invokes `ctx.on_failure` (if set) and/or logs the
+        /// `FailureInfo` and formatted failing trace prefix via `std.log.err`
+        /// (when `ctx.log_failures` is true) before returning
+        /// `error.ShadowVerificationFailed`.
         pub fn fuzzTestOne(ctx: FuzzContext, smith: *std.testing.Smith) anyerror!void {
-            const summary = try runFuzzSmith(ctx.allocator, smith, ctx.config);
-            if (!summary.passed) return error.ShadowVerificationFailed;
+            const raw_buf = try ctx.allocator.alloc(u8, ctx.config.max_fuzz_bytes);
+            defer ctx.allocator.free(raw_buf);
+            const schema_tag: u32 = @truncate(trace.actionSchemaHash(Action));
+            const raw_len = smith.sliceWithHash(raw_buf, schema_tag);
+
+            const steps_buf = try ctx.allocator.alloc(Step, ctx.config.max_fuzz_steps);
+            defer ctx.allocator.free(steps_buf);
+            const steps = trace.decodeFuzzBytes(Action, raw_buf[0..raw_len], steps_buf);
+
+            const summary = runTrace(steps, ctx.config);
+            if (!summary.passed) {
+                const prefix_len = @min(summary.steps_executed, steps.len);
+                const failing_prefix = steps[0..prefix_len];
+                if (ctx.on_failure) |cb| {
+                    cb(ctx.on_failure_ctx, summary, failing_prefix);
+                }
+                if (ctx.log_failures) {
+                    if (formatFailureAlloc(ctx.allocator, summary, failing_prefix)) |report| {
+                        defer ctx.allocator.free(report);
+                        std.log.err("{s}", .{report});
+                    } else |_| {
+                        if (summary.failure) |f| {
+                            std.log.err(
+                                "sinebar shadow failure: kind={s} origin={s} step={d} (trace formatting skipped: OutOfMemory)",
+                                .{ @tagName(f.signature.failure_kind), @tagName(f.signature.origin), f.step_index },
+                            );
+                        } else {
+                            std.log.err("sinebar shadow failure: steps_executed={d}", .{summary.steps_executed});
+                        }
+                    }
+                }
+                return error.ShadowVerificationFailed;
+            }
         }
     };
 }
@@ -1610,4 +1905,396 @@ test "ShadowRunner detects SUT clock mutations during init and initNearLimit" {
     try std.testing.expectEqual(FailureKind.invariant_violation, near_fail.signature.failure_kind);
     try std.testing.expectEqual(FailureOrigin.sut, near_fail.signature.origin);
     try std.testing.expectEqualStrings("sut_clock_mutation", near_fail.signature.failed_invariant_id);
+}
+
+test "ShadowRunner.runGuided observes live model state across OOMs, trims failing prefixes, and replays under runTrace and shrinkFailure" {
+    const Action = union(enum) {
+        open: u16,
+        use: u16,
+        close: u16,
+    };
+
+    const HandleModel = struct {
+        pub const max_handles = 4;
+        pub const State = struct {
+            live: [max_handles]bool = @splat(false),
+            ids: [max_handles]u16 = @splat(0),
+            uses: u32 = 0,
+            ooms: u32 = 0,
+            rejections: u32 = 0,
+        };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn step(s: *State, action: Action) error{ Full, UnknownHandle }!void {
+            switch (action) {
+                .open => |id| {
+                    for (0..max_handles) |i| {
+                        if (!s.live[i]) {
+                            s.live[i] = true;
+                            s.ids[i] = id;
+                            return;
+                        }
+                    }
+                    s.rejections +|= 1;
+                    return error.Full;
+                },
+                .use => |id| {
+                    for (0..max_handles) |i| {
+                        if (s.live[i] and s.ids[i] == id) {
+                            s.uses +|= 1;
+                            return;
+                        }
+                    }
+                    s.rejections +|= 1;
+                    return error.UnknownHandle;
+                },
+                .close => |id| {
+                    for (0..max_handles) |i| {
+                        if (s.live[i] and s.ids[i] == id) {
+                            s.live[i] = false;
+                            s.ids[i] = 0;
+                            return;
+                        }
+                    }
+                    s.rejections +|= 1;
+                    return error.UnknownHandle;
+                },
+            }
+        }
+
+        pub fn onOom(s: *State, _: Action) void {
+            s.ooms +|= 1;
+        }
+    };
+
+    const BuggyHandleSut = struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        slots: [HandleModel.max_handles]?*u16 = @splat(null),
+        uses: u32 = 0,
+        ooms: u32 = 0,
+        rejections: u32 = 0,
+
+        pub fn init(allocator: std.mem.Allocator) Self {
+            return .{ .allocator = allocator };
+        }
+
+        pub fn deinit(self: *Self) void {
+            for (&self.slots) |*slot| {
+                if (slot.*) |ptr| {
+                    self.allocator.destroy(ptr);
+                    slot.* = null;
+                }
+            }
+        }
+
+        pub fn step(self: *Self, _: *env.Env, action: Action) error{ Full, UnknownHandle, OutOfMemory }!void {
+            switch (action) {
+                .open => |id| {
+                    for (&self.slots) |*slot| {
+                        if (slot.* == null) {
+                            const ptr = self.allocator.create(u16) catch |err| {
+                                self.ooms +|= 1;
+                                return err;
+                            };
+                            ptr.* = id;
+                            slot.* = ptr;
+                            return;
+                        }
+                    }
+                    self.rejections +|= 1;
+                    return error.Full;
+                },
+                .use => |id| {
+                    for (self.slots) |slot| {
+                        if (slot) |ptr| {
+                            if (ptr.* == id) {
+                                // Intentional deep bug: on the 3rd valid use, miscount by +2.
+                                self.uses +|= if (self.uses == 2) 2 else 1;
+                                return;
+                            }
+                        }
+                    }
+                    self.rejections +|= 1;
+                    return error.UnknownHandle;
+                },
+                .close => |id| {
+                    for (&self.slots) |*slot| {
+                        if (slot.*) |ptr| {
+                            if (ptr.* == id) {
+                                self.allocator.destroy(ptr);
+                                slot.* = null;
+                                return;
+                            }
+                        }
+                    }
+                    self.rejections +|= 1;
+                    return error.UnknownHandle;
+                },
+            }
+        }
+
+        pub fn projectToModel(self: *const Self) HandleModel.State {
+            var out: HandleModel.State = .{
+                .uses = self.uses,
+                .ooms = self.ooms,
+                .rejections = self.rejections,
+            };
+            for (0..HandleModel.max_handles) |i| {
+                if (self.slots[i]) |ptr| {
+                    out.live[i] = true;
+                    out.ids[i] = ptr.*;
+                }
+            }
+            return out;
+        }
+    };
+
+    const Runner = ShadowRunner(HandleModel, BuggyHandleSut, Action);
+    const GenCtx = struct {
+        inject_oom_step: usize,
+        observed_oom_in_state: bool = false,
+    };
+
+    const nextGuidedStep = struct {
+        fn call(
+            ctx: *GenCtx,
+            prng: *std.Random.SplitMix64,
+            model_state: *const HandleModel.State,
+            step_idx: usize,
+        ) Runner.Step {
+            if (model_state.ooms > 0) {
+                ctx.observed_oom_in_state = true;
+            }
+            // Pick an existing live handle from the live model state when present.
+            for (0..HandleModel.max_handles) |i| {
+                if (model_state.live[i]) {
+                    return .{ .action = .{ .use = model_state.ids[i] } };
+                }
+            }
+            const id: u16 = @intCast((prng.next() % 1000) + 100);
+            if (step_idx == ctx.inject_oom_step) {
+                return .{
+                    .fault_plan = env.StepFaultPlan.withOom(0),
+                    .action = .{ .open = id },
+                };
+            }
+            return .{ .action = .{ .open = id } };
+        }
+    }.call;
+
+    var gen_ctx: GenCtx = .{ .inject_oom_step = 0 };
+    var guided = try Runner.runGuided(
+        std.testing.allocator,
+        0x1234_5678,
+        16,
+        .{},
+        &gen_ctx,
+        nextGuidedStep,
+    );
+    defer guided.deinit(std.testing.allocator);
+
+    // Step 0: open with OOM (rolled back, ooms becomes 1).
+    // Step 1: observes ooms == 1 and opens a live handle.
+    // Steps 2, 3, 4: uses that exact live handle; step 4 triggers the bug (uses=2 -> +2).
+    try std.testing.expect(gen_ctx.observed_oom_in_state);
+    try std.testing.expect(!guided.summary.passed);
+    try std.testing.expectEqual(@as(usize, 1), guided.summary.oom_injections);
+    try std.testing.expectEqual(@as(usize, 5), guided.summary.steps_executed);
+    try std.testing.expectEqual(@as(usize, 5), guided.steps.len);
+    const orig_sig = guided.summary.signature().?;
+    try std.testing.expectEqual(FailureKind.state_mismatch, orig_sig.failure_kind);
+    try std.testing.expectEqualStrings("uses", orig_sig.failed_invariant_id);
+
+    // Exact replay parity under runTrace.
+    const replay = Runner.runTrace(guided.steps, .{});
+    try std.testing.expect(!replay.passed);
+    try std.testing.expectEqual(guided.summary.steps_executed, replay.steps_executed);
+    try std.testing.expect(orig_sig.eql(replay.signature().?));
+
+    // Shrinks cleanly: drops the initial OOM open step, leaving 1 open + 3 uses = 4 steps.
+    var shrunk = try Runner.shrinkFailure(std.testing.allocator, guided.steps, orig_sig, .{}, .{});
+    defer shrunk.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 4), shrunk.shrunk_len);
+    try std.testing.expect(orig_sig.eql(shrunk.signature));
+}
+
+test "ShadowRunner.runGuided trims steps to 0 on init failure" {
+    const Action = enum(u8) { noop };
+    const Model = struct {
+        pub const State = struct { v: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(_: *State, _: Action) void {}
+    };
+    const FailingInitSut = struct {
+        pub fn init() error{InitBoom}!@This() {
+            return error.InitBoom;
+        }
+        pub fn step(_: *@This(), _: Action) void {}
+        pub fn projectToModel(_: *const @This()) Model.State {
+            return .{};
+        }
+    };
+
+    const Runner = ShadowRunner(Model, FailingInitSut, Action);
+    const nextStep = struct {
+        fn call(_: void, _: *std.Random.SplitMix64, _: *const Model.State, _: usize) Runner.Step {
+            return .{ .action = .noop };
+        }
+    }.call;
+
+    var res = try Runner.runGuided(std.testing.allocator, 1, 8, .{}, {}, nextStep);
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expect(!res.summary.passed);
+    try std.testing.expectEqual(@as(usize, 0), res.steps.len);
+    try std.testing.expectEqual(FailureKind.startup_error, res.summary.signature().?.failure_kind);
+    try std.testing.expectEqualStrings("InitBoom", res.summary.signature().?.error_code);
+}
+
+test "ShadowRunner.fuzzTestOne invokes on_failure with exact failing prefix and formats actionable diagnostics" {
+    const Action = enum(u8) { ok, trigger_bug };
+
+    const Model = struct {
+        pub const State = struct { count: u32 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, action: Action) void {
+            switch (action) {
+                .ok, .trigger_bug => s.count +|= 1,
+            }
+        }
+    };
+
+    const BuggySut = struct {
+        count: u32 = 0,
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), action: Action) void {
+            switch (action) {
+                .ok => self.count +|= 1,
+                .trigger_bug => self.count +|= 2,
+            }
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .count = self.count };
+        }
+    };
+
+    const Runner = ShadowRunner(Model, BuggySut, Action);
+
+    const Capture = struct {
+        called: bool = false,
+        summary: ?RunSummary = null,
+        prefix_len: usize = 0,
+        last_action: ?Action = null,
+        report: ?[]u8 = null,
+
+        fn onFailure(raw_ctx: ?*anyopaque, summary: RunSummary, failing_prefix: []const Runner.Step) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            self.called = true;
+            self.summary = summary;
+            self.prefix_len = failing_prefix.len;
+            if (failing_prefix.len > 0) {
+                self.last_action = failing_prefix[failing_prefix.len - 1].action;
+            }
+            self.report = Runner.formatFailureAlloc(std.testing.allocator, summary, failing_prefix) catch null;
+        }
+    };
+
+    var capture: Capture = .{};
+    defer if (capture.report) |buf| std.testing.allocator.free(buf);
+
+    // Deterministic fuzz bytes that decode at least one `.trigger_bug` step.
+    const fuzz_seed: [64]u8 = @splat(0x01);
+    var smith: std.testing.Smith = .{ .in = &fuzz_seed };
+
+    const err_res = Runner.fuzzTestOne(.{
+        .allocator = std.testing.allocator,
+        .config = .{ .max_fuzz_steps = 8 },
+        .log_failures = false,
+        .on_failure = Capture.onFailure,
+        .on_failure_ctx = &capture,
+    }, &smith);
+
+    try std.testing.expectError(error.ShadowVerificationFailed, err_res);
+    try std.testing.expect(capture.called);
+    const summary = capture.summary.?;
+    try std.testing.expect(!summary.passed);
+    try std.testing.expectEqual(summary.steps_executed, capture.prefix_len);
+    try std.testing.expectEqual(@as(?Action, .trigger_bug), capture.last_action);
+    try std.testing.expectEqual(FailureKind.state_mismatch, summary.signature().?.failure_kind);
+    try std.testing.expectEqualStrings("count", summary.signature().?.failed_invariant_id);
+
+    const report = capture.report.?;
+    try std.testing.expect(std.mem.indexOf(u8, report, "kind=state_mismatch") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "invariant='count'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "SBTR v") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "trigger_bug") != null);
+}
+
+test "ShadowRunner.runGuided trims failing prefix in place under a tight FixedBufferAllocator and formats missing_expected_error accurately" {
+    const Action = enum(u8) { ok, expect_reject };
+
+    const Model = struct {
+        pub const State = struct { v: u32 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, action: Action) error{MustReject}!void {
+            switch (action) {
+                .ok => s.v +|= 1,
+                .expect_reject => return error.MustReject,
+            }
+        }
+    };
+
+    const MissingErrSut = struct {
+        v: u32 = 0,
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), action: Action) void {
+            switch (action) {
+                .ok => self.v +|= 1,
+                // Bug: succeeds instead of returning error.MustReject.
+                .expect_reject => {},
+            }
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .v = self.v };
+        }
+    };
+
+    const Runner = ShadowRunner(Model, MissingErrSut, Action);
+    const nextStep = struct {
+        fn call(_: void, _: *std.Random.SplitMix64, _: *const Model.State, step_idx: usize) Runner.Step {
+            return .{ .action = if (step_idx == 1) .expect_reject else .ok };
+        }
+    }.call;
+
+    // Buffer sized to hold only the initial 4-step slice (no room for a second prefix copy).
+    var buf: [4 * @sizeOf(Runner.Step) + 64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+
+    var guided = try Runner.runGuided(fba.allocator(), 7, 4, .{}, {}, nextStep);
+    defer guided.deinit(fba.allocator());
+
+    try std.testing.expect(!guided.summary.passed);
+    try std.testing.expectEqual(@as(usize, 2), guided.summary.steps_executed);
+    try std.testing.expectEqual(@as(usize, 2), guided.steps.len);
+    const sig = guided.summary.signature().?;
+    try std.testing.expectEqual(FailureKind.missing_expected_error, sig.failure_kind);
+    try std.testing.expectEqualStrings("MustReject", sig.expected_error_code);
+
+    const report = try Runner.formatFailureAlloc(std.testing.allocator, guided.summary, guided.steps);
+    defer std.testing.allocator.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "kind=missing_expected_error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "error='' expected_error='MustReject'") != null);
 }
