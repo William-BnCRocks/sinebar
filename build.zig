@@ -62,6 +62,49 @@ fn optimizeSuffix(mode: std.builtin.Optimize) []const u8 {
     };
 }
 
+fn optSliceEql(a: ?[]const u8, b: ?[]const u8) bool {
+    const sa = a orelse return b == null;
+    const sb = b orelse return false;
+    return std.mem.eql(u8, sa, sb);
+}
+
+fn semverEql(a: std.SemanticVersion, b: std.SemanticVersion) bool {
+    return a.major == b.major and
+        a.minor == b.minor and
+        a.patch == b.patch and
+        optSliceEql(a.pre, b.pre) and
+        optSliceEql(a.build, b.build);
+}
+
+fn semverRangeEql(a: std.SemanticVersion.Range, b: std.SemanticVersion.Range) bool {
+    return semverEql(a.min, b.min) and semverEql(a.max, b.max);
+}
+
+fn osVersionRangeEql(a: std.Target.Os.TaggedVersionRange, b: std.Target.Os.TaggedVersionRange) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .none => true,
+        .semver => |lhs| semverRangeEql(lhs, b.semver),
+        .hurd => |lhs| semverRangeEql(lhs.range, b.hurd.range) and semverEql(lhs.glibc, b.hurd.glibc),
+        .linux => |lhs| semverRangeEql(lhs.range, b.linux.range) and
+            semverEql(lhs.glibc, b.linux.glibc) and
+            lhs.android == b.linux.android,
+        .windows => |lhs| lhs.min == b.windows.min and lhs.max == b.windows.max,
+    };
+}
+
+fn resolvedTargetsEql(a: std.Target, b: std.Target) bool {
+    const same_model = a.cpu.model == b.cpu.model or std.mem.eql(u8, a.cpu.model.name, b.cpu.model.name);
+    return a.cpu.arch == b.cpu.arch and
+        same_model and
+        a.cpu.features.eql(b.cpu.features) and
+        a.os.tag == b.os.tag and
+        osVersionRangeEql(a.os.versionRange(), b.os.versionRange()) and
+        a.abi == b.abi and
+        a.ofmt == b.ofmt and
+        a.dynamic_linker.eql(b.dynamic_linker);
+}
+
 fn checkUniqueImportNames(imports: []const std.Build.Module.Import, source: []const u8) void {
     for (imports, 0..) |imp, i| {
         for (imports[i + 1 ..]) |other| {
@@ -75,18 +118,127 @@ fn checkUniqueImportNames(imports: []const std.Build.Module.Import, source: []co
     }
 }
 
-fn prepareMatrixImports(
+fn validateStaticImports(
     b: *std.Build,
     imports: []const std.Build.Module.Import,
     check_target: bool,
-    expected_target: ?std.Build.ResolvedTarget,
-    expected_optimize: ?std.builtin.Optimize,
+    native_target: ?std.Build.ResolvedTarget,
+) void {
+    checkUniqueImportNames(imports, "imports");
+    if (imports.len == 0) return;
+
+    var visited: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    defer visited.deinit(b.allocator);
+
+    var stack: std.ArrayList(std.Build.Module.Import) = .empty;
+    defer stack.deinit(b.allocator);
+
+    stack.appendSlice(b.allocator, imports) catch @panic("OOM");
+    while (stack.pop()) |imp| {
+        if (std.mem.eql(u8, imp.name, "sinebar_audit_options")) continue;
+        const gop = visited.getOrPut(b.allocator, imp.module) catch @panic("OOM");
+        if (gop.found_existing) continue;
+
+        if (imp.module.optimize != null) {
+            std.debug.panic(
+                "addAuditMatrix: imported module '{s}' pins .optimize; leave .optimize unset or use make_imports so each matrix leg uses its own optimize mode",
+                .{imp.name},
+            );
+        }
+        if (imp.module.resolved_target) |pinned_target| {
+            if (check_target) {
+                std.debug.panic(
+                    "addAuditMatrix: imported module '{s}' pins .target; leave .target unset or use make_imports when cross_targets is non-empty",
+                    .{imp.name},
+                );
+            }
+            if (native_target) |expected| {
+                if (!resolvedTargetsEql(pinned_target.result, expected.result)) {
+                    std.debug.panic(
+                        "addAuditMatrix: imported module '{s}' pins a different .target than the matrix target",
+                        .{imp.name},
+                    );
+                }
+            }
+        }
+
+        var it = imp.module.import_table.iterator();
+        while (it.next()) |entry| {
+            stack.append(b.allocator, .{
+                .name = entry.key_ptr.*,
+                .module = entry.value_ptr.*,
+            }) catch @panic("OOM");
+        }
+    }
+}
+
+fn validateLegImports(
+    b: *std.Build,
+    static_imports: []const std.Build.Module.Import,
+    leg_imports: []const std.Build.Module.Import,
+    expected_target: std.Build.ResolvedTarget,
+    expected_optimize: std.builtin.Optimize,
+) void {
+    checkUniqueImportNames(leg_imports, "make_imports");
+    for (leg_imports) |leg_imp| {
+        for (static_imports) |static_imp| {
+            if (std.mem.eql(u8, leg_imp.name, static_imp.name)) {
+                std.debug.panic(
+                    "addAuditMatrix: duplicate import '{s}' provided by both imports and make_imports",
+                    .{leg_imp.name},
+                );
+            }
+        }
+    }
+    if (leg_imports.len == 0) return;
+
+    var visited: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    defer visited.deinit(b.allocator);
+
+    var stack: std.ArrayList(std.Build.Module.Import) = .empty;
+    defer stack.deinit(b.allocator);
+
+    stack.appendSlice(b.allocator, leg_imports) catch @panic("OOM");
+    while (stack.pop()) |imp| {
+        if (std.mem.eql(u8, imp.name, "sinebar_audit_options")) continue;
+        const gop = visited.getOrPut(b.allocator, imp.module) catch @panic("OOM");
+        if (gop.found_existing) continue;
+
+        if (imp.module.optimize) |pinned| {
+            if (pinned != expected_optimize) {
+                std.debug.panic(
+                    "addAuditMatrix: make_imports returned module '{s}' pinned to .{s} for .{s} leg",
+                    .{ imp.name, @tagName(pinned), @tagName(expected_optimize) },
+                );
+            }
+        }
+        if (imp.module.resolved_target) |pinned_target| {
+            if (!resolvedTargetsEql(pinned_target.result, expected_target.result)) {
+                std.debug.panic(
+                    "addAuditMatrix: make_imports returned module '{s}' pinned to a different target than the matrix leg",
+                    .{imp.name},
+                );
+            }
+        }
+
+        var it = imp.module.import_table.iterator();
+        while (it.next()) |entry| {
+            stack.append(b.allocator, .{
+                .name = entry.key_ptr.*,
+                .module = entry.value_ptr.*,
+            }) catch @panic("OOM");
+        }
+    }
+}
+
+fn prepareLegImports(
+    b: *std.Build,
+    static_imports: []const std.Build.Module.Import,
+    leg_imports: []const std.Build.Module.Import,
     profile_mod: *std.Build.Module,
-    existing_clones: ?*const std.AutoHashMapUnmanaged(*std.Build.Module, *std.Build.Module),
-    out_clones: ?*std.AutoHashMapUnmanaged(*std.Build.Module, *std.Build.Module),
 ) []const std.Build.Module.Import {
-    if (imports.len == 0) return &.{};
-    checkUniqueImportNames(imports, if (expected_optimize != null) "make_imports" else "imports");
+    const total_len = static_imports.len + leg_imports.len;
+    if (total_len == 0) return &.{};
 
     var visited: std.AutoArrayHashMapUnmanaged(*std.Build.Module, void) = .empty;
     defer visited.deinit(b.allocator);
@@ -100,7 +252,8 @@ fn prepareMatrixImports(
     var stack: std.ArrayList(std.Build.Module.Import) = .empty;
     defer stack.deinit(b.allocator);
 
-    stack.appendSlice(b.allocator, imports) catch @panic("OOM");
+    stack.appendSlice(b.allocator, static_imports) catch @panic("OOM");
+    stack.appendSlice(b.allocator, leg_imports) catch @panic("OOM");
     while (stack.pop()) |imp| {
         if (std.mem.eql(u8, imp.name, "sinebar_audit_options")) continue;
 
@@ -111,37 +264,6 @@ fn prepareMatrixImports(
 
         const gop = visited.getOrPut(b.allocator, imp.module) catch @panic("OOM");
         if (gop.found_existing) continue;
-
-        if (imp.module.optimize) |pinned| {
-            if (expected_optimize) |expected| {
-                if (pinned != expected) {
-                    std.debug.panic(
-                        "addAuditMatrix: make_imports returned module '{s}' pinned to .{s} for .{s} leg",
-                        .{ imp.name, @tagName(pinned), @tagName(expected) },
-                    );
-                }
-            } else {
-                std.debug.panic(
-                    "addAuditMatrix: imported module '{s}' pins .optimize; leave .optimize unset or use make_imports so each matrix leg uses its own optimize mode",
-                    .{imp.name},
-                );
-            }
-        }
-        if (imp.module.resolved_target) |pinned_target| {
-            if (expected_target) |expected| {
-                if (!pinned_target.query.eql(expected.query)) {
-                    std.debug.panic(
-                        "addAuditMatrix: make_imports returned module '{s}' pinned to a different target than the matrix leg",
-                        .{imp.name},
-                    );
-                }
-            } else if (check_target) {
-                std.debug.panic(
-                    "addAuditMatrix: imported module '{s}' pins .target; leave .target unset or use make_imports when cross_targets is non-empty",
-                    .{imp.name},
-                );
-            }
-        }
 
         var it = imp.module.import_table.iterator();
         while (it.next()) |entry| {
@@ -169,16 +291,12 @@ fn prepareMatrixImports(
         }
     }
 
-    var local_clones: std.AutoHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty;
-    defer if (out_clones == null) local_clones.deinit(b.allocator);
-    const clones = out_clones orelse &local_clones;
+    var clones: std.AutoHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty;
+    defer clones.deinit(b.allocator);
 
     var np_it = needs_profile.keyIterator();
     while (np_it.next()) |orig_ptr| {
         const orig = orig_ptr.*;
-        if (existing_clones) |shared| {
-            if (shared.contains(orig)) continue;
-        }
         const cloned = b.allocator.create(std.Build.Module) catch @panic("OOM");
         cloned.* = orig.*;
         cloned.cached_graph = .{ .modules = &.{}, .names = &.{} };
@@ -194,9 +312,7 @@ fn prepareMatrixImports(
         while (it.next()) |entry| {
             if (std.mem.eql(u8, entry.key_ptr.*, "sinebar_audit_options")) continue;
             const orig_child = entry.value_ptr.*;
-            const child = (if (existing_clones) |shared| shared.get(orig_child) else null) orelse
-                clones.get(orig_child) orelse
-                orig_child;
+            const child = clones.get(orig_child) orelse orig_child;
             cloned.addImport(entry.key_ptr.*, child);
         }
         if (direct_needs_profile.contains(orig)) {
@@ -204,49 +320,71 @@ fn prepareMatrixImports(
         }
     }
 
-    const result = b.allocator.alloc(std.Build.Module.Import, imports.len) catch @panic("OOM");
-    for (imports, 0..) |imp, i| {
-        if (std.mem.eql(u8, imp.name, "sinebar_audit_options")) {
-            result[i] = .{ .name = imp.name, .module = profile_mod };
-        } else {
-            const resolved = (if (existing_clones) |shared| shared.get(imp.module) else null) orelse
-                clones.get(imp.module) orelse
-                imp.module;
-            result[i] = .{
-                .name = imp.name,
-                .module = resolved,
-            };
-        }
+    const result = b.allocator.alloc(std.Build.Module.Import, total_len) catch @panic("OOM");
+    for (static_imports, 0..) |imp, i| {
+        result[i] = .{
+            .name = imp.name,
+            .module = if (std.mem.eql(u8, imp.name, "sinebar_audit_options"))
+                profile_mod
+            else
+                clones.get(imp.module) orelse imp.module,
+        };
+    }
+    for (leg_imports, 0..) |imp, i| {
+        result[static_imports.len + i] = .{
+            .name = imp.name,
+            .module = if (std.mem.eql(u8, imp.name, "sinebar_audit_options"))
+                profile_mod
+            else
+                clones.get(imp.module) orelse imp.module,
+        };
     }
     return result;
 }
 
-fn combineMatrixImports(
+fn createConfiguredLegModule(
     b: *std.Build,
-    static_imports: []const std.Build.Module.Import,
-    leg_imports: []const std.Build.Module.Import,
-) []const std.Build.Module.Import {
-    if (leg_imports.len == 0) return static_imports;
-    if (static_imports.len == 0) return leg_imports;
+    opts: AuditMatrixOptions,
+    leg_target: std.Build.ResolvedTarget,
+    leg_optimize: std.builtin.Optimize,
+    combined_imports: []const std.Build.Module.Import,
+    profile_mod: *std.Build.Module,
+) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = opts.root_source_file,
+        .target = leg_target,
+        .optimize = leg_optimize,
+        .link_libc = opts.link_libc,
+        .imports = combined_imports,
+    });
+    mod.addImport("sinebar_audit_options", profile_mod);
 
-    for (leg_imports) |leg_imp| {
-        for (static_imports) |static_imp| {
-            if (std.mem.eql(u8, leg_imp.name, static_imp.name)) {
+    if (opts.configure_module) |configure_fn| {
+        configure_fn(b, mod, leg_target, leg_optimize);
+        mod.cached_graph = .{ .modules = &.{}, .names = &.{} };
+
+        for (combined_imports) |imp| {
+            if (mod.import_table.get(imp.name) != imp.module) {
                 std.debug.panic(
-                    "addAuditMatrix: duplicate import '{s}' provided by both imports and make_imports",
-                    .{leg_imp.name},
+                    "addAuditMatrix: configure_module overwrote or removed import '{s}'",
+                    .{imp.name},
+                );
+            }
+        }
+        if (mod.import_table.get("sinebar_audit_options") != profile_mod) {
+            @panic("addAuditMatrix: configure_module overwrote or removed 'sinebar_audit_options'");
+        }
+        if (opts.link_libc) |expected_libc| {
+            if (mod.link_libc != expected_libc) {
+                std.debug.panic(
+                    "addAuditMatrix: configure_module changed link_libc from {} to {any}",
+                    .{ expected_libc, mod.link_libc },
                 );
             }
         }
     }
 
-    const combined = b.allocator.alloc(
-        std.Build.Module.Import,
-        static_imports.len + leg_imports.len,
-    ) catch @panic("OOM");
-    @memcpy(combined[0..static_imports.len], static_imports);
-    @memcpy(combined[static_imports.len..], leg_imports);
-    return combined;
+    return mod;
 }
 
 pub fn addAuditMatrix(
@@ -269,51 +407,54 @@ pub fn addAuditMatrix(
         seen_modes.insert(mode);
     }
 
+    const resolved_cross_targets = b.allocator.alloc(
+        std.Build.ResolvedTarget,
+        opts.cross_targets.len,
+    ) catch @panic("OOM");
+    defer b.allocator.free(resolved_cross_targets);
+    for (opts.cross_targets, 0..) |query, i| {
+        resolved_cross_targets[i] = b.resolveTargetQuery(query);
+        for (resolved_cross_targets[0..i], 0..) |prev, prev_idx| {
+            if (resolvedTargetsEql(prev.result, resolved_cross_targets[i].result)) {
+                std.debug.panic(
+                    "addAuditMatrix: duplicate cross_targets entry at index {d} (matches index {d})",
+                    .{ i, prev_idx },
+                );
+            }
+        }
+    }
+
     const profile_options = b.addOptions();
     profile_options.addOption(AuditProfile, "audit_profile", opts.profile);
     const profile_mod = profile_options.createModule();
 
-    var static_clones: std.AutoHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty;
-    defer static_clones.deinit(b.allocator);
-
-    const static_imports = prepareMatrixImports(
+    validateStaticImports(
         b,
         opts.imports,
         opts.cross_targets.len > 0,
-        null,
-        null,
-        profile_mod,
-        null,
-        &static_clones,
+        if (opts.modes.len > 0) opts.target else null,
     );
 
-    for (opts.modes) |mode| {
-        const leg_imports = if (opts.make_imports) |make_fn|
-            prepareMatrixImports(
-                b,
-                make_fn(b, opts.target, mode),
-                false,
-                opts.target,
-                mode,
-                profile_mod,
-                &static_clones,
-                null,
-            )
-        else
-            &[_]std.Build.Module.Import{};
-        const combined_imports = combineMatrixImports(b, static_imports, leg_imports);
+    const shared_static_imports = if (opts.make_imports == null)
+        prepareLegImports(b, opts.imports, &.{}, profile_mod)
+    else
+        &[_]std.Build.Module.Import{};
 
-        const mod = b.createModule(.{
-            .root_source_file = opts.root_source_file,
-            .target = opts.target,
-            .optimize = mode,
-            .link_libc = opts.link_libc,
-            .imports = combined_imports,
-        });
-        if (opts.configure_module) |configure_fn| {
-            configure_fn(b, mod, opts.target, mode);
-        }
-        mod.addImport("sinebar_audit_options", profile_mod);
+    for (opts.modes) |mode| {
+        const combined_imports = if (opts.make_imports) |make_fn| blk: {
+            const leg_imports = make_fn(b, opts.target, mode);
+            validateLegImports(b, opts.imports, leg_imports, opts.target, mode);
+            break :blk prepareLegImports(b, opts.imports, leg_imports, profile_mod);
+        } else shared_static_imports;
+
+        const mod = createConfiguredLegModule(
+            b,
+            opts,
+            opts.target,
+            mode,
+            combined_imports,
+            profile_mod,
+        );
 
         const tests = b.addTest(.{
             .name = b.fmt("{s}-{s}", .{ opts.name, optimizeSuffix(mode) }),
@@ -324,34 +465,21 @@ pub fn addAuditMatrix(
         parent_step.dependOn(&run_tests.step);
     }
 
-    for (opts.cross_targets, 0..) |query, idx| {
-        const cross_target = b.resolveTargetQuery(query);
-        const leg_imports = if (opts.make_imports) |make_fn|
-            prepareMatrixImports(
-                b,
-                make_fn(b, cross_target, opts.cross_optimize),
-                false,
-                cross_target,
-                opts.cross_optimize,
-                profile_mod,
-                &static_clones,
-                null,
-            )
-        else
-            &[_]std.Build.Module.Import{};
-        const combined_imports = combineMatrixImports(b, static_imports, leg_imports);
+    for (resolved_cross_targets, 0..) |cross_target, idx| {
+        const combined_imports = if (opts.make_imports) |make_fn| blk: {
+            const leg_imports = make_fn(b, cross_target, opts.cross_optimize);
+            validateLegImports(b, opts.imports, leg_imports, cross_target, opts.cross_optimize);
+            break :blk prepareLegImports(b, opts.imports, leg_imports, profile_mod);
+        } else shared_static_imports;
 
-        const cross_mod = b.createModule(.{
-            .root_source_file = opts.root_source_file,
-            .target = cross_target,
-            .optimize = opts.cross_optimize,
-            .link_libc = opts.link_libc,
-            .imports = combined_imports,
-        });
-        if (opts.configure_module) |configure_fn| {
-            configure_fn(b, cross_mod, cross_target, opts.cross_optimize);
-        }
-        cross_mod.addImport("sinebar_audit_options", profile_mod);
+        const cross_mod = createConfiguredLegModule(
+            b,
+            opts,
+            cross_target,
+            opts.cross_optimize,
+            combined_imports,
+            profile_mod,
+        );
 
         const cross_tests = b.addTest(.{
             .name = b.fmt("{s}-cross-{d}", .{ opts.name, idx }),
