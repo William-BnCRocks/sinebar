@@ -392,7 +392,10 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             config: ShadowConfig = .{},
             /// When true, `fuzzTestOne` logs the failing `FailureInfo` and
             /// formatted failing trace prefix via `std.log.err` before
-            /// returning `error.ShadowVerificationFailed`.
+            /// returning `error.ShadowVerificationFailed`. Set to `false` in
+            /// negative tests that deliberately catch `error.ShadowVerificationFailed`,
+            /// since Zig's default test runner treats `std.log.err` output as a
+            /// test-run failure.
             log_failures: bool = true,
             /// Optional callback invoked on failure before `fuzzTestOne`
             /// returns `error.ShadowVerificationFailed`. Receives the
@@ -823,18 +826,29 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             };
         }
 
+        fn deinitSutEarly(env_inst: *env.Env, sut: *Sut, sut_deinited: *bool) void {
+            if (!sut_deinited.*) {
+                env_inst.alloc.disarm();
+                env_inst.alloc.clearOdometer();
+                deinitSut(Sut, sut);
+                sut_deinited.* = true;
+            }
+        }
+
         fn trimGeneratedSteps(
             allocator: std.mem.Allocator,
             generated: []Step,
             keep_len: usize,
         ) error{OutOfMemory}![]Step {
             if (keep_len >= generated.len) return generated;
-            const prefix = try allocator.alloc(Step, keep_len);
-            if (keep_len > 0) {
-                @memcpy(prefix, generated[0..keep_len]);
+            if (keep_len == 0) {
+                allocator.free(generated);
+                return &.{};
             }
-            allocator.free(generated);
-            return prefix;
+            if (allocator.resize(generated, keep_len)) {
+                return generated[0..keep_len];
+            }
+            return allocator.realloc(generated, keep_len);
         }
 
         /// Executes `steps` against a fresh `(Env, Model, Sut)` triple, verifying
@@ -964,7 +978,9 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
         /// Every executed step is recorded in the returned `steps` slice so
         /// failures can be replayed identically with `runTrace` and minimized
         /// with `shrinkFailure`. On failure, `steps` is trimmed to the exact
-        /// failing prefix (`0..summary.steps_executed`).
+        /// failing prefix (`0..summary.steps_executed`). When using a bounded
+        /// `config.backing_allocator`, pass an independent trace `allocator` so
+        /// trace storage does not compete with the SUT's memory budget.
         pub fn runGuided(
             allocator: std.mem.Allocator,
             seed: u64,
@@ -1008,6 +1024,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             }
 
             if (checkInitialState(&env_inst, init_clock, &model, &sut, config)) |fail_summary| {
+                deinitSutEarly(&env_inst, &sut, &sut_deinited);
                 const trimmed = try trimGeneratedSteps(allocator, generated, 0);
                 return .{
                     .summary = fail_summary,
@@ -1030,6 +1047,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     &oom_injections,
                     &expected_rejections,
                 )) |fail_summary| {
+                    deinitSutEarly(&env_inst, &sut, &sut_deinited);
                     const trimmed = try trimGeneratedSteps(allocator, generated, fail_summary.steps_executed);
                     return .{
                         .summary = fail_summary,
@@ -1064,6 +1082,10 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             errdefer list.deinit(allocator);
 
             if (summary.failure) |f| {
+                const actual_error = if (f.signature.failure_kind == .missing_expected_error)
+                    ""
+                else
+                    f.signature.error_code;
                 try list.print(
                     allocator,
                     "sinebar shadow failure: kind={s} origin={s} step={d} initial={any} oom={any} invariant='{s}' error='{s}' expected_error='{s}' (steps_executed={d})\n",
@@ -1074,7 +1096,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         f.initial_state_failure,
                         f.oom_injected,
                         f.signature.failed_invariant_id,
-                        f.signature.error_code,
+                        actual_error,
                         f.signature.expected_error_code,
                         summary.steps_executed,
                     },
@@ -2215,4 +2237,64 @@ test "ShadowRunner.fuzzTestOne invokes on_failure with exact failing prefix and 
     try std.testing.expect(std.mem.indexOf(u8, report, "invariant='count'") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "SBTR v") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "trigger_bug") != null);
+}
+
+test "ShadowRunner.runGuided trims failing prefix in place under a tight FixedBufferAllocator and formats missing_expected_error accurately" {
+    const Action = enum(u8) { ok, expect_reject };
+
+    const Model = struct {
+        pub const State = struct { v: u32 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, action: Action) error{MustReject}!void {
+            switch (action) {
+                .ok => s.v +|= 1,
+                .expect_reject => return error.MustReject,
+            }
+        }
+    };
+
+    const MissingErrSut = struct {
+        v: u32 = 0,
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), action: Action) void {
+            switch (action) {
+                .ok => self.v +|= 1,
+                // Bug: succeeds instead of returning error.MustReject.
+                .expect_reject => {},
+            }
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .v = self.v };
+        }
+    };
+
+    const Runner = ShadowRunner(Model, MissingErrSut, Action);
+    const nextStep = struct {
+        fn call(_: void, _: *std.Random.SplitMix64, _: *const Model.State, step_idx: usize) Runner.Step {
+            return .{ .action = if (step_idx == 1) .expect_reject else .ok };
+        }
+    }.call;
+
+    // Buffer sized to hold only the initial 4-step slice (no room for a second prefix copy).
+    var buf: [4 * @sizeOf(Runner.Step) + 64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+
+    var guided = try Runner.runGuided(fba.allocator(), 7, 4, .{}, {}, nextStep);
+    defer guided.deinit(fba.allocator());
+
+    try std.testing.expect(!guided.summary.passed);
+    try std.testing.expectEqual(@as(usize, 2), guided.summary.steps_executed);
+    try std.testing.expectEqual(@as(usize, 2), guided.steps.len);
+    const sig = guided.summary.signature().?;
+    try std.testing.expectEqual(FailureKind.missing_expected_error, sig.failure_kind);
+    try std.testing.expectEqualStrings("MustReject", sig.expected_error_code);
+
+    const report = try Runner.formatFailureAlloc(std.testing.allocator, guided.summary, guided.steps);
+    defer std.testing.allocator.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "kind=missing_expected_error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "error='' expected_error='MustReject'") != null);
 }
