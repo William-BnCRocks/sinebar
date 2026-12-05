@@ -15,11 +15,16 @@ pub const StepFaultPlan = env.StepFaultPlan;
 pub const StepFaultCursor = env.StepFaultCursor;
 pub const StepOdometer = env.StepOdometer;
 pub const StepFailingAllocator = env.StepFailingAllocator;
+pub const StreamChannel = env.StreamChannel;
 pub const StreamFaultKind = env.StreamFaultKind;
+pub const StreamFaultRule = env.StreamFaultRule;
 pub const StreamOpOutcome = env.StreamOpOutcome;
 pub const DiskFaultKind = env.DiskFaultKind;
 pub const DiskOpOutcome = env.DiskOpOutcome;
 pub const NearLimitConfig = env.NearLimitConfig;
+pub const FaultReader = env.FaultReader;
+pub const FaultWriter = env.FaultWriter;
+pub const SimIo = env.SimIo;
 
 pub const canonicalHash = hash.canonicalHash;
 pub const canonicalEql = hash.canonicalEql;

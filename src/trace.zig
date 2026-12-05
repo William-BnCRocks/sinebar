@@ -625,9 +625,10 @@ fn isKnownEnumTag(comptime E: type, raw: @typeInfo(E).@"enum".tag_type) bool {
 }
 
 fn isValidStepFaultPlanBytes(plan_bytes: [fault_plan_byte_len]u8) bool {
-    if (plan_bytes[30] != 0 or plan_bytes[31] != 0) return false;
+    if (plan_bytes[31] != 0) return false;
     if (!isKnownEnumTag(env.StreamFaultKind, plan_bytes[28])) return false;
     if (!isKnownEnumTag(env.DiskFaultKind, plan_bytes[29])) return false;
+    if (!isKnownEnumTag(env.StreamChannel, plan_bytes[30])) return false;
     return true;
 }
 
@@ -927,11 +928,20 @@ pub fn formatTraceAlloc(
         }
         const sk = step.fault_plan.streamKind();
         if (sk != .none) {
-            try list.print(
-                allocator,
-                " stream_fault={s}@{d}(max={d})",
-                .{ @tagName(sk), step.fault_plan.stream_target_op, step.fault_plan.stream_max_bytes },
-            );
+            const sc = step.fault_plan.streamChannel();
+            if (sc == .any) {
+                try list.print(
+                    allocator,
+                    " stream_fault={s}@{d}(max={d})",
+                    .{ @tagName(sk), step.fault_plan.stream_target_op, step.fault_plan.stream_max_bytes },
+                );
+            } else {
+                try list.print(
+                    allocator,
+                    " stream_fault={s}:{s}@{d}(max={d})",
+                    .{ @tagName(sc), @tagName(sk), step.fault_plan.stream_target_op, step.fault_plan.stream_max_bytes },
+                );
+            }
         }
         const dk = step.fault_plan.diskKind();
         if (dk != .none) {
@@ -1134,7 +1144,7 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
 
     var bad_reserved_0 = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(bad_reserved_0);
-    bad_reserved_0[first_plan_offset + 30] = 0x01;
+    bad_reserved_0[first_plan_offset + 30] = 0x7f;
     try std.testing.expectError(
         error.CorruptTraceRecord,
         decodeTrace(SampleActionV1, std.testing.allocator, bad_reserved_0),
@@ -1311,8 +1321,11 @@ test "encodeStepInto and decodeStep round-trip and reject invalid buffers and re
     extra[encoded.len] = 0xaa;
     try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, extra[0 .. encoded.len + 1]));
 
-    // Invalid reserved fault-plan byte
+    // Invalid reserved fault-plan byte and invalid stream_channel tag
     var bad_plan = buf;
-    bad_plan[30] = 1;
+    bad_plan[31] = 1;
     try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, bad_plan[0..encoded.len]));
+    var bad_ch = buf;
+    bad_ch[30] = 0x7f;
+    try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, bad_ch[0..encoded.len]));
 }
