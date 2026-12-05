@@ -503,6 +503,23 @@ fn isHostRunnableTarget(target: std.Build.ResolvedTarget) bool {
     return target.result.os.tag == builtin.os.tag and target.result.cpu.arch == builtin.cpu.arch;
 }
 
+const ModuleTargetSpec = struct {
+    step_name: []const u8,
+    source_path: []const u8,
+    description: []const u8,
+};
+
+const module_test_specs = [_]ModuleTargetSpec{
+    .{ .step_name = "test-env", .source_path = "src/env.zig", .description = "Run unit tests for src/env.zig" },
+    .{ .step_name = "test-poisons", .source_path = "src/poisons.zig", .description = "Run unit tests for src/poisons.zig" },
+    .{ .step_name = "test-hash", .source_path = "src/hash.zig", .description = "Run unit tests for src/hash.zig" },
+    .{ .step_name = "test-trace", .source_path = "src/trace.zig", .description = "Run unit tests for src/trace.zig" },
+    .{ .step_name = "test-bfs", .source_path = "src/bfs.zig", .description = "Run unit tests for src/bfs.zig" },
+    .{ .step_name = "test-shrink", .source_path = "src/shrink.zig", .description = "Run unit tests for src/shrink.zig" },
+    .{ .step_name = "test-shadow", .source_path = "src/shadow.zig", .description = "Run unit tests for src/shadow.zig" },
+    .{ .step_name = "test-diff", .source_path = "src/diff.zig", .description = "Run unit tests for src/diff.zig" },
+};
+
 fn makeLeaseReplayImports(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -583,6 +600,22 @@ pub fn build(b: *std.Build) void {
         .root_module = unit_test_mod,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
+
+    for (module_test_specs) |spec| {
+        const mod_test_root = b.createModule(.{
+            .root_source_file = b.path(spec.source_path),
+            .target = target,
+            .optimize = optimize,
+        });
+        mod_test_root.addOptions("sinebar_audit_options", default_options);
+        const mod_tests = b.addTest(.{
+            .name = spec.step_name,
+            .root_module = mod_test_root,
+        });
+        const run_mod_tests = b.addRunArtifact(mod_tests);
+        const mod_step = b.step(spec.step_name, spec.description);
+        mod_step.dependOn(&run_mod_tests.step);
+    }
 
     const example_alloc_mod = b.createModule(.{
         .root_source_file = b.path("examples/alloc_store.zig"),
@@ -687,13 +720,105 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_example_shadow_tests.step);
     test_step.dependOn(&run_example_raster_tests.step);
 
+    const fmt_paths = [_]std.Build.LazyPath{
+        b.path("build.zig"),
+        b.path("build.zig.zon"),
+        b.path("src"),
+        b.path("examples"),
+        b.path("tools"),
+    };
+
+    const audit_tool_mod = b.createModule(.{
+        .root_source_file = b.path("tools/audit_tool.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    });
+    const audit_tool_exe = b.addExecutable(.{
+        .name = "sinebar-audit-tool",
+        .root_module = audit_tool_mod,
+    });
+
+    const run_audit_map = b.addRunArtifact(audit_tool_exe);
+    run_audit_map.addArg("map");
+    run_audit_map.addDirectoryArg(b.path("."));
+    const audit_map_step = b.step("audit-map", "Print live file-to-test-target map with non-test and test line counts");
+    audit_map_step.dependOn(&run_audit_map.step);
+
+    const boundaries_fmt = b.addFmt(.{
+        .paths = &fmt_paths,
+        .check = true,
+    });
+    const run_audit_boundaries = b.addRunArtifact(audit_tool_exe);
+    run_audit_boundaries.addArg("boundaries");
+    run_audit_boundaries.addDirectoryArg(b.path("."));
+    const audit_boundaries_step = b.step("audit-boundaries", "Check formatting, zero external dependencies, and pure-module OS/clock boundaries");
+    audit_boundaries_step.dependOn(&boundaries_fmt.step);
+    audit_boundaries_step.dependOn(&run_audit_boundaries.step);
+
+    const consumer_cache_dir = std.Build.LazyPath.cache_root.path(b, "consumer-smoke-cache");
+    const consumer_plain_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "test",
+        "--cache-dir",
+    });
+    consumer_plain_cmd.addDirectoryArg(consumer_cache_dir);
+    consumer_plain_cmd.setCwd(b.path("examples/consumer_smoke"));
+
+    const consumer_audit_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "audit",
+        "-Denable-audit=true",
+        "--cache-dir",
+    });
+    consumer_audit_cmd.addDirectoryArg(consumer_cache_dir);
+    consumer_audit_cmd.setCwd(b.path("examples/consumer_smoke"));
+    consumer_audit_cmd.step.dependOn(&consumer_plain_cmd.step);
+
+    // Prove offline zero-fetch behavior when the lazy Sinebar dependency is
+    // completely unavailable by reusing consumer_smoke's build.zig with an
+    // unreachable lazy URL manifest inside a generated temporary package.
+    const offline_lazy_files = b.addWriteFiles();
+    _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/build.zig"), "build.zig");
+    _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/src/plain_test.zig"), "src/plain_test.zig");
+    _ = offline_lazy_files.add("build.zig.zon",
+        \\.{
+        \\    .name = .sinebar_offline_lazy_smoke,
+        \\    .version = "0.0.1",
+        \\    .fingerprint = 0x3bc1fc2ffc2fbc1,
+        \\    .minimum_zig_version = "0.17.1",
+        \\    .dependencies = .{
+        \\        .sinebar = .{
+        \\            .url = "https://127.0.0.1:1/unavailable-sinebar.tar.gz",
+        \\            .hash = "sinebar-0.1.0-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        \\            .lazy = true,
+        \\        },
+        \\    },
+        \\    .paths = .{""},
+        \\}
+        \\
+    );
+    const offline_lazy_cache_dir = std.Build.LazyPath.cache_root.path(b, "consumer-offline-lazy-cache");
+    const consumer_offline_lazy_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "test",
+        "--cache-dir",
+    });
+    consumer_offline_lazy_cmd.addDirectoryArg(offline_lazy_cache_dir);
+    consumer_offline_lazy_cmd.setCwd(offline_lazy_files.getDirectory());
+    consumer_offline_lazy_cmd.step.dependOn(&offline_lazy_files.step);
+
     const audit_step = b.step("audit", "Run Debug, ReleaseSafe, and ReleaseFast verification matrix");
+    audit_step.dependOn(audit_boundaries_step);
+    audit_step.dependOn(&consumer_audit_cmd.step);
+    audit_step.dependOn(&consumer_offline_lazy_cmd.step);
     addAuditMatrix(b, audit_step, .{
         .name = "sinebar-audit",
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .profile = profile,
-        .fmt_paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("examples") },
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-alloc-store-audit",

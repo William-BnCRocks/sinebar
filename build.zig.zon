@@ -9,6 +9,7 @@
         "build.zig.zon",
         "src",
         "examples",
+        "tools",
         "LICENSE",
         "README.md",
     },
