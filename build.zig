@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const AuditProfile = enum {
     smoke,
@@ -171,6 +172,10 @@ pub fn addAuditMatrix(
     }
 }
 
+fn isHostRunnableTarget(target: std.Build.ResolvedTarget) bool {
+    return target.result.os.tag == builtin.os.tag and target.result.cpu.arch == builtin.cpu.arch;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -225,7 +230,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const lease_replay_options = b.addOptions();
-    lease_replay_options.addOption(bool, "is_native_target", target.query.isNative());
+    lease_replay_options.addOption(bool, "is_native_target", isHostRunnableTarget(target));
     lease_replay_options.addOptionPath("replay_exe_path", lease_replay_exe.getEmittedBin());
     const lease_replay_options_mod = lease_replay_options.createModule();
 
@@ -245,7 +250,7 @@ pub fn build(b: *std.Build) void {
     const run_example_lease_tests = b.addRunArtifact(example_lease_tests);
 
     const shadow_shrink_options = b.addOptions();
-    shadow_shrink_options.addOption(bool, "is_native_target", target.query.isNative());
+    shadow_shrink_options.addOption(bool, "is_native_target", isHostRunnableTarget(target));
     shadow_shrink_options.addOption([]const u8, "zig_exe_path", b.graph.zig_exe);
     shadow_shrink_options.addOptionPath("sinebar_root_path", b.path("src/root.zig"));
     shadow_shrink_options.addOptionPath("fixture_root_path", b.path("examples/shadow_shrink.zig"));
@@ -266,11 +271,43 @@ pub fn build(b: *std.Build) void {
     });
     const run_example_shadow_tests = b.addRunArtifact(example_shadow_tests);
 
+    const sbpp_worker_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sbpp_worker.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+    });
+    const sbpp_worker_exe = b.addExecutable(.{
+        .name = "example-sbpp-worker",
+        .root_module = sbpp_worker_mod,
+    });
+
+    const sbpp_worker_options = b.addOptions();
+    sbpp_worker_options.addOption(bool, "is_native_target", isHostRunnableTarget(target));
+    sbpp_worker_options.addOptionPath("worker_exe_path", sbpp_worker_exe.getEmittedBin());
+    const sbpp_worker_options_mod = sbpp_worker_options.createModule();
+
+    const example_raster_mod = b.createModule(.{
+        .root_source_file = b.path("examples/raster_diff.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "sinebar", .module = sinebar_mod },
+            .{ .name = "sbpp_worker_options", .module = sbpp_worker_options_mod },
+        },
+    });
+    const example_raster_tests = b.addTest(.{
+        .name = "example-raster-diff",
+        .root_module = example_raster_mod,
+    });
+    const run_example_raster_tests = b.addRunArtifact(example_raster_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_example_alloc_tests.step);
     test_step.dependOn(&run_example_lease_tests.step);
     test_step.dependOn(&run_example_shadow_tests.step);
+    test_step.dependOn(&run_example_raster_tests.step);
 
     const audit_step = b.step("audit", "Run Debug, ReleaseSafe, and ReleaseFast verification matrix");
     addAuditMatrix(b, audit_step, .{
@@ -317,7 +354,7 @@ pub fn build(b: *std.Build) void {
             .root_module = mode_replay_mod,
         });
         const mode_replay_opts = b.addOptions();
-        mode_replay_opts.addOption(bool, "is_native_target", target.query.isNative());
+        mode_replay_opts.addOption(bool, "is_native_target", isHostRunnableTarget(target));
         mode_replay_opts.addOptionPath("replay_exe_path", mode_replay_exe.getEmittedBin());
 
         const mode_lease_mod = b.createModule(.{
@@ -337,5 +374,37 @@ pub fn build(b: *std.Build) void {
         });
         const run_mode_lease_tests = b.addRunArtifact(mode_lease_tests);
         audit_step.dependOn(&run_mode_lease_tests.step);
+
+        const mode_worker_mod = b.createModule(.{
+            .root_source_file = b.path("examples/sbpp_worker.zig"),
+            .target = target,
+            .optimize = entry.mode,
+            .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        });
+        const mode_worker_exe = b.addExecutable(.{
+            .name = b.fmt("example-sbpp-worker-{s}", .{entry.suffix}),
+            .root_module = mode_worker_mod,
+        });
+        const mode_worker_opts = b.addOptions();
+        mode_worker_opts.addOption(bool, "is_native_target", isHostRunnableTarget(target));
+        mode_worker_opts.addOptionPath("worker_exe_path", mode_worker_exe.getEmittedBin());
+
+        const mode_raster_mod = b.createModule(.{
+            .root_source_file = b.path("examples/raster_diff.zig"),
+            .target = target,
+            .optimize = entry.mode,
+            .imports = &.{
+                .{ .name = "sinebar", .module = sinebar_mod },
+                .{ .name = "sbpp_worker_options", .module = mode_worker_opts.createModule() },
+            },
+        });
+        mode_raster_mod.addOptions("sinebar_audit_options", default_options);
+
+        const mode_raster_tests = b.addTest(.{
+            .name = b.fmt("example-raster-diff-audit-{s}", .{entry.suffix}),
+            .root_module = mode_raster_mod,
+        });
+        const run_mode_raster_tests = b.addRunArtifact(mode_raster_tests);
+        audit_step.dependOn(&run_mode_raster_tests.step);
     }
 }
