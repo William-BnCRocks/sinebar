@@ -41,11 +41,13 @@ pub const FailureSignature = struct {
     failed_invariant_id: []const u8 = "",
     error_code: []const u8 = "",
     expected_error_code: []const u8 = "",
+    exit_code: ?u32 = null,
 
     pub fn eql(a: FailureSignature, b: FailureSignature) bool {
         return a.failure_kind == b.failure_kind and
             a.origin == b.origin and
             a.oom_injected == b.oom_injected and
+            a.exit_code == b.exit_code and
             std.mem.eql(u8, a.failed_invariant_id, b.failed_invariant_id) and
             std.mem.eql(u8, a.error_code, b.error_code) and
             std.mem.eql(u8, a.expected_error_code, b.expected_error_code);
@@ -76,6 +78,7 @@ pub const FailureSignature = struct {
             .failed_invariant_id = inv,
             .error_code = err_code,
             .expected_error_code = exp_code,
+            .exit_code = self.exit_code,
         };
     }
 
