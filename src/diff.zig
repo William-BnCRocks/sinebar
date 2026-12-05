@@ -1718,20 +1718,13 @@ pub fn SbppDriver(comptime Action: type) type {
             if (exec_failed or exec_timed_out) {
                 closeIfOpen(&stdin_pipe[1]);
                 closeIfOpen(&stdout_pipe[0]);
-                if (exec_timed_out) {
-                    _ = linux.kill(-pid, std.posix.SIG.KILL);
-                    _ = linux.kill(pid, std.posix.SIG.KILL);
-                }
+                _ = linux.kill(-pid, std.posix.SIG.KILL);
+                _ = linux.kill(pid, std.posix.SIG.KILL);
                 var status: i32 = 0;
-                const reap_deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(1000));
                 while (true) {
-                    const rc = linux.waitpid(pid, &status, std.posix.W.NOHANG);
+                    const rc = linux.waitpid(pid, &status, 0);
                     switch (linux.errno(rc)) {
-                        .SUCCESS => {
-                            if (rc > 0) break;
-                            if (remainingDeadlineNs(io, reap_deadline) <= 0) break;
-                            io.sleep(.fromMilliseconds(1), .awake) catch {};
-                        },
+                        .SUCCESS => break,
                         .INTR => continue,
                         else => break,
                     }
@@ -1767,7 +1760,7 @@ pub fn SbppDriver(comptime Action: type) type {
                     .error_detail = "spawn_failed",
                 };
             }
-            const launch_deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(@intCast(cfg.startup_timeout_ms)));
+            const launch_deadline = computeDeadline(io, cfg.startup_timeout_ms);
             var child = if (builtin.os.tag == .linux)
                 spawnLinuxWorker(io, allocator, cfg.argv, launch_deadline) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -1884,8 +1877,8 @@ pub fn SbppDriver(comptime Action: type) type {
                     .error_detail = "startup_timeout",
                 };
             }
-            const hello_rem_ms: u64 = @intCast(@max(@divTrunc(hello_rem_ns + 999_999, 1_000_000), 1));
-            const startup_deadline = watchdog.arm(hello_rem_ms);
+            const startup_deadline = launch_deadline;
+            watchdog.armAt(startup_deadline, cfg.startup_timeout_ms == 0);
             var hello_payload: [hello_payload_bytes]u8 = undefined;
             const hello_res = readFixedFrameDeadline(
                 stdout_file,
@@ -2988,4 +2981,21 @@ test "diff: Linux failed bare-name launch reaps child and closes pipes" {
     try std.testing.expect(std.os.linux.errno(wrc) == .CHILD or wrc == 0);
     const fds_after = try countOpenFds(io);
     try std.testing.expectEqual(fds_before, fds_after);
+}
+
+test "diff: runTrace handles std.math.maxInt(u64) startup_timeout_ms without overflow" {
+    const Action = union(enum) { noop: void };
+    const Driver = SbppDriver(Action);
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const cfg: ChildConfig = .{
+        .argv = &.{"sinebar_nonexistent_max_timeout_binary_xyz"},
+        .startup_timeout_ms = std.math.maxInt(u64),
+        .step_timeout_ms = std.math.maxInt(u64),
+    };
+    var res = try Driver.runTrace(io, allocator, &.{}, cfg, false);
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(RunStatus.startup_error, res.status);
+    try std.testing.expectEqualStrings("spawn_failed", res.error_detail);
 }
