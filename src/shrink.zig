@@ -107,7 +107,9 @@ pub const ShrinkConfig = struct {
     shrink_enum_tags: bool = false,
     /// Upper bound on array elements visited per array field during payload shrinking.
     max_array_shrink_elems: usize = 16,
-    /// Upper bound on binary-search iterations per scalar field during payload shrinking.
+    /// Upper bound on binary-search iterations per scalar field per
+    /// simplification pass; outer fixpoint rounds may revisit surviving fields
+    /// until convergence or `max_evals` is exhausted.
     max_scalar_shrink_steps: usize = 64,
 };
 
@@ -804,6 +806,8 @@ pub fn shrinkTrace(
     // Iterate step-removal and simplification passes until a full round accepts
     // no further simplifications (fixpoint) or the evaluation budget is hit.
     while (!session.hit_eval_budget) {
+        const len_before_round = best.items.len;
+
         // Pass 1: Binary prefix truncation heuristic.
         if (best.items.len > 0 and !session.hit_eval_budget) {
             if (try session.matches(&.{})) {
@@ -933,9 +937,9 @@ pub fn shrinkTrace(
             }
         }
 
-        // Only loop back to step removal if Pass 4 or Pass 5 accepted a change
-        // that could have rendered another step redundant.
-        if (session.matched_count == matches_before_simplify) break;
+        // Repeat while this round either shortened the trace or accepted a
+        // fault-plan/payload simplification that could expose further removals.
+        if (best.items.len == len_before_round and session.matched_count == matches_before_simplify) break;
     }
 
     const owned = try best.toOwnedSlice(allocator);
@@ -1494,4 +1498,193 @@ test "shrinkTrace compiles and shrinks tagged unions with large array variants" 
         BigUnion{ .opt_variant = .{ .label = null, .arr = @as([4:null]?u8, @splat(null)) } },
         shrunk_tags.steps[0].action,
     );
+}
+
+test "shrinkTrace fixpoint repeats step removal to convergence" {
+    const CharOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(u8)) ?FailureSignature {
+            var buf: [6]u8 = undefined;
+            if (steps.len > buf.len) return null;
+            for (steps, 0..) |step, i| buf[i] = step.action;
+            const word = buf[0..steps.len];
+            if (std.mem.eql(u8, word, "abcdef") or
+                std.mem.eql(u8, word, "abcdf") or
+                std.mem.eql(u8, word, "ab"))
+            {
+                return .{ .failure_kind = .custom, .error_code = "removal_fixpoint" };
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const steps = [_]trace.TraceStep(u8){
+        .{ .action = 'a' },
+        .{ .action = 'b' },
+        .{ .action = 'c' },
+        .{ .action = 'd' },
+        .{ .action = 'e' },
+        .{ .action = 'f' },
+    };
+
+    var shrunk = try shrinkTrace(
+        u8,
+        alloc,
+        &steps,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_payloads = false, .max_evals = 256 },
+        {},
+        CharOracle.eval,
+    );
+    defer shrunk.deinit(alloc);
+
+    try std.testing.expect(!shrunk.hit_eval_budget);
+    try std.testing.expectEqual(@as(usize, 2), shrunk.shrunk_len);
+    try std.testing.expectEqual(@as(u8, 'a'), shrunk.steps[0].action);
+    try std.testing.expectEqual(@as(u8, 'b'), shrunk.steps[1].action);
+}
+
+test "shrinkTrace max_scalar_shrink_steps is per-pass and bounded by max_evals" {
+    const NonZeroOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(u8)) ?FailureSignature {
+            if (steps.len > 0 and steps[0].action != 0) {
+                return .{ .failure_kind = .custom, .error_code = "nonzero" };
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const steps = [_]trace.TraceStep(u8){.{ .action = 255 }};
+
+    // With generous max_evals, per-pass cap of 1 converges to 1 across rounds.
+    var full = try shrinkTrace(
+        u8,
+        alloc,
+        &steps,
+        null,
+        .{ .shrink_fault_plans = false, .max_scalar_shrink_steps = 1, .max_evals = 200 },
+        {},
+        NonZeroOracle.eval,
+    );
+    defer full.deinit(alloc);
+    try std.testing.expect(!full.hit_eval_budget);
+    try std.testing.expectEqual(@as(u8, 1), full.steps[0].action);
+
+    // With tight max_evals, outer rounds stop cleanly once max_evals is reached.
+    var capped = try shrinkTrace(
+        u8,
+        alloc,
+        &steps,
+        null,
+        .{ .shrink_fault_plans = false, .max_scalar_shrink_steps = 1, .max_evals = 10 },
+        {},
+        NonZeroOracle.eval,
+    );
+    defer capped.deinit(alloc);
+    try std.testing.expect(capped.hit_eval_budget);
+    try std.testing.expectEqual(@as(usize, 10), capped.evaluations);
+    try std.testing.expect(capped.steps[0].action > 0 and capped.steps[0].action < 255);
+}
+
+test "shrinkTrace rolls back rejected and budget-exhausted union tag shrinks (aligned and align(1))" {
+    const TagUnion = union(enum) {
+        cheap,
+        mid: u16,
+        expensive: u32,
+    };
+    const UnalignedWrap = struct {
+        pad: u8,
+        u: TagUnion align(1),
+    };
+
+    const AlignedOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(TagUnion)) ?FailureSignature {
+            if (steps.len == 0) return null;
+            return switch (steps[0].action) {
+                .cheap => .{ .failure_kind = .custom, .error_code = "other_sig" },
+                .mid => null,
+                .expensive => |v| if (v >= 100)
+                    .{ .failure_kind = .custom, .error_code = "target_sig" }
+                else
+                    null,
+            };
+        }
+    };
+
+    const UnalignedOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(UnalignedWrap)) ?FailureSignature {
+            if (steps.len == 0) return null;
+            return switch (steps[0].action.u) {
+                .cheap => .{ .failure_kind = .custom, .error_code = "other_sig" },
+                .mid => null,
+                .expensive => |v| if (v >= 100)
+                    .{ .failure_kind = .custom, .error_code = "target_sig" }
+                else
+                    null,
+            };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+
+    // 1. Aligned union: rejects .cheap (other_sig) and .mid (null), preserves .expensive and shrinks payload.
+    const a_steps = [_]trace.TraceStep(TagUnion){.{ .action = .{ .expensive = 123 } }};
+    var a_shrunk = try shrinkTrace(
+        TagUnion,
+        alloc,
+        &a_steps,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_enum_tags = true, .max_evals = 128 },
+        {},
+        AlignedOracle.eval,
+    );
+    defer a_shrunk.deinit(alloc);
+    try std.testing.expectEqual(TagUnion{ .expensive = 100 }, a_shrunk.steps[0].action);
+    try std.testing.expect(a_shrunk.rejected_other_signature >= 1);
+
+    // 2. Aligned union budget exhaustion mid-probe: restores original variant and payload.
+    var a_capped = try shrinkTrace(
+        TagUnion,
+        alloc,
+        &a_steps,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_enum_tags = true, .max_evals = 3 },
+        {},
+        AlignedOracle.eval,
+    );
+    defer a_capped.deinit(alloc);
+    try std.testing.expect(a_capped.hit_eval_budget);
+    try std.testing.expectEqual(TagUnion{ .expensive = 123 }, a_capped.steps[0].action);
+
+    // 3. Unaligned align(1) union: rejects .cheap (other_sig) and .mid (null), preserves .expensive and shrinks payload.
+    const u_steps = [_]trace.TraceStep(UnalignedWrap){.{ .action = .{ .pad = 7, .u = .{ .expensive = 123 } } }};
+    var u_shrunk = try shrinkTrace(
+        UnalignedWrap,
+        alloc,
+        &u_steps,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_enum_tags = true, .max_evals = 128 },
+        {},
+        UnalignedOracle.eval,
+    );
+    defer u_shrunk.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 0), u_shrunk.steps[0].action.pad);
+    try std.testing.expectEqual(TagUnion{ .expensive = 100 }, u_shrunk.steps[0].action.u);
+    try std.testing.expect(u_shrunk.rejected_other_signature >= 1);
+
+    // 4. Unaligned align(1) union budget exhaustion mid-probe (pad = 0 so union tag probe hits budget): restores original.
+    const u_steps_zero_pad = [_]trace.TraceStep(UnalignedWrap){.{ .action = .{ .pad = 0, .u = .{ .expensive = 123 } } }};
+    var u_capped = try shrinkTrace(
+        UnalignedWrap,
+        alloc,
+        &u_steps_zero_pad,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_enum_tags = true, .max_evals = 3 },
+        {},
+        UnalignedOracle.eval,
+    );
+    defer u_capped.deinit(alloc);
+    try std.testing.expect(u_capped.hit_eval_budget);
+    try std.testing.expectEqual(TagUnion{ .expensive = 123 }, u_capped.steps[0].action.u);
 }
