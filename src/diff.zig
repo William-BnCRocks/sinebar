@@ -356,12 +356,51 @@ pub const RunStatus = enum {
     protocol_error,
 };
 
+const exit_code_names: [256][]const u8 = blk: {
+    @setEvalBranchQuota(100_000);
+    var table: [256][]const u8 = undefined;
+    for (0..256) |i| {
+        table[i] = std.fmt.comptimePrint("exit_{d}", .{i});
+    }
+    break :blk table;
+};
+
+const signal_code_names: [128][]const u8 = blk: {
+    @setEvalBranchQuota(50_000);
+    var table: [128][]const u8 = undefined;
+    for (0..128) |i| {
+        table[i] = std.fmt.comptimePrint("sig_{d}", .{i});
+    }
+    break :blk table;
+};
+
+const stopped_code_names: [128][]const u8 = blk: {
+    @setEvalBranchQuota(50_000);
+    var table: [128][]const u8 = undefined;
+    for (0..128) |i| {
+        table[i] = std.fmt.comptimePrint("stopped_{d}", .{i});
+    }
+    break :blk table;
+};
+
 fn crashTermErrorCode(term: ?std.process.Child.Term, fallback: []const u8) []const u8 {
     if (term) |t| {
         return switch (t) {
-            .signal => |sig| @tagName(sig),
-            .stopped => |sig| @tagName(sig),
-            .exited => |code| if (code == 0) fallback else "nonzero_exit",
+            .signal => |sig| blk: {
+                const raw = @backingInt(sig);
+                if (raw >= 0 and raw < signal_code_names.len) {
+                    break :blk signal_code_names[@intCast(raw)];
+                }
+                break :blk "sig_other";
+            },
+            .stopped => |sig| blk: {
+                const raw = @backingInt(sig);
+                if (raw >= 0 and raw < stopped_code_names.len) {
+                    break :blk stopped_code_names[@intCast(raw)];
+                }
+                break :blk "stopped_other";
+            },
+            .exited => |code| if (code == 0) fallback else exit_code_names[code],
             .unknown => "unknown_term",
         };
     }
@@ -503,7 +542,24 @@ const win_pipe = if (builtin.os.tag == .windows) struct {
         lpTotalBytesAvail: ?*std.os.windows.DWORD,
         lpBytesLeftThisMessage: ?*std.os.windows.DWORD,
     ) callconv(.winapi) std.os.windows.BOOL;
+
+    extern "kernel32" fn CreateJobObjectW(
+        lpJobAttributes: ?*anyopaque,
+        lpName: ?[*:0]const u16,
+    ) callconv(.winapi) ?std.os.windows.HANDLE;
+
+    extern "kernel32" fn AssignProcessToJobObject(
+        hJob: std.os.windows.HANDLE,
+        hProcess: std.os.windows.HANDLE,
+    ) callconv(.winapi) std.os.windows.BOOL;
+
+    extern "kernel32" fn TerminateJobObject(
+        hJob: std.os.windows.HANDLE,
+        uExitCode: std.os.windows.UINT,
+    ) callconv(.winapi) std.os.windows.BOOL;
 } else struct {};
+
+const JobHandle = if (builtin.os.tag == .windows) ?std.os.windows.HANDLE else void;
 
 fn computeDeadline(io: std.Io, timeout_ms: u64) std.Io.Timestamp {
     const clamped_ns = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
@@ -526,13 +582,13 @@ fn waitPipeReadableDeadline(
     switch (builtin.os.tag) {
         .windows => {
             while (true) {
+                const rem_ns = remainingDeadlineNs(io, deadline);
+                if (rem_ns <= 0) return .timed_out;
                 var avail: std.os.windows.DWORD = 0;
                 if (win_pipe.PeekNamedPipe(file.handle, null, 0, null, &avail, null) == .FALSE) {
                     return if (std.os.windows.GetLastError() == .BROKEN_PIPE) .eof else .io_error;
                 }
                 if (avail > 0) return .readable;
-                const rem_ns = remainingDeadlineNs(io, deadline);
-                if (rem_ns <= 0) return .timed_out;
                 const sleep_ns: i96 = @min(rem_ns, @as(i96, 2 * std.time.ns_per_ms));
                 io.sleep(.fromNanoseconds(sleep_ns), .awake) catch {};
             }
@@ -773,6 +829,17 @@ fn readFixedFrameDeadline(
     out_payload: *[expected_len]u8,
     deadline: std.Io.Timestamp,
 ) ReadFixedFrameStatus {
+    return readFixedFrameOptDeadline(file, io, expected_type, expected_len, out_payload, deadline);
+}
+
+fn readFixedFrameOptDeadline(
+    file: std.Io.File,
+    io: std.Io,
+    expected_type: FrameType,
+    comptime expected_len: usize,
+    out_payload: *[expected_len]u8,
+    deadline: ?std.Io.Timestamp,
+) ReadFixedFrameStatus {
     var header: [frame_header_bytes]u8 = undefined;
     switch (readExactFileOptDeadline(file, io, &header, deadline)) {
         .ok => {},
@@ -850,13 +917,19 @@ pub fn validateHelloPayload(payload: []const u8, expected_schema_hash: u64) ?[]c
     return null;
 }
 
-fn forceTerminateChildId(child_id: std.process.Child.Id) void {
+fn forceTerminateChildId(child_id: std.process.Child.Id, job: JobHandle) void {
     switch (builtin.os.tag) {
         .windows => {
+            if (job) |j| {
+                _ = win_pipe.TerminateJobObject(j, 1);
+            }
             _ = std.os.windows.ntdll.NtTerminateProcess(child_id, @fromBackingInt(1));
         },
         .wasi => {},
         else => {
+            // Child runs in its own process group (`pgid = child_id`), so
+            // killing `-child_id` terminates both the worker and any descendants.
+            std.posix.kill(-child_id, .KILL) catch {};
             std.posix.kill(child_id, .KILL) catch {};
         },
     }
@@ -871,6 +944,7 @@ fn forceTerminateChildId(child_id: std.process.Child.Id) void {
 const StepWatchdog = struct {
     io: std.Io,
     child_id: std.process.Child.Id,
+    job: JobHandle = if (builtin.os.tag == .windows) null else {},
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     armed: bool = false,
@@ -948,7 +1022,7 @@ const StepWatchdog = struct {
             if (self.immediate_fire) {
                 self.timed_out.store(true, .release);
                 self.armed = false;
-                forceTerminateChildId(self.child_id);
+                forceTerminateChildId(self.child_id, self.job);
                 return;
             }
             const timeout: std.Io.Timeout = .{
@@ -962,7 +1036,7 @@ const StepWatchdog = struct {
                     if (!self.shutdown and self.armed and self.epoch == armed_epoch) {
                         self.timed_out.store(true, .release);
                         self.armed = false;
-                        forceTerminateChildId(self.child_id);
+                        forceTerminateChildId(self.child_id, self.job);
                         return;
                     }
                 },
@@ -1066,6 +1140,7 @@ pub fn SbppDriver(comptime Action: type) type {
             timed_out: bool,
             wait_failed: bool,
             drain_io_error: bool = false,
+            drained_bytes: bool = false,
             term: ?std.process.Child.Term,
         };
 
@@ -1095,17 +1170,20 @@ pub fn SbppDriver(comptime Action: type) type {
                 .{ .unknown = status };
         }
 
-        fn forceKillAndReapChild(child: *std.process.Child, io: std.Io) void {
+        fn forceKillAndReapChild(child: *std.process.Child, job: JobHandle, io: std.Io) void {
             const id = child.id orelse return;
             switch (builtin.os.tag) {
                 .windows => {
+                    if (job) |j| {
+                        _ = win_pipe.TerminateJobObject(j, 1);
+                    }
                     child.kill(io);
                 },
                 .wasi => {
                     child.kill(io);
                 },
                 else => {
-                    forceTerminateChildId(id);
+                    forceTerminateChildId(id, job);
                     var status: if (builtin.link_libc) c_int else i32 = 0;
                     while (true) {
                         const rc = std.posix.system.waitpid(id, &status, 0);
@@ -1128,6 +1206,7 @@ pub fn SbppDriver(comptime Action: type) type {
         /// then hung during teardown).
         fn waitChildDeadline(
             child: *std.process.Child,
+            job: JobHandle,
             io: std.Io,
             deadline: std.Io.Timestamp,
         ) ShutdownOutcome {
@@ -1152,19 +1231,19 @@ pub fn SbppDriver(comptime Action: type) type {
                         switch (status) {
                             .WAIT_0 => {
                                 const term = child.wait(io) catch {
-                                    forceKillAndReapChild(child, io);
+                                    forceKillAndReapChild(child, job, io);
                                     return .{ .timed_out = false, .wait_failed = true, .term = null };
                                 };
                                 return .{ .timed_out = false, .wait_failed = false, .term = term };
                             },
                             .TIMEOUT => {
                                 if (remainingDeadlineNs(io, deadline) <= 0) {
-                                    forceKillAndReapChild(child, io);
+                                    forceKillAndReapChild(child, job, io);
                                     return .{ .timed_out = true, .wait_failed = false, .term = null };
                                 }
                             },
                             else => {
-                                forceKillAndReapChild(child, io);
+                                forceKillAndReapChild(child, job, io);
                                 return .{ .timed_out = false, .wait_failed = true, .term = null };
                             },
                         }
@@ -1172,7 +1251,7 @@ pub fn SbppDriver(comptime Action: type) type {
                 },
                 .wasi => {
                     const term = child.wait(io) catch {
-                        forceKillAndReapChild(child, io);
+                        forceKillAndReapChild(child, job, io);
                         return .{ .timed_out = false, .wait_failed = true, .term = null };
                     };
                     return .{ .timed_out = false, .wait_failed = false, .term = term };
@@ -1195,13 +1274,13 @@ pub fn SbppDriver(comptime Action: type) type {
                             },
                             .INTR => continue,
                             else => {
-                                forceKillAndReapChild(child, io);
+                                forceKillAndReapChild(child, job, io);
                                 return .{ .timed_out = false, .wait_failed = true, .term = null };
                             },
                         }
                         const rem_ns = remainingDeadlineNs(io, deadline);
                         if (rem_ns <= 0) {
-                            forceKillAndReapChild(child, io);
+                            forceKillAndReapChild(child, job, io);
                             return .{ .timed_out = true, .wait_failed = false, .term = null };
                         }
                         const sleep_ns: i96 = @min(rem_ns, @as(i96, 2 * std.time.ns_per_ms));
@@ -1219,10 +1298,12 @@ pub fn SbppDriver(comptime Action: type) type {
             io: std.Io,
             timeout_ms: u64,
         ) ShutdownOutcome {
+            const job = watchdog.job;
             closeStdin(child, io);
             const deadline = watchdog.arm(timeout_ms);
             var drain_timed_out = false;
             var drain_io_error = false;
+            var drained_bytes = false;
             var drain_buf: [64]u8 = undefined;
             while (true) {
                 switch (waitPipeReadableDeadline(stdout_file, io, deadline)) {
@@ -1236,6 +1317,7 @@ pub fn SbppDriver(comptime Action: type) type {
                             },
                         };
                         if (n == 0) break;
+                        drained_bytes = true;
                     },
                     .eof => break,
                     .io_error => {
@@ -1253,12 +1335,19 @@ pub fn SbppDriver(comptime Action: type) type {
             watchdog_stopped.* = true;
 
             if (drain_timed_out or expired or watchdog.didTimeout()) {
-                forceKillAndReapChild(child, io);
-                return .{ .timed_out = true, .wait_failed = false, .drain_io_error = drain_io_error, .term = null };
+                forceKillAndReapChild(child, job, io);
+                return .{
+                    .timed_out = true,
+                    .wait_failed = false,
+                    .drain_io_error = drain_io_error,
+                    .drained_bytes = drained_bytes,
+                    .term = null,
+                };
             }
 
-            var outcome = waitChildDeadline(child, io, deadline);
+            var outcome = waitChildDeadline(child, job, io, deadline);
             outcome.drain_io_error = drain_io_error;
+            outcome.drained_bytes = drained_bytes;
             return outcome;
         }
 
@@ -1273,7 +1362,7 @@ pub fn SbppDriver(comptime Action: type) type {
                 watchdog.stop();
                 watchdog_stopped.* = true;
             }
-            forceKillAndReapChild(child, io);
+            forceKillAndReapChild(child, watchdog.job, io);
         }
 
         /// Executes `steps` against a child process speaking `SBPP` (`sinebar-pipe/1`).
@@ -1281,6 +1370,18 @@ pub fn SbppDriver(comptime Action: type) type {
         /// Classifies `startup_error`, `crash`, `timeout`, `invariant_fail`,
         /// `protocol_error`, and `passed`. When `record_digests` is `true`,
         /// caller must call `result.deinit(allocator)`.
+        fn canLaunchExecutable(io: std.Io, argv: []const []const u8) bool {
+            if (argv.len == 0 or argv[0].len == 0) return false;
+            if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return true;
+            const exe = argv[0];
+            if (std.mem.indexOfScalar(u8, exe, '/') != null) {
+                const stat = std.Io.Dir.cwd().statFile(io, exe, .{}) catch return false;
+                if (stat.kind == .directory) return false;
+                std.Io.Dir.cwd().access(io, exe, .{ .execute = true }) catch return false;
+            }
+            return true;
+        }
+
         pub fn runTrace(
             io: std.Io,
             allocator: std.mem.Allocator,
@@ -1288,11 +1389,18 @@ pub fn SbppDriver(comptime Action: type) type {
             cfg: ChildConfig,
             record_digests: bool,
         ) error{OutOfMemory}!ChildRunResult {
+            if (!canLaunchExecutable(io, cfg.argv)) {
+                return .{
+                    .status = .startup_error,
+                    .error_detail = "spawn_failed",
+                };
+            }
             var child = std.process.spawn(io, .{
                 .argv = cfg.argv,
                 .stdin = .pipe,
                 .stdout = .pipe,
                 .stderr = .ignore,
+                .pgid = if (builtin.os.tag == .windows or builtin.os.tag == .wasi) null else 0,
             }) catch {
                 return .{
                     .status = .startup_error,
@@ -1301,19 +1409,38 @@ pub fn SbppDriver(comptime Action: type) type {
             };
 
             const child_id = child.id orelse {
-                child.kill(io);
+                forceKillAndReapChild(&child, if (builtin.os.tag == .windows) null else {}, io);
                 return .{
                     .status = .startup_error,
                     .error_detail = "missing_child_id",
                 };
             };
 
+            var job: JobHandle = if (builtin.os.tag == .windows) blk: {
+                const h = win_pipe.CreateJobObjectW(null, null);
+                if (h) |jh| {
+                    if (win_pipe.AssignProcessToJobObject(jh, child_id) == .FALSE) {
+                        std.os.windows.CloseHandle(jh);
+                        break :blk null;
+                    }
+                }
+                break :blk h;
+            } else {};
+            defer if (builtin.os.tag == .windows) {
+                if (job) |jh| {
+                    _ = win_pipe.TerminateJobObject(jh, 1);
+                    std.os.windows.CloseHandle(jh);
+                    job = null;
+                }
+            };
+
             var watchdog: StepWatchdog = .{
                 .io = io,
                 .child_id = child_id,
+                .job = job,
             };
             watchdog.start() catch {
-                child.kill(io);
+                forceKillAndReapChild(&child, job, io);
                 return .{
                     .status = .startup_error,
                     .error_detail = "watchdog_spawn_failed",
@@ -1322,7 +1449,7 @@ pub fn SbppDriver(comptime Action: type) type {
             var watchdog_stopped = false;
             defer {
                 if (!watchdog_stopped) watchdog.stop();
-                if (child.id != null) child.kill(io);
+                if (child.id != null) forceKillAndReapChild(&child, job, io);
             }
 
             const stdin_file = child.stdin orelse {
@@ -1644,6 +1771,16 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = if (shut.wait_failed) "wait_failed" else "shutdown_drain_io_error",
                             };
                         }
+                        if (ack_res == .truncated and (if (shut.term) |t| t.success() else false)) {
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx,
+                                .failed_step_index = idx,
+                                .ack_received = false,
+                                .term = shut.term,
+                                .error_detail = "truncated_ack_frame",
+                            };
+                        }
                         return .{
                             .status = .crash,
                             .steps_executed = idx,
@@ -1798,6 +1935,16 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = if (shut.wait_failed) "wait_failed" else "shutdown_drain_io_error",
                             };
                         }
+                        if (res_frame == .truncated and (if (shut.term) |t| t.success() else false)) {
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx + 1,
+                                .failed_step_index = idx,
+                                .ack_received = true,
+                                .term = shut.term,
+                                .error_detail = "truncated_result_frame",
+                            };
+                        }
                         return .{
                             .status = .crash,
                             .steps_executed = idx + 1,
@@ -1859,6 +2006,17 @@ pub fn SbppDriver(comptime Action: type) type {
                         .error_detail = "nonzero_exit_on_shutdown",
                     };
                 }
+            }
+            if (shut.drained_bytes) {
+                if (digests.len > 0) allocator.free(digests);
+                return .{
+                    .status = .protocol_error,
+                    .steps_executed = steps.len,
+                    .failed_step_index = last_step_index,
+                    .ack_received = had_steps,
+                    .term = shut.term,
+                    .error_detail = "unexpected_trailing_stdout",
+                };
             }
 
             return .{
@@ -2226,7 +2384,7 @@ test "diff: readFixedFrameDeadline rejects mismatched header before reading payl
         var f = try tmp.dir.openFile(io, "bad_len.bin", .{});
         defer f.close(io);
         var out: [ack_start_payload_bytes]u8 = undefined;
-        const st = readFixedFrameDeadline(f, io, .ack_start, ack_start_payload_bytes, &out, computeDeadline(io, 1_000));
+        const st = readFixedFrameOptDeadline(f, io, .ack_start, ack_start_payload_bytes, &out, null);
         try std.testing.expectEqual(ReadFixedFrameStatus.unexpected_payload_len, st);
     }
 
@@ -2243,7 +2401,34 @@ test "diff: readFixedFrameDeadline rejects mismatched header before reading payl
         var f = try tmp.dir.openFile(io, "bad_type.bin", .{});
         defer f.close(io);
         var out: [ack_start_payload_bytes]u8 = undefined;
-        const st = readFixedFrameDeadline(f, io, .ack_start, ack_start_payload_bytes, &out, computeDeadline(io, 1_000));
+        const st = readFixedFrameOptDeadline(f, io, .ack_start, ack_start_payload_bytes, &out, null);
         try std.testing.expectEqual(ReadFixedFrameStatus.unexpected_frame_type, st);
     }
+}
+
+test "diff: crashTermErrorCode distinguishes exit codes and handles unnamed signals without panic" {
+    const exit7: ChildRunResult = .{
+        .status = .crash,
+        .ack_received = true,
+        .term = .{ .exited = 7 },
+        .error_detail = "step_crash",
+    };
+    const exit9: ChildRunResult = .{
+        .status = .crash,
+        .ack_received = true,
+        .term = .{ .exited = 9 },
+        .error_detail = "step_crash",
+    };
+    try std.testing.expectEqualStrings("exit_7", exit7.signature().?.error_code);
+    try std.testing.expectEqualStrings("exit_9", exit9.signature().?.error_code);
+    try std.testing.expect(!exit7.signature().?.eql(exit9.signature().?));
+
+    const rt_sig: std.posix.SIG = @fromBackingInt(@intCast(60));
+    const rt_res: ChildRunResult = .{
+        .status = .crash,
+        .ack_received = true,
+        .term = .{ .signal = rt_sig },
+        .error_detail = "step_crash",
+    };
+    try std.testing.expectEqualStrings("sig_60", rt_res.signature().?.error_code);
 }
