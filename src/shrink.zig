@@ -102,9 +102,14 @@ pub const ShrinkConfig = struct {
     /// Simplify action payload scalars, structs, unions, optionals, and arrays
     /// after step removal.
     shrink_payloads: bool = true,
+    /// Opt-in: also try earlier-declared enum tags and tagged-union variants
+    /// (with minimal zero/default payloads) during payload shrinking.
+    shrink_enum_tags: bool = false,
     /// Upper bound on array elements visited per array field during payload shrinking.
     max_array_shrink_elems: usize = 16,
-    /// Upper bound on binary-search iterations per scalar field during payload shrinking.
+    /// Upper bound on binary-search iterations per scalar field per
+    /// simplification pass; outer fixpoint rounds may revisit surviving fields
+    /// until convergence or `max_evals` is exhausted.
     max_scalar_shrink_steps: usize = 64,
 };
 
@@ -125,6 +130,9 @@ pub fn ShrinkResult(comptime Action: type) type {
         original_len: usize,
         shrunk_len: usize,
         evaluations: usize,
+        /// Number of shrink candidates that reproduced a different non-null
+        /// `FailureSignature` and were rejected by the signature lock.
+        rejected_other_signature: usize = 0,
         hit_eval_budget: bool,
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
@@ -154,6 +162,51 @@ fn chunkBound(index: usize, len: usize, n: usize) usize {
     return @intCast((@as(u64, index) * @as(u64, len)) / @as(u64, n));
 }
 
+fn defaultMinimalValue(comptime T: type) ?T {
+    return switch (@typeInfo(T)) {
+        .void => {},
+        .bool => false,
+        .int => 0,
+        .float => 0.0,
+        .optional => @as(T, null),
+        .@"enum" => |e| blk: {
+            if (e.field_names.len == 0) break :blk null;
+            break :blk @field(T, e.field_names[0]);
+        },
+        .array => |arr| blk: {
+            if (arr.len == 0) break :blk .{};
+            const elem = defaultMinimalValue(arr.child) orelse break :blk null;
+            break :blk @as(T, @splat(elem));
+        },
+        .@"struct" => |st| blk: {
+            var out: T = undefined;
+            inline for (st.field_names, st.field_types) |fname, FieldT| {
+                @field(out, fname) = defaultMinimalValue(FieldT) orelse break :blk null;
+            }
+            break :blk out;
+        },
+        .@"union" => |u| blk: {
+            if (u.tag_type == null or u.field_names.len == 0) break :blk null;
+            inline for (u.field_names, u.field_types) |fname, FieldT| {
+                if (defaultMinimalValue(FieldT)) |v| {
+                    break :blk @unionInit(T, fname, v);
+                }
+            }
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+fn floatIsStrictlySimpler(comptime T: type, cand: T, orig: T) bool {
+    if (!std.math.isFinite(orig)) return true;
+    const abs_cand = @abs(cand);
+    const abs_orig = @abs(orig);
+    if (abs_cand < abs_orig) return true;
+    if (abs_cand > abs_orig) return false;
+    return !std.math.signbit(cand) and std.math.signbit(orig);
+}
+
 fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle: anytype) type {
     return struct {
         const Self = @This();
@@ -163,6 +216,8 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
         target: FailureSignature,
         config: ShrinkConfig,
         evaluations: usize = 0,
+        matched_count: usize = 0,
+        rejected_other_signature: usize = 0,
         hit_eval_budget: bool = false,
 
         fn matches(self: *Self, steps: []const Step) anyerror!bool {
@@ -173,7 +228,12 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             self.evaluations += 1;
             const sig_opt = try invokeOracle(Action, self.context, oracle, steps);
             if (sig_opt) |sig| {
-                return sig.eql(self.target);
+                if (sig.eql(self.target)) {
+                    self.matched_count += 1;
+                    return true;
+                }
+                self.rejected_other_signature += 1;
+                return false;
             }
             return false;
         }
@@ -271,7 +331,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             const simple_candidates = [_]T{ 0.0, 1.0, -1.0 };
             for (simple_candidates) |cand| {
                 if (self.hit_eval_budget) break;
-                if (std.math.isFinite(orig) and orig == cand and std.math.signbit(orig) == std.math.signbit(cand)) continue;
+                if (!floatIsStrictlySimpler(T, cand, orig)) continue;
                 ptr.* = cand;
                 if (try self.matches(trace_steps)) return;
             }
@@ -302,7 +362,19 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
         ) anyerror!void {
             if (self.hit_eval_budget) return;
             switch (@typeInfo(FieldT)) {
-                .void, .@"enum" => {},
+                .void => {},
+                .@"enum" => |e| {
+                    if (!self.config.shrink_enum_tags) return;
+                    const orig = Accessor.read(container_ctx);
+                    inline for (e.field_names) |fname| {
+                        if (self.hit_eval_budget) return;
+                        const cand: FieldT = @field(FieldT, fname);
+                        if (cand == orig) return;
+                        Accessor.write(container_ctx, cand);
+                        if (try self.matches(trace_steps)) return;
+                        Accessor.write(container_ctx, orig);
+                    }
+                },
                 .bool => {
                     if (Accessor.read(container_ctx)) {
                         Accessor.write(container_ctx, false);
@@ -368,7 +440,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                     const simple_candidates = [_]FieldT{ 0.0, 1.0, -1.0 };
                     for (simple_candidates) |cand| {
                         if (self.hit_eval_budget) break;
-                        if (std.math.isFinite(orig) and orig == cand and std.math.signbit(orig) == std.math.signbit(cand)) continue;
+                        if (!floatIsStrictlySimpler(FieldT, cand, orig)) continue;
                         Accessor.write(container_ctx, cand);
                         if (try self.matches(trace_steps)) return;
                     }
@@ -445,6 +517,21 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                 },
                 .@"union" => |u| {
                     if (u.tag_type == null) return;
+                    if (self.config.shrink_enum_tags) {
+                        const orig = Accessor.read(container_ctx);
+                        const orig_tag = std.meta.activeTag(orig);
+                        inline for (u.field_names, u.field_types) |fname, SubT| {
+                            if (self.hit_eval_budget) return;
+                            const cand_tag = @field(u.tag_type.?, fname);
+                            if (cand_tag == orig_tag) break;
+                            if (comptime defaultMinimalValue(SubT)) |min_payload| {
+                                Accessor.write(container_ctx, @unionInit(FieldT, fname, min_payload));
+                                if (try self.matches(trace_steps)) break;
+                                Accessor.write(container_ctx, orig);
+                            }
+                        }
+                    }
+                    if (self.hit_eval_budget) return;
                     const current = Accessor.read(container_ctx);
                     switch (current) {
                         inline else => |payload, tag| {
@@ -470,7 +557,19 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
         fn shrinkValueInPlace(self: *Self, comptime T: type, ptr: *T, trace_steps: []Step) anyerror!void {
             if (self.hit_eval_budget) return;
             switch (@typeInfo(T)) {
-                .void, .@"enum" => {},
+                .void => {},
+                .@"enum" => |e| {
+                    if (!self.config.shrink_enum_tags) return;
+                    const orig = ptr.*;
+                    inline for (e.field_names) |fname| {
+                        if (self.hit_eval_budget) return;
+                        const cand: T = @field(T, fname);
+                        if (cand == orig) return;
+                        ptr.* = cand;
+                        if (try self.matches(trace_steps)) return;
+                        ptr.* = orig;
+                    }
+                },
                 .bool => {
                     if (ptr.*) {
                         ptr.* = false;
@@ -540,6 +639,21 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                 },
                 .@"union" => |u| {
                     if (u.tag_type == null) return;
+                    if (self.config.shrink_enum_tags) {
+                        const orig = ptr.*;
+                        const orig_tag = std.meta.activeTag(orig);
+                        inline for (u.field_names, u.field_types) |fname, SubT| {
+                            if (self.hit_eval_budget) return;
+                            const cand_tag = @field(u.tag_type.?, fname);
+                            if (cand_tag == orig_tag) break;
+                            if (comptime defaultMinimalValue(SubT)) |min_payload| {
+                                ptr.* = @unionInit(T, fname, min_payload);
+                                if (try self.matches(trace_steps)) break;
+                                ptr.* = orig;
+                            }
+                        }
+                    }
+                    if (self.hit_eval_budget) return;
                     switch (ptr.*) {
                         inline else => |*payload, tag| {
                             const PayloadT = @TypeOf(payload.*);
@@ -623,12 +737,16 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
 /// Shrinks `original_steps` deterministically while preserving the exact
 /// `FailureSignature` reported by `oracle`.
 ///
-/// Shrinking runs five bounded passes:
+/// Shrinking runs five bounded passes in a fixpoint loop (iterating back to
+/// step removal whenever fault-plan or payload simplification accepts a change,
+/// until no further reductions occur or `config.max_evals` is reached):
 /// 1. Binary prefix truncation heuristic (quickly trims trailing irrelevant steps).
-/// 2. Delta debugging (`ddmin` chunk & complement removal).
+/// 2. Delta debugging (`ddmin`): tries contiguous single-chunk keeps and
+///    contiguous chunk removals before falling through to single-step sweeps.
 /// 3. Fixed-point single-step and adjacent-pair removal sweep.
 /// 4. Step-scoped clock-delta and fault-plan simplification.
-/// 5. Generic comptime action-payload shrinking.
+/// 5. Generic comptime action-payload shrinking (plus opt-in enum/union tag
+///    shrinking when `config.shrink_enum_tags` is enabled).
 ///
 /// `config.max_evals` must be `>= 1` (initial verification consumes 1 evaluation);
 /// passing `0` returns `error.ZeroEvalBudget` without invoking `oracle`.
@@ -685,131 +803,143 @@ pub fn shrinkTrace(
     defer candidate.deinit(allocator);
     try candidate.ensureTotalCapacity(allocator, original_steps.len);
 
-    // Pass 1: Binary prefix truncation heuristic.
-    if (best.items.len > 0 and !session.hit_eval_budget) {
-        if (try session.matches(&.{})) {
-            best.shrinkRetainingCapacity(0);
-        } else if (best.items.len > 1 and !session.hit_eval_budget) {
-            var lo: usize = 0;
-            var hi: usize = best.items.len;
-            while (hi - lo > 1 and !session.hit_eval_budget) {
-                const mid = lo + (hi - lo) / 2;
-                if (try session.matches(best.items[0..mid])) {
-                    hi = mid;
-                } else {
-                    lo = mid;
+    // Iterate step-removal and simplification passes until a full round accepts
+    // no further simplifications (fixpoint) or the evaluation budget is hit.
+    while (!session.hit_eval_budget) {
+        const len_before_round = best.items.len;
+
+        // Pass 1: Binary prefix truncation heuristic.
+        if (best.items.len > 0 and !session.hit_eval_budget) {
+            if (try session.matches(&.{})) {
+                best.shrinkRetainingCapacity(0);
+            } else if (best.items.len > 1 and !session.hit_eval_budget) {
+                var lo: usize = 0;
+                var hi: usize = best.items.len;
+                while (hi - lo > 1 and !session.hit_eval_budget) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (try session.matches(best.items[0..mid])) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
                 }
+                best.shrinkRetainingCapacity(hi);
             }
-            best.shrinkRetainingCapacity(hi);
         }
-    }
 
-    // Pass 2: Delta debugging (ddmin).
-    if (best.items.len > 1 and !session.hit_eval_budget) {
-        var n: usize = 2;
-        while (best.items.len > 1 and !session.hit_eval_budget) {
-            const len = best.items.len;
-            if (n > len) n = len;
-            var reduced = false;
+        // Pass 2: Delta debugging (ddmin).
+        if (best.items.len > 1 and !session.hit_eval_budget) {
+            var n: usize = 2;
+            while (best.items.len > 1 and !session.hit_eval_budget) {
+                const len = best.items.len;
+                if (n > len) n = len;
+                var reduced = false;
 
-            // 2a: Try keeping a single chunk.
-            if (n >= 2) {
+                // 2a: Try keeping a single chunk.
+                if (n >= 2) {
+                    var i: usize = 0;
+                    while (i < n and !session.hit_eval_budget) : (i += 1) {
+                        const start = chunkBound(i, len, n);
+                        const end = chunkBound(i + 1, len, n);
+                        if (end <= start or end - start >= len) continue;
+                        if (try session.matches(best.items[start..end])) {
+                            std.mem.copyForwards(Step, best.items[0 .. end - start], best.items[start..end]);
+                            best.shrinkRetainingCapacity(end - start);
+                            n = 2;
+                            reduced = true;
+                            break;
+                        }
+                    }
+                }
+                if (reduced or session.hit_eval_budget) continue;
+
+                // 2b: Try removing a single chunk (complement).
                 var i: usize = 0;
                 while (i < n and !session.hit_eval_budget) : (i += 1) {
                     const start = chunkBound(i, len, n);
                     const end = chunkBound(i + 1, len, n);
-                    if (end <= start or end - start >= len) continue;
-                    if (try session.matches(best.items[start..end])) {
-                        std.mem.copyForwards(Step, best.items[0 .. end - start], best.items[start..end]);
-                        best.shrinkRetainingCapacity(end - start);
-                        n = 2;
+                    if (end <= start) continue;
+
+                    candidate.clearRetainingCapacity();
+                    candidate.appendSliceAssumeCapacity(best.items[0..start]);
+                    candidate.appendSliceAssumeCapacity(best.items[end..len]);
+
+                    if (try session.matches(candidate.items)) {
+                        std.mem.swap(std.ArrayList(Step), &best, &candidate);
+                        n = @max(n -| 1, 2);
                         reduced = true;
                         break;
                     }
                 }
-            }
-            if (reduced or session.hit_eval_budget) continue;
 
-            // 2b: Try removing a single chunk (complement).
-            var i: usize = 0;
-            while (i < n and !session.hit_eval_budget) : (i += 1) {
-                const start = chunkBound(i, len, n);
-                const end = chunkBound(i + 1, len, n);
-                if (end <= start) continue;
-
-                candidate.clearRetainingCapacity();
-                candidate.appendSliceAssumeCapacity(best.items[0..start]);
-                candidate.appendSliceAssumeCapacity(best.items[end..len]);
-
-                if (try session.matches(candidate.items)) {
-                    std.mem.swap(std.ArrayList(Step), &best, &candidate);
-                    n = @max(n -| 1, 2);
-                    reduced = true;
-                    break;
+                if (!reduced) {
+                    if (n >= len) break;
+                    n = @min(n *| 2, len);
                 }
             }
-
-            if (!reduced) {
-                if (n >= len) break;
-                n = @min(n *| 2, len);
-            }
-        }
-    }
-
-    // Pass 3: Fixed-point single-step and adjacent-pair removal sweep.
-    while (best.items.len > 1 and !session.hit_eval_budget) {
-        var any_removed = false;
-
-        // Single-step removal (back to front).
-        var idx: usize = best.items.len;
-        while (idx > 0 and !session.hit_eval_budget) {
-            idx -= 1;
-            candidate.clearRetainingCapacity();
-            candidate.appendSliceAssumeCapacity(best.items[0..idx]);
-            candidate.appendSliceAssumeCapacity(best.items[idx + 1 .. best.items.len]);
-            if (try session.matches(candidate.items)) {
-                std.mem.swap(std.ArrayList(Step), &best, &candidate);
-                any_removed = true;
-                if (idx > best.items.len) idx = best.items.len;
-            }
         }
 
-        if (any_removed) continue;
+        // Pass 3: Fixed-point single-step and adjacent-pair removal sweep.
+        while (best.items.len > 1 and !session.hit_eval_budget) {
+            var any_removed = false;
 
-        // Adjacent-pair removal (catches matched acquire/release pairs).
-        if (best.items.len >= 3 and !session.hit_eval_budget) {
-            var p: usize = best.items.len - 1;
-            while (p > 0 and !session.hit_eval_budget) {
-                p -= 1;
-                if (p + 2 > best.items.len) continue;
+            // Single-step removal (back to front).
+            var idx: usize = best.items.len;
+            while (idx > 0 and !session.hit_eval_budget) {
+                idx -= 1;
                 candidate.clearRetainingCapacity();
-                candidate.appendSliceAssumeCapacity(best.items[0..p]);
-                candidate.appendSliceAssumeCapacity(best.items[p + 2 .. best.items.len]);
+                candidate.appendSliceAssumeCapacity(best.items[0..idx]);
+                candidate.appendSliceAssumeCapacity(best.items[idx + 1 .. best.items.len]);
                 if (try session.matches(candidate.items)) {
                     std.mem.swap(std.ArrayList(Step), &best, &candidate);
                     any_removed = true;
-                    break;
+                    if (idx > best.items.len) idx = best.items.len;
                 }
+            }
+
+            if (any_removed) continue;
+
+            // Adjacent-pair removal (catches matched acquire/release pairs).
+            if (best.items.len >= 3 and !session.hit_eval_budget) {
+                var p: usize = best.items.len - 1;
+                while (p > 0 and !session.hit_eval_budget) {
+                    p -= 1;
+                    if (p + 2 > best.items.len) continue;
+                    candidate.clearRetainingCapacity();
+                    candidate.appendSliceAssumeCapacity(best.items[0..p]);
+                    candidate.appendSliceAssumeCapacity(best.items[p + 2 .. best.items.len]);
+                    if (try session.matches(candidate.items)) {
+                        std.mem.swap(std.ArrayList(Step), &best, &candidate);
+                        any_removed = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!any_removed) break;
+        }
+
+        const matches_before_simplify = session.matched_count;
+
+        // Pass 4: Fault-plan and clock-delta simplification.
+        if (config.shrink_fault_plans and !session.hit_eval_budget) {
+            for (0..best.items.len) |idx| {
+                if (session.hit_eval_budget) break;
+                try session.shrinkFaultPlanAt(best.items, idx);
             }
         }
 
-        if (!any_removed) break;
-    }
-
-    // Pass 4: Fault-plan and clock-delta simplification.
-    if (config.shrink_fault_plans and !session.hit_eval_budget) {
-        for (0..best.items.len) |idx| {
-            if (session.hit_eval_budget) break;
-            try session.shrinkFaultPlanAt(best.items, idx);
+        // Pass 5: Action payload shrinking.
+        if (config.shrink_payloads and !session.hit_eval_budget) {
+            for (0..best.items.len) |idx| {
+                if (session.hit_eval_budget) break;
+                try session.shrinkValueInPlace(Action, &best.items[idx].action, best.items);
+            }
         }
-    }
 
-    // Pass 5: Action payload shrinking.
-    if (config.shrink_payloads and !session.hit_eval_budget) {
-        for (0..best.items.len) |idx| {
-            if (session.hit_eval_budget) break;
-            try session.shrinkValueInPlace(Action, &best.items[idx].action, best.items);
-        }
+        // Repeat while this round either shortened the trace or accepted a
+        // fault-plan/payload simplification that could expose further removals.
+        if (best.items.len == len_before_round and session.matched_count == matches_before_simplify) break;
     }
 
     const owned = try best.toOwnedSlice(allocator);
@@ -819,6 +949,7 @@ pub fn shrinkTrace(
         .original_len = original_steps.len,
         .shrunk_len = owned.len,
         .evaluations = session.evaluations,
+        .rejected_other_signature = session.rejected_other_signature,
         .hit_eval_budget = session.hit_eval_budget,
     };
 }
@@ -1137,4 +1268,423 @@ test "shrinkTrace rejects non-reproducing trace and mismatched expected signatur
             Oracle.alwaysA,
         ),
     );
+}
+
+test "shrinkTrace iterates step-removal and payload simplification to a fixpoint" {
+    // While `arm >= 10`, `guard` is required to reproduce the failure. Once payload shrinking
+    // reduces `arm(10)` to `arm(5)`, `guard` becomes redundant and the fixpoint loop removes it.
+    const FixpointAction = union(enum) {
+        arm: u32,
+        guard,
+        trigger,
+    };
+    const FixpointOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(FixpointAction)) ?FailureSignature {
+            var armed_val: u32 = 0;
+            var guarded = false;
+            for (steps) |step| {
+                switch (step.action) {
+                    .arm => |v| armed_val = v,
+                    .guard => guarded = true,
+                    .trigger => {
+                        // Fails when armed_val == 5 (with or without guard), OR when armed_val >= 10 AND guarded.
+                        if (armed_val == 5 or (armed_val >= 10 and guarded)) {
+                            return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_fixpoint" };
+                        }
+                    },
+                }
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const steps = [_]trace.TraceStep(FixpointAction){
+        .{ .action = .{ .arm = 10 } },
+        .{ .action = .guard },
+        .{ .action = .trigger },
+    };
+
+    var shrunk = try shrinkTrace(FixpointAction, alloc, &steps, null, .{}, {}, FixpointOracle.eval);
+    defer shrunk.deinit(alloc);
+
+    // Pass 1-3 cannot remove `guard` while `arm == 10`; Pass 5 shrinks `arm(10)` -> `arm(5)`;
+    // the fixpoint outer loop then removes the newly redundant `guard` step in one call.
+    try std.testing.expectEqual(@as(usize, 2), shrunk.shrunk_len);
+    try std.testing.expectEqual(FixpointAction{ .arm = 5 }, shrunk.steps[0].action);
+    try std.testing.expectEqual(FixpointAction.trigger, shrunk.steps[1].action);
+}
+
+test "shrinkTrace counts rejected_other_signature and supports opt-in enum and union tag shrinking" {
+    const Kind = enum(u2) { alpha, beta, gamma };
+    const PackedEnum = packed struct {
+        kind: Kind,
+        pad: u6 = 0,
+    };
+    const TagAction = union(enum) {
+        noop,
+        other_bug,
+        packed_kind: PackedEnum,
+        tagged: struct { kind: Kind, value: u16 },
+    };
+
+    const TagOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(TagAction)) ?FailureSignature {
+            var has_other = false;
+            var has_target = false;
+            for (steps) |step| {
+                switch (step.action) {
+                    .noop => {},
+                    .other_bug => has_other = true,
+                    .packed_kind => |p| {
+                        if (p.kind == .beta or p.kind == .gamma) has_target = true;
+                    },
+                    .tagged => |t| {
+                        if (t.kind == .alpha or t.kind == .gamma) has_target = true;
+                    },
+                }
+            }
+            if (has_target) {
+                return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_target" };
+            }
+            if (has_other) {
+                return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_other" };
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const steps = [_]trace.TraceStep(TagAction){
+        .{ .action = .other_bug },
+        .{ .action = .{ .tagged = .{ .kind = .gamma, .value = 99 } } },
+    };
+
+    // Default config (shrink_enum_tags = false): preserves .gamma, shrinks value to 0, counts rejected_other_signature.
+    var shrunk_default = try shrinkTrace(TagAction, alloc, &steps, null, .{}, {}, TagOracle.eval);
+    defer shrunk_default.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), shrunk_default.shrunk_len);
+    try std.testing.expect(shrunk_default.rejected_other_signature >= 1);
+    try std.testing.expectEqual(Kind.gamma, shrunk_default.steps[0].action.tagged.kind);
+    try std.testing.expectEqual(@as(u16, 0), shrunk_default.steps[0].action.tagged.value);
+
+    // Opt-in shrink_enum_tags = true: shrinks .gamma -> .alpha and packed .gamma -> .beta.
+    var shrunk_enum = try shrinkTrace(
+        TagAction,
+        alloc,
+        &steps,
+        null,
+        .{ .shrink_enum_tags = true },
+        {},
+        TagOracle.eval,
+    );
+    defer shrunk_enum.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), shrunk_enum.shrunk_len);
+    try std.testing.expectEqual(Kind.alpha, shrunk_enum.steps[0].action.tagged.kind);
+    try std.testing.expectEqual(@as(u16, 0), shrunk_enum.steps[0].action.tagged.value);
+
+    const packed_steps = [_]trace.TraceStep(TagAction){
+        .{ .action = .{ .packed_kind = .{ .kind = .gamma } } },
+    };
+    var shrunk_packed = try shrinkTrace(
+        TagAction,
+        alloc,
+        &packed_steps,
+        null,
+        .{ .shrink_enum_tags = true },
+        {},
+        TagOracle.eval,
+    );
+    defer shrunk_packed.deinit(alloc);
+    try std.testing.expectEqual(Kind.beta, shrunk_packed.steps[0].action.packed_kind.kind);
+
+    // Union variant shrinking: .expensive -> .cheap when .cheap also reproduces.
+    const UnionAction = union(enum) {
+        cheap,
+        expensive: u32,
+    };
+    const UnionOracle = struct {
+        fn eval(_: void, usteps: []const trace.TraceStep(UnionAction)) ?FailureSignature {
+            if (usteps.len > 0) {
+                return .{ .failure_kind = .custom, .error_code = "any_step" };
+            }
+            return null;
+        }
+    };
+    const u_steps = [_]trace.TraceStep(UnionAction){.{ .action = .{ .expensive = 123 } }};
+    var shrunk_union = try shrinkTrace(
+        UnionAction,
+        alloc,
+        &u_steps,
+        null,
+        .{ .shrink_enum_tags = true },
+        {},
+        UnionOracle.eval,
+    );
+    defer shrunk_union.deinit(alloc);
+    try std.testing.expectEqual(UnionAction.cheap, shrunk_union.steps[0].action);
+}
+
+test "shrinkTrace fixpoint terminates without float oscillation" {
+    const FloatAction = struct { value: f64 };
+
+    const AbsAtLeastOneOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(FloatAction)) ?FailureSignature {
+            for (steps) |step| {
+                if (@abs(step.action.value) >= 1.0) {
+                    return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_abs_ge_1" };
+                }
+            }
+            return null;
+        }
+    };
+
+    const ThresholdOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(FloatAction)) ?FailureSignature {
+            for (steps) |step| {
+                if (step.action.value > 0.2) {
+                    return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_gt_02" };
+                }
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+
+    const neg_steps = [_]trace.TraceStep(FloatAction){.{ .action = .{ .value = -10.0 } }};
+    var shrunk_abs = try shrinkTrace(FloatAction, alloc, &neg_steps, null, .{ .max_evals = 200 }, {}, AbsAtLeastOneOracle.eval);
+    defer shrunk_abs.deinit(alloc);
+    try std.testing.expect(!shrunk_abs.hit_eval_budget);
+    try std.testing.expectEqual(@as(f64, 1.0), shrunk_abs.steps[0].action.value);
+
+    const pos_steps = [_]trace.TraceStep(FloatAction){.{ .action = .{ .value = 10.0 } }};
+    var shrunk_th = try shrinkTrace(FloatAction, alloc, &pos_steps, null, .{ .max_evals = 200 }, {}, ThresholdOracle.eval);
+    defer shrunk_th.deinit(alloc);
+    try std.testing.expect(!shrunk_th.hit_eval_budget);
+    try std.testing.expectEqual(@as(f64, 0.25), shrunk_th.steps[0].action.value);
+}
+
+test "shrinkTrace compiles and shrinks tagged unions with large array variants" {
+    const OptStruct = struct {
+        label: ?u8,
+        arr: [4:null]?u8,
+    };
+    const BigUnion = union(enum) {
+        opt_variant: OptStruct,
+        small: u8,
+        big: [1024]u8,
+    };
+    const BigOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(BigUnion)) ?FailureSignature {
+            if (steps.len > 0) {
+                return .{ .failure_kind = .custom, .error_code = "big_union" };
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const steps = [_]trace.TraceStep(BigUnion){.{ .action = .{ .big = @splat(7) } }};
+
+    var shrunk_default = try shrinkTrace(BigUnion, alloc, &steps, null, .{ .max_evals = 64 }, {}, BigOracle.eval);
+    defer shrunk_default.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), shrunk_default.shrunk_len);
+    try std.testing.expectEqual(std.meta.Tag(BigUnion).big, std.meta.activeTag(shrunk_default.steps[0].action));
+
+    var shrunk_tags = try shrinkTrace(BigUnion, alloc, &steps, null, .{ .shrink_enum_tags = true, .max_evals = 64 }, {}, BigOracle.eval);
+    defer shrunk_tags.deinit(alloc);
+    try std.testing.expectEqual(
+        BigUnion{ .opt_variant = .{ .label = null, .arr = @as([4:null]?u8, @splat(null)) } },
+        shrunk_tags.steps[0].action,
+    );
+}
+
+test "shrinkTrace fixpoint repeats step removal to convergence" {
+    const CharOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(u8)) ?FailureSignature {
+            var buf: [6]u8 = undefined;
+            if (steps.len > buf.len) return null;
+            for (steps, 0..) |step, i| buf[i] = step.action;
+            const word = buf[0..steps.len];
+            if (std.mem.eql(u8, word, "abcdef") or
+                std.mem.eql(u8, word, "abcdf") or
+                std.mem.eql(u8, word, "ab"))
+            {
+                return .{ .failure_kind = .custom, .error_code = "removal_fixpoint" };
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const steps = [_]trace.TraceStep(u8){
+        .{ .action = 'a' },
+        .{ .action = 'b' },
+        .{ .action = 'c' },
+        .{ .action = 'd' },
+        .{ .action = 'e' },
+        .{ .action = 'f' },
+    };
+
+    var shrunk = try shrinkTrace(
+        u8,
+        alloc,
+        &steps,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_payloads = false, .max_evals = 256 },
+        {},
+        CharOracle.eval,
+    );
+    defer shrunk.deinit(alloc);
+
+    try std.testing.expect(!shrunk.hit_eval_budget);
+    try std.testing.expectEqual(@as(usize, 2), shrunk.shrunk_len);
+    try std.testing.expectEqual(@as(u8, 'a'), shrunk.steps[0].action);
+    try std.testing.expectEqual(@as(u8, 'b'), shrunk.steps[1].action);
+}
+
+test "shrinkTrace max_scalar_shrink_steps is per-pass and bounded by max_evals" {
+    const NonZeroOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(u8)) ?FailureSignature {
+            if (steps.len > 0 and steps[0].action != 0) {
+                return .{ .failure_kind = .custom, .error_code = "nonzero" };
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const steps = [_]trace.TraceStep(u8){.{ .action = 255 }};
+
+    // With generous max_evals, per-pass cap of 1 converges to 1 across rounds.
+    var full = try shrinkTrace(
+        u8,
+        alloc,
+        &steps,
+        null,
+        .{ .shrink_fault_plans = false, .max_scalar_shrink_steps = 1, .max_evals = 200 },
+        {},
+        NonZeroOracle.eval,
+    );
+    defer full.deinit(alloc);
+    try std.testing.expect(!full.hit_eval_budget);
+    try std.testing.expectEqual(@as(u8, 1), full.steps[0].action);
+
+    // With tight max_evals, outer rounds stop cleanly once max_evals is reached.
+    var capped = try shrinkTrace(
+        u8,
+        alloc,
+        &steps,
+        null,
+        .{ .shrink_fault_plans = false, .max_scalar_shrink_steps = 1, .max_evals = 10 },
+        {},
+        NonZeroOracle.eval,
+    );
+    defer capped.deinit(alloc);
+    try std.testing.expect(capped.hit_eval_budget);
+    try std.testing.expectEqual(@as(usize, 10), capped.evaluations);
+    try std.testing.expect(capped.steps[0].action > 0 and capped.steps[0].action < 255);
+}
+
+test "shrinkTrace rolls back rejected and budget-exhausted union tag shrinks (aligned and align(1))" {
+    const TagUnion = union(enum) {
+        cheap,
+        mid: u16,
+        expensive: u32,
+    };
+    const UnalignedWrap = struct {
+        pad: u8,
+        u: TagUnion align(1),
+    };
+
+    const AlignedOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(TagUnion)) ?FailureSignature {
+            if (steps.len == 0) return null;
+            return switch (steps[0].action) {
+                .cheap => .{ .failure_kind = .custom, .error_code = "other_sig" },
+                .mid => null,
+                .expensive => |v| if (v >= 100)
+                    .{ .failure_kind = .custom, .error_code = "target_sig" }
+                else
+                    null,
+            };
+        }
+    };
+
+    const UnalignedOracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(UnalignedWrap)) ?FailureSignature {
+            if (steps.len == 0) return null;
+            return switch (steps[0].action.u) {
+                .cheap => .{ .failure_kind = .custom, .error_code = "other_sig" },
+                .mid => null,
+                .expensive => |v| if (v >= 100)
+                    .{ .failure_kind = .custom, .error_code = "target_sig" }
+                else
+                    null,
+            };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+
+    // 1. Aligned union: rejects .cheap (other_sig) and .mid (null), preserves .expensive and shrinks payload.
+    const a_steps = [_]trace.TraceStep(TagUnion){.{ .action = .{ .expensive = 123 } }};
+    var a_shrunk = try shrinkTrace(
+        TagUnion,
+        alloc,
+        &a_steps,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_enum_tags = true, .max_evals = 128 },
+        {},
+        AlignedOracle.eval,
+    );
+    defer a_shrunk.deinit(alloc);
+    try std.testing.expectEqual(TagUnion{ .expensive = 100 }, a_shrunk.steps[0].action);
+    try std.testing.expect(a_shrunk.rejected_other_signature >= 1);
+
+    // 2. Aligned union budget exhaustion mid-probe: restores original variant and payload.
+    var a_capped = try shrinkTrace(
+        TagUnion,
+        alloc,
+        &a_steps,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_enum_tags = true, .max_evals = 3 },
+        {},
+        AlignedOracle.eval,
+    );
+    defer a_capped.deinit(alloc);
+    try std.testing.expect(a_capped.hit_eval_budget);
+    try std.testing.expectEqual(TagUnion{ .expensive = 123 }, a_capped.steps[0].action);
+
+    // 3. Unaligned align(1) union: rejects .cheap (other_sig) and .mid (null), preserves .expensive and shrinks payload.
+    const u_steps = [_]trace.TraceStep(UnalignedWrap){.{ .action = .{ .pad = 7, .u = .{ .expensive = 123 } } }};
+    var u_shrunk = try shrinkTrace(
+        UnalignedWrap,
+        alloc,
+        &u_steps,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_enum_tags = true, .max_evals = 128 },
+        {},
+        UnalignedOracle.eval,
+    );
+    defer u_shrunk.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 0), u_shrunk.steps[0].action.pad);
+    try std.testing.expectEqual(TagUnion{ .expensive = 100 }, u_shrunk.steps[0].action.u);
+    try std.testing.expect(u_shrunk.rejected_other_signature >= 1);
+
+    // 4. Unaligned align(1) union budget exhaustion mid-probe (pad = 0 so union tag probe hits budget): restores original.
+    const u_steps_zero_pad = [_]trace.TraceStep(UnalignedWrap){.{ .action = .{ .pad = 0, .u = .{ .expensive = 123 } } }};
+    var u_capped = try shrinkTrace(
+        UnalignedWrap,
+        alloc,
+        &u_steps_zero_pad,
+        null,
+        .{ .shrink_fault_plans = false, .shrink_enum_tags = true, .max_evals = 3 },
+        {},
+        UnalignedOracle.eval,
+    );
+    defer u_capped.deinit(alloc);
+    try std.testing.expect(u_capped.hit_eval_budget);
+    try std.testing.expectEqual(TagUnion{ .expensive = 123 }, u_capped.steps[0].action.u);
 }
