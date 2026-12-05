@@ -942,6 +942,11 @@ pub const FaultWriter = struct {
         };
         if (budget == 0) return 0;
 
+        if (self.sink == .fixed) {
+            const space = self.sink.fixed.buf.len - self.sink.fixed.len;
+            if (space > 0) budget = @min(budget, space);
+        }
+
         // 1. Drain buffered bytes first.
         if (w.end > 0) {
             const to_send = @min(w.end, budget);
@@ -1039,8 +1044,11 @@ pub const SimIo = struct {
         return .{ .nanoseconds = readClockNs(self.clock, which) };
     }
 
-    fn clockResolution(_: ?*anyopaque, _: std.Io.Clock) std.Io.Clock.ResolutionError!std.Io.Duration {
-        return std.Io.Duration.fromNanoseconds(1);
+    fn clockResolution(_: ?*anyopaque, which: std.Io.Clock) std.Io.Clock.ResolutionError!std.Io.Duration {
+        return switch (which) {
+            .real, .awake, .boot => std.Io.Duration.fromNanoseconds(1),
+            .cpu_process, .cpu_thread => error.ClockUnavailable,
+        };
     }
 
     fn checkCancel(userdata: ?*anyopaque) std.Io.Cancelable!void {
@@ -1266,10 +1274,11 @@ test "StepFaultPlan directional channels and multi-fault StreamFaultRule evaluat
     try std.testing.expectEqual(StreamChannel.read, plan.streamChannel());
     try std.testing.expectEqual(plan, StepFaultPlan.fromBytes(plan.toBytes()));
 
-    // Attach extra directional rules: write op 0 partial(3), read op 0 would_block (repeated 1 extra time -> op 0 & 1? No: plan takes precedence on read op 1!).
+    // Attach extra directional rules: write op 0 partial(3), read op 0..1 would_block
+    // (overlaps primary plan on read op 1, where primary plan .rst must take precedence).
     try env.beginStepWithStreamRules(plan, &.{
         .{ .channel = .write, .kind = .partial, .target_op = 0, .max_bytes = 3 },
-        .{ .channel = .read, .kind = .would_block, .target_op = 0, .repeat_extra = 0 },
+        .{ .channel = .read, .kind = .would_block, .target_op = 0, .repeat_extra = 1 },
         .{ .channel = .write, .kind = .peer_eof, .target_op = 2 },
     });
 
@@ -1406,6 +1415,15 @@ test "FaultWriter fixed sink overflow keeps interface buffer synchronized" {
     try std.testing.expectEqualStrings("abcde", fw.written());
     try std.testing.expectEqual(@as(usize, 5), fw.bytes_written);
     try std.testing.expectEqualStrings("fgh", w.buffered());
+
+    // Multi-slice writeVec reports partial fixed-sink progress before failing on a full sink.
+    var vec_buf: [5]u8 = undefined;
+    var fw_vec = FaultWriter.initFixed(&env, &vec_buf, &.{});
+    const wv = fw_vec.writer();
+    const parts = [_][]const u8{ "abcde", "f" };
+    try std.testing.expectEqual(@as(usize, 5), try wv.writeVec(&parts));
+    try std.testing.expectEqualStrings("abcde", fw_vec.written());
+    try std.testing.expectError(error.WriteFailed, wv.write("f"));
 }
 
 test "SimIo saturating deadline math, clockResolution, and checkCancel" {
@@ -1415,6 +1433,9 @@ test "SimIo saturating deadline math, clockResolution, and checkCancel" {
 
     const res = try std.Io.Clock.awake.resolution(io);
     try std.testing.expectEqual(@as(i96, 1), res.nanoseconds);
+    try std.testing.expectEqual(@as(i96, 1), (try std.Io.Clock.real.resolution(io)).nanoseconds);
+    try std.testing.expectError(error.ClockUnavailable, std.Io.Clock.cpu_thread.resolution(io));
+    try std.testing.expectError(error.ClockUnavailable, std.Io.Clock.cpu_process.resolution(io));
     try io.checkCancel();
 
     // Extreme past deadline with positive monotonic clock must not underflow.
