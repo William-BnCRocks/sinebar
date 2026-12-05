@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const env = @import("env.zig");
 const hash = @import("hash.zig");
 const trace = @import("trace.zig");
@@ -193,14 +194,96 @@ fn projectionMismatchId(
     return findStructMismatchPath(StateT, "", expected.*, actual.*) orelse "";
 }
 
-fn initModel(comptime Model: type, comptime StateT: type, near_limit: ?env.NearLimitConfig) StateT {
+fn resolveModelAllocator(config: ShadowConfig) std.mem.Allocator {
+    return config.backing_allocator orelse if (builtin.is_test)
+        std.testing.allocator
+    else
+        @panic("ShadowRunner: outside test binaries requires an explicit ShadowConfig.backing_allocator");
+}
+
+fn initModel(
+    comptime Model: type,
+    comptime StateT: type,
+    model_allocator: std.mem.Allocator,
+    near_limit: ?env.NearLimitConfig,
+) anyerror!StateT {
     if (near_limit) |cfg| {
-        if (comptime @hasDecl(Model, "initNearLimit")) {
-            return Model.initNearLimit(cfg);
+        if (comptime !@hasDecl(Model, "initNearLimit")) {
+            @panic("ShadowRunner: near_limit configured but Model does not declare initNearLimit");
         }
-        @panic("ShadowRunner: near_limit configured but Model does not declare initNearLimit");
+        const fn_info = @typeInfo(@TypeOf(Model.initNearLimit)).@"fn";
+        const RetT = fn_info.return_type orelse @compileError("shadow: Model.initNearLimit must have a concrete return type");
+        const is_err = @typeInfo(RetT) == .error_union;
+        if (fn_info.param_types.len == 1) {
+            if (fn_info.param_types[0] != env.NearLimitConfig) {
+                @compileError("shadow: 1-arg Model.initNearLimit must take (NearLimitConfig)");
+            }
+            return if (is_err) try Model.initNearLimit(cfg) else Model.initNearLimit(cfg);
+        } else if (fn_info.param_types.len == 2) {
+            if (fn_info.param_types[0] != std.mem.Allocator or fn_info.param_types[1] != env.NearLimitConfig) {
+                @compileError("shadow: 2-arg Model.initNearLimit must take (std.mem.Allocator, NearLimitConfig)");
+            }
+            return if (is_err) try Model.initNearLimit(model_allocator, cfg) else Model.initNearLimit(model_allocator, cfg);
+        }
+        @compileError("shadow: Model.initNearLimit must take (NearLimitConfig) or (std.mem.Allocator, NearLimitConfig)");
     }
-    return Model.init();
+
+    const fn_info = @typeInfo(@TypeOf(Model.init)).@"fn";
+    const RetT = fn_info.return_type orelse @compileError("shadow: Model.init must have a concrete return type");
+    const is_err = @typeInfo(RetT) == .error_union;
+    if (fn_info.param_types.len == 0) {
+        return if (is_err) try Model.init() else Model.init();
+    } else if (fn_info.param_types.len == 1) {
+        if (fn_info.param_types[0] != std.mem.Allocator) {
+            @compileError("shadow: 1-arg Model.init parameter must be std.mem.Allocator");
+        }
+        return if (is_err) try Model.init(model_allocator) else Model.init(model_allocator);
+    }
+    @compileError("shadow: Model.init must take () or (std.mem.Allocator)");
+}
+
+fn deinitModel(
+    comptime Model: type,
+    comptime StateT: type,
+    model_ptr: *StateT,
+    model_allocator: std.mem.Allocator,
+) void {
+    if (comptime @hasDecl(Model, "deinit")) {
+        const fn_info = @typeInfo(@TypeOf(Model.deinit)).@"fn";
+        if (fn_info.param_types.len == 1) {
+            if (fn_info.param_types[0] != *StateT) {
+                @compileError("shadow: 1-arg Model.deinit must take (*State)");
+            }
+            Model.deinit(model_ptr);
+            return;
+        } else if (fn_info.param_types.len == 2) {
+            if (fn_info.param_types[0] != *StateT or fn_info.param_types[1] != std.mem.Allocator) {
+                @compileError("shadow: 2-arg Model.deinit must take (*State, std.mem.Allocator)");
+            }
+            Model.deinit(model_ptr, model_allocator);
+            return;
+        }
+        @compileError("shadow: Model.deinit must take (*State) or (*State, std.mem.Allocator)");
+    } else if (comptime switch (@typeInfo(StateT)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(StateT, "deinit"),
+        else => false,
+    }) {
+        const fn_info = @typeInfo(@TypeOf(StateT.deinit)).@"fn";
+        if (fn_info.param_types.len == 1) {
+            if (fn_info.param_types[0] != *StateT) {
+                @compileError("shadow: 1-arg Model.State.deinit must take (*State)");
+            }
+            model_ptr.deinit();
+            return;
+        } else if (fn_info.param_types.len == 2) {
+            if (fn_info.param_types[0] != *StateT or fn_info.param_types[1] != std.mem.Allocator) {
+                @compileError("shadow: 2-arg Model.State.deinit must take (*State, std.mem.Allocator)");
+            }
+            model_ptr.deinit(model_allocator);
+            return;
+        }
+        @compileError("shadow: Model.State.deinit must take (*State) or (*State, std.mem.Allocator)");
+    }
 }
 
 fn initSut(comptime Sut: type, env_ptr: *env.Env, near_limit: ?env.NearLimitConfig) anyerror!Sut {
@@ -335,7 +418,8 @@ fn callModelOnOom(comptime Model: type, comptime StateT: type, comptime Action: 
 /// mutable `Sut` under a deterministic `Env` seam.
 ///
 /// Enforces:
-/// - Paired `init` / `initNearLimit(NearLimitConfig)` construction.
+/// - Paired `init` / `initNearLimit` construction (supporting optional `std.mem.Allocator`
+///   injection for growable reference models and optional `Model.deinit` / `State.deinit` teardown).
 /// - Model-driven rejection atomicity: invalid actions are fed to both `Model`
 ///   and `Sut` (never filtered out), asserting identical error names and
 ///   `canonicalEql(sut.projectToModel(), model)` after every step.
@@ -366,7 +450,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             @compileError("shadow: Model state must be a canonical hashable type: " ++ @typeName(StateT));
         }
         if (!@hasDecl(Model, "init")) {
-            @compileError("shadow: Model must declare pub fn init()");
+            @compileError("shadow: Model must declare pub fn init() or pub fn init(std.mem.Allocator)");
         }
         if (!@hasDecl(Model, "step")) {
             @compileError("shadow: Model must declare pub fn step(...)");
@@ -410,7 +494,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             on_failure_ctx: ?*anyopaque = null,
         };
 
-        fn startupErrorSummary(err: anyerror) RunSummary {
+        fn startupErrorSummaryFor(origin: FailureOrigin, err: anyerror) RunSummary {
             return .{
                 .passed = false,
                 .steps_executed = 0,
@@ -421,12 +505,16 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .initial_state_failure = true,
                     .signature = .{
                         .failure_kind = .startup_error,
-                        .origin = .sut,
+                        .origin = origin,
                         .oom_injected = false,
                         .error_code = @errorName(err),
                     },
                 },
             };
+        }
+
+        fn startupErrorSummary(err: anyerror) RunSummary {
+            return startupErrorSummaryFor(.sut, err);
         }
 
         fn checkInitialState(
@@ -862,7 +950,11 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 .initial_wall_ns = config.initial_wall_ns,
             });
 
-            var model = initModel(Model, StateT, config.near_limit);
+            const model_alloc = resolveModelAllocator(config);
+            var model = initModel(Model, StateT, model_alloc, config.near_limit) catch |err| {
+                return startupErrorSummaryFor(.model, err);
+            };
+            defer deinitModel(Model, StateT, &model, model_alloc);
             const init_clock = env_inst.clock;
             var sut = initSut(Sut, &env_inst, config.near_limit) catch |err| {
                 return startupErrorSummary(err);
@@ -1005,7 +1097,15 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 .initial_wall_ns = config.initial_wall_ns,
             });
 
-            var model = initModel(Model, StateT, config.near_limit);
+            const model_alloc = resolveModelAllocator(config);
+            var model = initModel(Model, StateT, model_alloc, config.near_limit) catch |err| {
+                const trimmed = try trimGeneratedSteps(allocator, generated, 0);
+                return .{
+                    .summary = startupErrorSummaryFor(.model, err),
+                    .steps = trimmed,
+                };
+            };
+            defer deinitModel(Model, StateT, &model, model_alloc);
             const init_clock = env_inst.clock;
             var sut = initSut(Sut, &env_inst, config.near_limit) catch |err| {
                 const trimmed = try trimGeneratedSteps(allocator, generated, 0);
@@ -2297,4 +2397,237 @@ test "ShadowRunner.runGuided trims failing prefix in place under a tight FixedBu
     defer std.testing.allocator.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "kind=missing_expected_error") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "error='' expected_error='MustReject'") != null);
+}
+
+test "ShadowRunner supports Model.init(allocator), Model.initNearLimit(allocator, cfg), and Model.deinit without interfering with SUT OOM" {
+    const Action = union(enum) {
+        push: u32,
+        pop,
+    };
+
+    const GrowableModel = struct {
+        pub const State = struct {
+            allocator: std.mem.Allocator,
+            items: std.ArrayList(u32) = .empty,
+            owns_items: bool = true,
+            digest_override: ?u64 = null,
+            len_override: ?usize = null,
+
+            pub const View = struct {
+                len: usize,
+                digest: u64,
+            };
+
+            pub fn canonicalView(self: State) View {
+                if (self.digest_override) |d| {
+                    return .{ .len = self.len_override.?, .digest = d };
+                }
+                var h = std.hash.Wyhash.init(0x517e_1234);
+                for (self.items.items) |v| {
+                    var b: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &b, v, .little);
+                    h.update(&b);
+                }
+                return .{ .len = self.items.items.len, .digest = h.final() };
+            }
+        };
+
+        pub fn init(allocator: std.mem.Allocator) State {
+            return .{ .allocator = allocator };
+        }
+
+        pub fn initNearLimit(allocator: std.mem.Allocator, cfg: env.NearLimitConfig) error{OutOfMemory}!State {
+            var st: State = .{ .allocator = allocator };
+            errdefer st.items.deinit(allocator);
+            const seed_count = @min(cfg.capacity_slack + 2, 4);
+            for (0..seed_count) |i| {
+                try st.items.append(allocator, @intCast(i + 1));
+            }
+            return st;
+        }
+
+        pub fn deinit(state: *State) void {
+            if (state.owns_items) {
+                state.items.deinit(state.allocator);
+            }
+        }
+
+        pub fn step(state: *State, action: Action) error{Empty}!void {
+            switch (action) {
+                .push => |v| state.items.append(state.allocator, v) catch @panic("model backing OOM"),
+                .pop => {
+                    if (state.items.items.len == 0) return error.Empty;
+                    _ = state.items.pop();
+                },
+            }
+        }
+    };
+
+    const GrowableSut = struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        items: std.ArrayList(u32) = .empty,
+
+        pub fn init(allocator: std.mem.Allocator) Self {
+            return .{ .allocator = allocator };
+        }
+
+        pub fn initNearLimit(allocator: std.mem.Allocator, cfg: env.NearLimitConfig) error{OutOfMemory}!Self {
+            var self: Self = .{ .allocator = allocator };
+            errdefer self.items.deinit(allocator);
+            const seed_count = @min(cfg.capacity_slack + 2, 4);
+            for (0..seed_count) |i| {
+                try self.items.append(allocator, @intCast(i + 1));
+            }
+            return self;
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.items.deinit(self.allocator);
+        }
+
+        pub fn step(self: *Self, action: Action) error{ Empty, OutOfMemory }!void {
+            switch (action) {
+                .push => |v| try self.items.append(self.allocator, v),
+                .pop => {
+                    if (self.items.items.len == 0) return error.Empty;
+                    _ = self.items.pop();
+                },
+            }
+        }
+
+        pub fn projectToModel(self: *const Self) GrowableModel.State {
+            var h = std.hash.Wyhash.init(0x517e_1234);
+            for (self.items.items) |v| {
+                var b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b, v, .little);
+                h.update(&b);
+            }
+            return .{
+                .allocator = self.allocator,
+                .owns_items = false,
+                .digest_override = h.final(),
+                .len_override = self.items.items.len,
+            };
+        }
+    };
+
+    const Runner = ShadowRunner(GrowableModel, GrowableSut, Action);
+
+    // 1. runTrace with step-scoped OOM: Model uses unarmed backing allocator while SUT sees OOM,
+    //    and std.testing.allocator verifies zero leaks on Model.deinit.
+    const trace_steps = [_]Runner.Step{
+        .{ .fault_plan = env.StepFaultPlan.withOom(0), .action = .{ .push = 10 } },
+        .{ .action = .{ .push = 20 } },
+        .{ .action = .{ .push = 30 } },
+        .{ .action = .pop },
+        .{ .action = .pop },
+        .{ .action = .pop }, // expected Empty rejection
+    };
+    const res1 = Runner.runTrace(&trace_steps, .{});
+    try std.testing.expect(res1.passed);
+    try std.testing.expectEqual(@as(usize, 1), res1.oom_injections);
+    try std.testing.expectEqual(@as(usize, 1), res1.expected_rejections);
+
+    // 2. Paired initNearLimit(allocator, cfg) + runGuided cleans up Model without leaking.
+    const Gen = struct {
+        fn next(_: void, prng: *std.Random.SplitMix64, model_state: *const GrowableModel.State, idx: usize) Runner.Step {
+            if (model_state.items.items.len > 0 and (prng.next() & 1) == 0) {
+                return .{ .action = .pop };
+            }
+            return .{ .action = .{ .push = @intCast(idx + 100) } };
+        }
+    };
+    var guided = try Runner.runGuided(
+        std.testing.allocator,
+        0x4242,
+        16,
+        .{ .near_limit = .{ .capacity_slack = 1 } },
+        {},
+        Gen.next,
+    );
+    defer guided.deinit(std.testing.allocator);
+    try std.testing.expect(guided.summary.passed);
+    try std.testing.expectEqual(@as(usize, 16), guided.steps.len);
+}
+
+test "ShadowRunner supports State.deinit(allocator) and reports Model.init errors with origin .model" {
+    const Action = enum(u8) { nop };
+
+    // 1. State.deinit(*State, std.mem.Allocator) 2-arg teardown hook.
+    const TwoArgDeinitModel = struct {
+        pub const State = struct {
+            buf: []u8,
+
+            pub fn canonicalView(self: State) usize {
+                return self.buf.len;
+            }
+
+            pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
+                allocator.free(self.buf);
+            }
+        };
+
+        pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!State {
+            return .{ .buf = try allocator.alloc(u8, 8) };
+        }
+
+        pub fn step(_: *State, _: Action) void {}
+    };
+
+    const DummySut = struct {
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(_: *@This(), _: Action) void {}
+        pub fn projectToModel(_: *const @This()) TwoArgDeinitModel.State {
+            const Storage = struct {
+                var dummy: [8]u8 = @splat(0);
+            };
+            return .{ .buf = &Storage.dummy };
+        }
+    };
+
+    const Runner2 = ShadowRunner(TwoArgDeinitModel, DummySut, Action);
+    const steps = [_]Runner2.Step{.{ .action = .nop }};
+    const r2 = Runner2.runTrace(&steps, .{});
+    try std.testing.expect(r2.passed);
+
+    // 2. Failing Model.init reports startup_error with origin == .model.
+    const FailingModel = struct {
+        pub const State = struct { v: u8 = 0 };
+        pub fn init(_: std.mem.Allocator) error{ModelInitBoom}!State {
+            return error.ModelInitBoom;
+        }
+        pub fn step(_: *State, _: Action) void {}
+    };
+    const FailingModelSut = struct {
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(_: *@This(), _: Action) void {}
+        pub fn projectToModel(_: *const @This()) FailingModel.State {
+            return .{};
+        }
+    };
+
+    const RunnerFail = ShadowRunner(FailingModel, FailingModelSut, Action);
+    const r_fail = RunnerFail.runTrace(&[_]RunnerFail.Step{.{ .action = .nop }}, .{});
+    try std.testing.expect(!r_fail.passed);
+    const f = r_fail.failure.?;
+    try std.testing.expect(f.initial_state_failure);
+    try std.testing.expectEqual(shrink.FailureKind.startup_error, f.signature.failure_kind);
+    try std.testing.expectEqual(shrink.FailureOrigin.model, f.signature.origin);
+    try std.testing.expectEqualStrings("ModelInitBoom", f.signature.error_code);
+
+    const GenFail = struct {
+        fn next(_: void, _: *std.Random.SplitMix64, _: *const FailingModel.State, _: usize) RunnerFail.Step {
+            return .{ .action = .nop };
+        }
+    };
+    var guided_fail = try RunnerFail.runGuided(std.testing.allocator, 1, 4, .{}, {}, GenFail.next);
+    defer guided_fail.deinit(std.testing.allocator);
+    try std.testing.expect(!guided_fail.summary.passed);
+    try std.testing.expectEqual(@as(usize, 0), guided_fail.steps.len);
+    try std.testing.expectEqual(shrink.FailureOrigin.model, guided_fail.summary.failure.?.signature.origin);
 }
