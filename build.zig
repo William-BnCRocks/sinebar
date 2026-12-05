@@ -776,9 +776,44 @@ pub fn build(b: *std.Build) void {
     consumer_audit_cmd.setCwd(b.path("examples/consumer_smoke"));
     consumer_audit_cmd.step.dependOn(&consumer_plain_cmd.step);
 
+    // Prove offline zero-fetch behavior when the lazy Sinebar dependency is
+    // completely unavailable by reusing consumer_smoke's build.zig with an
+    // unreachable lazy URL manifest inside a generated temporary package.
+    const offline_lazy_files = b.addWriteFiles();
+    _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/build.zig"), "build.zig");
+    _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/src/plain_test.zig"), "src/plain_test.zig");
+    _ = offline_lazy_files.add("build.zig.zon",
+        \\.{
+        \\    .name = .sinebar_offline_lazy_smoke,
+        \\    .version = "0.0.1",
+        \\    .fingerprint = 0x3bc1fc2ffc2fbc1,
+        \\    .minimum_zig_version = "0.17.1",
+        \\    .dependencies = .{
+        \\        .sinebar = .{
+        \\            .url = "https://127.0.0.1:1/unavailable-sinebar.tar.gz",
+        \\            .hash = "sinebar-0.1.0-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        \\            .lazy = true,
+        \\        },
+        \\    },
+        \\    .paths = .{""},
+        \\}
+        \\
+    );
+    const offline_lazy_cache_dir = std.Build.LazyPath.cache_root.path(b, "consumer-offline-lazy-cache");
+    const consumer_offline_lazy_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "test",
+        "--cache-dir",
+    });
+    consumer_offline_lazy_cmd.addDirectoryArg(offline_lazy_cache_dir);
+    consumer_offline_lazy_cmd.setCwd(offline_lazy_files.getDirectory());
+    consumer_offline_lazy_cmd.step.dependOn(&offline_lazy_files.step);
+
     const audit_step = b.step("audit", "Run Debug, ReleaseSafe, and ReleaseFast verification matrix");
     audit_step.dependOn(audit_boundaries_step);
     audit_step.dependOn(&consumer_audit_cmd.step);
+    audit_step.dependOn(&consumer_offline_lazy_cmd.step);
     addAuditMatrix(b, audit_step, .{
         .name = "sinebar-audit",
         .root_source_file = b.path("src/root.zig"),
