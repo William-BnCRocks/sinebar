@@ -703,13 +703,16 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             // 4. Stream fault -> try clearing (matches StepFaultPlan.none / stripUnreached).
             if (trace_steps[idx].fault_plan.streamKind() != .none) {
                 const saved_kind = trace_steps[idx].fault_plan.stream_fault_kind;
+                const saved_ch = trace_steps[idx].fault_plan.stream_channel;
                 const saved_op = trace_steps[idx].fault_plan.stream_target_op;
                 const saved_max = trace_steps[idx].fault_plan.stream_max_bytes;
                 trace_steps[idx].fault_plan.stream_fault_kind = @backingInt(env.StreamFaultKind.none);
+                trace_steps[idx].fault_plan.stream_channel = @backingInt(env.StreamChannel.any);
                 trace_steps[idx].fault_plan.stream_target_op = 0;
                 trace_steps[idx].fault_plan.stream_max_bytes = std.math.maxInt(u32);
                 if (!(try self.matches(trace_steps))) {
                     trace_steps[idx].fault_plan.stream_fault_kind = saved_kind;
+                    trace_steps[idx].fault_plan.stream_channel = saved_ch;
                     trace_steps[idx].fault_plan.stream_target_op = saved_op;
                     trace_steps[idx].fault_plan.stream_max_bytes = saved_max;
                 }
