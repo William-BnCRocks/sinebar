@@ -1689,7 +1689,7 @@ test "shrinkTrace rolls back rejected and budget-exhausted union tag shrinks (al
     try std.testing.expectEqual(TagUnion{ .expensive = 123 }, u_capped.steps[0].action.u);
 }
 
-test "shrinkTrace property audit: randomized multi-bug traces preserve signature, budget, and fixpoint idempotence" {
+test "shrinkTrace property audit: randomized multi-bug traces preserve signature, budget, minima, and fixpoint idempotence" {
     const MetaKind = enum(u2) { low = 0, mid = 1, high = 2 };
     const UnalignedPair = struct {
         flag: bool,
@@ -1703,6 +1703,7 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
         set_enum: MetaKind,
         set_unaligned: UnalignedPair,
         set_float: f64,
+        trigger_fast,
         trigger,
     };
 
@@ -1712,19 +1713,31 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
         min_unaligned: u16,
         min_float: f64,
         require_oom: bool,
+        require_stream_fault: bool,
+        require_disk_fault: bool,
+        eval_calls: usize = 0,
 
-        fn eval(rule: *const @This(), steps: []const trace.TraceStep(MetaAction)) ?FailureSignature {
+        fn eval(rule: *@This(), steps: []const trace.TraceStep(MetaAction)) ?FailureSignature {
+            rule.eval_calls += 1;
+            var saw_arm = false;
             var decoy_armed = false;
             var got_u1 = false;
             var got_enum = false;
             var got_unaligned = false;
             var got_float = false;
             var saw_oom = false;
+            var saw_stream_fault = false;
+            var saw_disk_fault = false;
 
             for (steps) |step| {
                 if (step.fault_plan.oomIndex() != null) saw_oom = true;
+                if (step.fault_plan.streamKind() != .none) saw_stream_fault = true;
+                if (step.fault_plan.diskKind() != .none) saw_disk_fault = true;
                 switch (step.action) {
-                    .arm_decoy => decoy_armed = true,
+                    .arm_decoy => {
+                        saw_arm = true;
+                        decoy_armed = true;
+                    },
                     .disarm_decoy => decoy_armed = false,
                     .set_u1 => |v| {
                         if (v == 1) got_u1 = true;
@@ -1739,17 +1752,29 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
                     .set_float => |f| {
                         if (std.math.isFinite(f) and @abs(f) >= rule.min_float) got_float = true;
                     },
-                    .trigger => {
+                    .trigger_fast, .trigger => {
                         if (decoy_armed) {
-                            return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_meta_decoy" };
+                            return .{
+                                .failure_kind = .invariant_violation,
+                                .failed_invariant_id = "inv_meta_decoy",
+                                .error_code = "decoy_detail",
+                            };
                         }
-                        if ((!rule.req_u1 or got_u1) and
+                        if (saw_arm and
+                            (!rule.req_u1 or got_u1) and
                             got_enum and
                             got_unaligned and
                             got_float and
-                            (!rule.require_oom or saw_oom))
+                            (!rule.require_oom or saw_oom) and
+                            (!rule.require_stream_fault or saw_stream_fault) and
+                            (!rule.require_disk_fault or saw_disk_fault))
                         {
-                            return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_meta_target" };
+                            return .{
+                                .failure_kind = .invariant_violation,
+                                .failed_invariant_id = "inv_meta_target",
+                                .error_code = "meta_detail",
+                                .expected_error_code = "expected_meta",
+                            };
                         }
                     },
                 }
@@ -1763,13 +1788,23 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
     const num_seeds: usize = if (is_deep) 512 else 64;
     const eval_budgets = [_]usize{ 1, 2, 3, 8, 32, 4096 };
     const scalar_caps = [_]usize{ 1, 4, 64 };
+    const float_thresholds = [_]f64{ 1.0, 2.0, 4.0, 8.0, 16.0 };
+
+    var funded_runs: usize = 0;
+    var funded_tag_shrink_runs: usize = 0;
+    var funded_oom_runs: usize = 0;
+    var funded_stream_fault_runs: usize = 0;
+    var funded_disk_fault_runs: usize = 0;
+    var funded_decoy_rejections: usize = 0;
+    var funded_union_downgrades: usize = 0;
 
     var seed_idx: usize = 0;
     while (seed_idx < num_seeds) : (seed_idx += 1) {
         var prng = std.Random.DefaultPrng.init(0x51a3_b007_0000_0000 ^ @as(u64, @intCast(seed_idx)));
         const rand = prng.random();
 
-        const rule = MetaRule{
+        const explicit_funded = seed_idx < 16;
+        var rule = MetaRule{
             .req_u1 = rand.boolean(),
             .req_enum = switch (rand.intRangeAtMost(u2, 0, 2)) {
                 0 => .low,
@@ -1777,11 +1812,13 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
                 else => .high,
             },
             .min_unaligned = rand.intRangeAtMost(u16, 1, 500),
-            .min_float = @floatFromInt(rand.intRangeAtMost(u8, 1, 20)),
-            .require_oom = (seed_idx % 4 == 0),
+            .min_float = float_thresholds[rand.intRangeLessThan(u8, 0, float_thresholds.len)],
+            .require_oom = if (explicit_funded) ((seed_idx & 1) != 0) else rand.boolean(),
+            .require_stream_fault = if (explicit_funded) ((seed_idx & 2) != 0) else rand.boolean(),
+            .require_disk_fault = if (explicit_funded) ((seed_idx & 4) != 0) else rand.boolean(),
         };
 
-        const trace_len = rand.intRangeAtMost(usize, 8, 18);
+        const trace_len: usize = rand.intRangeAtMost(u8, 8, 18);
         const steps = try alloc.alloc(trace.TraceStep(MetaAction), trace_len);
         defer alloc.free(steps);
 
@@ -1790,6 +1827,14 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
                 .mono_delta_ns = if (rand.boolean()) rand.intRangeAtMost(u64, 0, 50_000) else 0,
                 .wall_delta_ns = if (rand.boolean()) rand.intRangeAtMost(i64, -50_000, 50_000) else 0,
                 .oom_on_nth_alloc = if (rand.intRangeLessThan(u8, 0, 4) == 0) 0 else env.StepFaultPlan.no_oom,
+                .stream_fault_kind = if (rand.intRangeLessThan(u8, 0, 4) == 0)
+                    @backingInt(env.StreamFaultKind.partial)
+                else
+                    @backingInt(env.StreamFaultKind.none),
+                .disk_fault_kind = if (rand.intRangeLessThan(u8, 0, 4) == 0)
+                    @backingInt(env.DiskFaultKind.fsync_err)
+                else
+                    @backingInt(env.DiskFaultKind.none),
             };
             const act: MetaAction = switch (rand.intRangeAtMost(u8, 0, 6)) {
                 0 => .{ .arm_decoy = rand.int(u8) },
@@ -1805,48 +1850,137 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
                     .flag = rand.boolean(),
                     .val = rand.intRangeAtMost(u16, 0, 2000),
                 } },
-                else => .{ .set_float = if (rand.boolean()) -42.5 else 42.5 },
+                else => .{ .set_float = if (rand.boolean()) -32.0 else 32.0 },
             };
             s_ptr.* = .{ .fault_plan = plan, .action = act };
         }
 
-        // Plant a guaranteed target-reproducing sequence with a decoy trap.
-        steps[0] = .{ .fault_plan = .{ .oom_on_nth_alloc = if (rule.require_oom) 0 else env.StepFaultPlan.no_oom }, .action = .{ .arm_decoy = 7 } };
-        steps[1] = .{ .fault_plan = .none, .action = .{ .set_u1 = 1 } };
+        // Plant a guaranteed target-reproducing sequence with a decoy trap and removable noise.
+        steps[0] = .{
+            .fault_plan = .{
+                .mono_delta_ns = 999,
+                .oom_on_nth_alloc = 0,
+                .stream_fault_kind = @backingInt(env.StreamFaultKind.partial),
+                .disk_fault_kind = @backingInt(env.DiskFaultKind.fsync_err),
+            },
+            .action = .{ .arm_decoy = 7 },
+        };
+        steps[1] = .{ .fault_plan = .{ .wall_delta_ns = -777 }, .action = .{ .set_u1 = 1 } };
         steps[2] = .{ .fault_plan = .none, .action = .{ .set_enum = .high } };
         steps[3] = .{ .fault_plan = .none, .action = .{ .set_unaligned = .{ .flag = true, .val = 1500 } } };
-        steps[4] = .{ .fault_plan = .{ .mono_delta_ns = 1234 }, .action = .{ .set_float = if (seed_idx % 2 == 0) -25.0 else 25.0 } };
+        steps[4] = .{ .fault_plan = .{ .mono_delta_ns = 1234 }, .action = .{ .set_float = if (rand.boolean()) -64.0 else 64.0 } };
+        steps[5] = .{
+            .fault_plan = .{
+                .mono_delta_ns = 555,
+                .stream_fault_kind = @backingInt(env.StreamFaultKind.partial),
+                .disk_fault_kind = @backingInt(env.DiskFaultKind.fsync_err),
+            },
+            .action = .{ .set_i1 = -1 },
+        };
         steps[trace_len - 2] = .{ .fault_plan = .none, .action = .disarm_decoy };
         steps[trace_len - 1] = .{ .fault_plan = .none, .action = .trigger };
 
         const orig_sig = rule.eval(steps).?;
+        try std.testing.expectEqual(FailureKind.invariant_violation, orig_sig.failure_kind);
         try std.testing.expectEqualStrings("inv_meta_target", orig_sig.failed_invariant_id);
+        try std.testing.expectEqualStrings("meta_detail", orig_sig.error_code);
 
         const cfg = ShrinkConfig{
-            .max_evals = eval_budgets[seed_idx % eval_budgets.len],
-            .shrink_fault_plans = (seed_idx % 3 != 0),
+            .max_evals = if (explicit_funded) 4096 else eval_budgets[rand.intRangeLessThan(u8, 0, eval_budgets.len)],
+            .shrink_fault_plans = if (explicit_funded) true else rand.boolean(),
             .shrink_payloads = true,
-            .shrink_enum_tags = (seed_idx % 2 == 0),
-            .max_scalar_shrink_steps = scalar_caps[seed_idx % scalar_caps.len],
+            .shrink_enum_tags = if (explicit_funded) ((seed_idx & 8) != 0) else rand.boolean(),
+            .max_scalar_shrink_steps = if (explicit_funded) 64 else scalar_caps[rand.intRangeLessThan(u8, 0, scalar_caps.len)],
         };
 
+        rule.eval_calls = 0;
         var shrunk = try shrinkTrace(MetaAction, alloc, steps, orig_sig, cfg, &rule, MetaRule.eval);
         defer shrunk.deinit(alloc);
+        const first_pass_evals = rule.eval_calls;
 
-        // Universal Shrinker Contract:
-        // 1. Exact signature preservation & reproduction.
-        try std.testing.expect(shrunk.signature.eql(orig_sig));
-        const recheck_sig = rule.eval(shrunk.steps) orelse return error.TestUnexpectedResult;
-        try std.testing.expect(recheck_sig.eql(orig_sig));
-        // 2. Monotonic length & strict evaluation budget bound.
+        // 1. Strict external budget accounting & monotonic length.
+        try std.testing.expect(first_pass_evals <= cfg.max_evals);
+        try std.testing.expectEqual(first_pass_evals, shrunk.evaluations);
         try std.testing.expectEqual(shrunk.shrunk_len, shrunk.steps.len);
         try std.testing.expect(shrunk.shrunk_len <= steps.len);
-        try std.testing.expect(shrunk.evaluations <= cfg.max_evals);
 
-        // 3. Fixpoint idempotence when shrinking converged within budget.
-        if (!shrunk.hit_eval_budget and cfg.max_evals == 4096) {
+        // 2. Direct signature verification (independent of FailureSignature.eql).
+        try std.testing.expectEqual(FailureKind.invariant_violation, shrunk.signature.failure_kind);
+        try std.testing.expectEqualStrings("inv_meta_target", shrunk.signature.failed_invariant_id);
+        try std.testing.expectEqualStrings("meta_detail", shrunk.signature.error_code);
+
+        const recheck_sig = rule.eval(shrunk.steps) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(FailureKind.invariant_violation, recheck_sig.failure_kind);
+        try std.testing.expectEqualStrings("inv_meta_target", recheck_sig.failed_invariant_id);
+        try std.testing.expectEqualStrings("meta_detail", recheck_sig.error_code);
+
+        // 3. Fully funded convergence, 1-minimality, decoy rejection, known minima, and fixpoint idempotence.
+        const fully_funded = cfg.max_evals == 4096 and cfg.shrink_fault_plans and cfg.max_scalar_shrink_steps == 64;
+        if (fully_funded) {
+            funded_runs += 1;
+            if (cfg.shrink_enum_tags) funded_tag_shrink_runs += 1;
+            if (rule.require_oom) funded_oom_runs += 1;
+            if (rule.require_stream_fault) funded_stream_fault_runs += 1;
+            if (rule.require_disk_fault) funded_disk_fault_runs += 1;
+
+            try std.testing.expect(!shrunk.hit_eval_budget);
+            try std.testing.expect(shrunk.shrunk_len < steps.len);
+            try std.testing.expect(shrunk.rejected_other_signature > 0);
+            funded_decoy_rejections += shrunk.rejected_other_signature;
+
+            // 1-minimality: dropping any single remaining step must not reproduce inv_meta_target.
+            const minus_one = try alloc.alloc(trace.TraceStep(MetaAction), shrunk.steps.len - 1);
+            defer alloc.free(minus_one);
+            for (0..shrunk.steps.len) |drop_idx| {
+                @memcpy(minus_one[0..drop_idx], shrunk.steps[0..drop_idx]);
+                @memcpy(minus_one[drop_idx..], shrunk.steps[drop_idx + 1 ..]);
+                if (rule.eval(minus_one)) |sig| {
+                    try std.testing.expect(!std.mem.eql(u8, sig.failed_invariant_id, "inv_meta_target"));
+                }
+            }
+
+            // Known payload and fault-plan minima.
+            var saw_trigger_fast = false;
+            for (shrunk.steps) |st| {
+                try std.testing.expectEqual(@as(u64, 0), st.fault_plan.mono_delta_ns);
+                try std.testing.expectEqual(@as(i64, 0), st.fault_plan.wall_delta_ns);
+                if (!rule.require_oom) {
+                    try std.testing.expectEqual(@as(?u16, null), st.fault_plan.oomIndex());
+                }
+                if (!rule.require_stream_fault) {
+                    try std.testing.expectEqual(env.StreamFaultKind.none, st.fault_plan.streamKind());
+                }
+                if (!rule.require_disk_fault) {
+                    try std.testing.expectEqual(env.DiskFaultKind.none, st.fault_plan.diskKind());
+                }
+                switch (st.action) {
+                    .arm_decoy => |v| try std.testing.expectEqual(@as(u8, 0), v),
+                    .set_unaligned => |pair| {
+                        try std.testing.expect(!pair.flag);
+                        try std.testing.expectEqual(rule.min_unaligned, pair.val);
+                    },
+                    .set_float => |f| try std.testing.expectEqual(rule.min_float, @abs(f)),
+                    .set_enum => |k| {
+                        if (cfg.shrink_enum_tags) {
+                            try std.testing.expectEqual(rule.req_enum, k);
+                        }
+                    },
+                    .trigger_fast => saw_trigger_fast = true,
+                    .trigger => try std.testing.expect(!cfg.shrink_enum_tags),
+                    else => {},
+                }
+            }
+            if (cfg.shrink_enum_tags) {
+                try std.testing.expect(saw_trigger_fast);
+                funded_union_downgrades += 1;
+            }
+
+            // Fixpoint idempotence with external evaluation counter verification.
+            rule.eval_calls = 0;
             var second = try shrinkTrace(MetaAction, alloc, shrunk.steps, orig_sig, cfg, &rule, MetaRule.eval);
             defer second.deinit(alloc);
+            try std.testing.expect(rule.eval_calls <= cfg.max_evals);
+            try std.testing.expectEqual(rule.eval_calls, second.evaluations);
             try std.testing.expect(!second.hit_eval_budget);
             try std.testing.expectEqual(shrunk.shrunk_len, second.shrunk_len);
             for (shrunk.steps, second.steps) |a, b| {
@@ -1854,4 +1988,63 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
             }
         }
     }
+
+    try std.testing.expect(funded_runs >= 16);
+    try std.testing.expect(funded_tag_shrink_runs > 0);
+    try std.testing.expect(funded_oom_runs > 0);
+    try std.testing.expect(funded_stream_fault_runs > 0);
+    try std.testing.expect(funded_disk_fault_runs > 0);
+    try std.testing.expect(funded_decoy_rejections > 0);
+    try std.testing.expect(funded_union_downgrades > 0);
+
+    // 4. Allocation-failure cleanup verification for shrinkTrace with a nonempty signature.
+    const OomCase = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var oom_rule = MetaRule{
+                .req_u1 = true,
+                .req_enum = .mid,
+                .min_unaligned = 8,
+                .min_float = 4.0,
+                .require_oom = true,
+                .require_stream_fault = true,
+                .require_disk_fault = true,
+            };
+            const sample = [_]trace.TraceStep(MetaAction){
+                .{
+                    .fault_plan = .{
+                        .mono_delta_ns = 100,
+                        .oom_on_nth_alloc = 0,
+                        .stream_fault_kind = @backingInt(env.StreamFaultKind.partial),
+                        .disk_fault_kind = @backingInt(env.DiskFaultKind.fsync_err),
+                    },
+                    .action = .{ .arm_decoy = 5 },
+                },
+                .{ .fault_plan = .none, .action = .{ .set_i1 = -1 } },
+                .{ .fault_plan = .none, .action = .{ .set_u1 = 1 } },
+                .{ .fault_plan = .none, .action = .{ .set_enum = .high } },
+                .{ .fault_plan = .none, .action = .{ .set_unaligned = .{ .flag = true, .val = 32 } } },
+                .{ .fault_plan = .none, .action = .{ .set_float = -16.0 } },
+                .{ .fault_plan = .none, .action = .disarm_decoy },
+                .{ .fault_plan = .none, .action = .trigger },
+            };
+            const sig = FailureSignature{
+                .failure_kind = .invariant_violation,
+                .failed_invariant_id = "inv_meta_target",
+                .error_code = "meta_detail",
+                .expected_error_code = "expected_meta",
+            };
+            var res = try shrinkTrace(
+                MetaAction,
+                gpa,
+                &sample,
+                sig,
+                .{ .max_evals = 256, .shrink_enum_tags = true },
+                &oom_rule,
+                MetaRule.eval,
+            );
+            defer res.deinit(gpa);
+            try std.testing.expectEqualStrings("inv_meta_target", res.signature.failed_invariant_id);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, OomCase.run, .{});
 }
