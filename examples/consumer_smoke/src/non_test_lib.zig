@@ -8,12 +8,14 @@ comptime {
 }
 
 const TinyAction = union(enum) {
-    inc: u8,
+    inc: usize,
+    shift: isize,
     reset,
 };
 
 const TinyState = struct {
-    count: u8 = 0,
+    count: usize = 0,
+    offset: isize = 0,
 };
 
 const TinyModel = struct {
@@ -25,16 +27,21 @@ const TinyModel = struct {
     }
 
     pub fn actions(_: *const State, out: []Action) []const Action {
-        if (out.len < 2) return out[0..0];
+        if (out.len < 3) return out[0..0];
         out[0] = .{ .inc = 1 };
-        out[1] = .reset;
-        return out[0..2];
+        out[1] = .{ .shift = -1 };
+        out[2] = .reset;
+        return out[0..3];
     }
 
     pub fn step(state: *State, action: Action) void {
         switch (action) {
             .inc => |d| state.count +%= d,
-            .reset => state.count = 0,
+            .shift => |s| state.offset +%= s,
+            .reset => {
+                state.count = 0;
+                state.offset = 0;
+            },
         }
     }
 
@@ -58,8 +65,12 @@ export fn sinebar_non_test_anchor(seed: u64) u64 {
     var sfa = sinebar.StepFailingAllocator.init(fba.allocator());
     sfa.attachOdometer(&env.odometer);
 
-    // Instantiate core generic functions so Zig type-checks their bodies on 32-bit non-test builds.
-    const step_arr = [_]sinebar.TraceStep(TinyAction){.{ .action = .{ .inc = 1 } }};
+    // Instantiate core generic functions with machine-sized usize/isize fields
+    // so Zig type-checks 32-bit narrowing and hashing paths on non-test builds.
+    const step_arr = [_]sinebar.TraceStep(TinyAction){
+        .{ .action = .{ .inc = 1 } },
+        .{ .action = .{ .shift = -1 } },
+    };
     if (sinebar.encodeTrace(TinyAction, sfa.allocator(), &step_arr)) |bytes| {
         defer sfa.allocator().free(bytes);
         if (sinebar.decodeTrace(TinyAction, sfa.allocator(), bytes)) |decoded| {
@@ -80,7 +91,7 @@ export fn sinebar_non_test_anchor(seed: u64) u64 {
         owned.deinit(sfa.allocator());
     } else |_| {}
 
-    const h = sinebar.canonicalHash(TinyState{ .count = 3 });
+    const h = sinebar.canonicalHash(TinyState{ .count = 3, .offset = -2 });
     const schema = sinebar.actionSchemaHash(TinyAction);
     const profile_tag: u64 = @backingInt(sinebar.activeAuditProfile());
     return h ^ schema ^ profile_tag ^ @as(u64, @intCast(env.clock.nowMonoNs()));

@@ -40,22 +40,40 @@ const SmokeModel = struct {
     }
 };
 
+fn makeHeader(magic: [4]u8, version: u16, schema_hash: u64, step_count: u32) [18]u8 {
+    var hdr: [18]u8 = undefined;
+    @memcpy(hdr[0..4], &magic);
+    std.mem.writeInt(u16, hdr[4..6], version, .little);
+    std.mem.writeInt(u64, hdr[6..14], schema_hash, .little);
+    std.mem.writeInt(u32, hdr[14..18], step_count, .little);
+    return hdr;
+}
+
 fn runHostileSmokeOnTightStack() !void {
     const alloc = std.testing.allocator;
+    const valid_schema = sinebar.actionSchemaHash(SmokeAction);
 
-    // 1. Hostile decodeTrace inputs must fail cleanly without panicking or leaking.
-    const bad_inputs = [_][]const u8{
-        "",
-        "NOPE",
-        "SBTR\x01\x00\x00\x00",
-        "SBTR\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00",
-    };
-    for (bad_inputs) |bytes| {
-        if (sinebar.decodeTrace(SmokeAction, alloc, bytes)) |decoded| {
-            alloc.free(decoded);
-            return error.TestUnexpectedResult;
-        } else |_| {}
-    }
+    // 1. Hostile decodeTrace inputs covering every header and record validation stage.
+    try std.testing.expectError(error.TruncatedTrace, sinebar.decodeTrace(SmokeAction, alloc, ""));
+    try std.testing.expectError(error.TruncatedTrace, sinebar.decodeTrace(SmokeAction, alloc, "SBTR\x01\x00"));
+
+    const bad_magic = makeHeader("NOPE".*, 1, valid_schema, 0);
+    try std.testing.expectError(error.InvalidTraceMagic, sinebar.decodeTrace(SmokeAction, alloc, &bad_magic));
+
+    const bad_version = makeHeader("SBTR".*, 99, valid_schema, 0);
+    try std.testing.expectError(error.UnsupportedTraceVersion, sinebar.decodeTrace(SmokeAction, alloc, &bad_version));
+
+    const bad_schema = makeHeader("SBTR".*, 1, valid_schema ^ 1, 0);
+    try std.testing.expectError(error.ActionSchemaMismatch, sinebar.decodeTrace(SmokeAction, alloc, &bad_schema));
+
+    const oversized_steps = makeHeader("SBTR".*, 1, valid_schema, 1_000_000);
+    try std.testing.expectError(error.TruncatedTrace, sinebar.decodeTrace(SmokeAction, alloc, &oversized_steps));
+
+    var corrupt_rec: [58]u8 = undefined;
+    @memcpy(corrupt_rec[0..18], &makeHeader("SBTR".*, 1, valid_schema, 1));
+    std.mem.writeInt(u32, corrupt_rec[18..22], 36, .little);
+    @memset(corrupt_rec[22..58], 0xAA); // invalid fault plan tag/reserved bytes
+    try std.testing.expectError(error.CorruptTraceRecord, sinebar.decodeTrace(SmokeAction, alloc, &corrupt_rec));
 
     // 2. Hostile shrinkTrace inputs (zero budget + non-reproducing trace).
     const NoFailOracle = struct {

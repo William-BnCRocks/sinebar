@@ -24,7 +24,10 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_unit_tests.step);
 
     const audit_step = b.step("audit", "Run lazy Sinebar consumer smoke matrix and 32-bit non-test cross-compile");
-    if (!enable_audit) return;
+    if (!enable_audit) {
+        audit_step.dependOn(&b.addFail("consumer_smoke: pass -Denable-audit=true to run the lazy Sinebar audit step").step);
+        return;
+    }
 
     const sinebar_build = b.lazyImport(@This(), "sinebar") orelse return;
     const sinebar_dep = try b.dependencyLazy("sinebar", .{});
