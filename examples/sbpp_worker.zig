@@ -17,6 +17,9 @@ const Mode = enum {
     divergent_digest,
     divergent_outcome,
     invariant_fail,
+    exit_before_ack,
+    exit_before_result,
+    shutdown_exit_256,
 };
 
 const WorkerState = struct {
@@ -109,6 +112,9 @@ fn parseMode(arg: []const u8) !Mode {
     if (std.mem.eql(u8, arg, "--mode=divergent-digest")) return .divergent_digest;
     if (std.mem.eql(u8, arg, "--mode=divergent-outcome")) return .divergent_outcome;
     if (std.mem.eql(u8, arg, "--mode=invariant-fail")) return .invariant_fail;
+    if (std.mem.eql(u8, arg, "--mode=exit-before-ack")) return .exit_before_ack;
+    if (std.mem.eql(u8, arg, "--mode=exit-before-result")) return .exit_before_result;
+    if (std.mem.eql(u8, arg, "--mode=shutdown-exit-256")) return .shutdown_exit_256;
     return error.InvalidMode;
 }
 
@@ -143,6 +149,44 @@ pub fn main(init: std.process.Init) !void {
         try stdout_file.writeStreamingAll(init.io, &payload);
         return;
     }
+    if (mode == .exit_before_ack) {
+        var header: [5]u8 = .{ @backingInt(sinebar.diff.FrameType.hello), 14, 0, 0, 0 };
+        const payload = sinebar.diff.encodeHelloPayload(sinebar.actionSchemaHash(raster.WorkerAction));
+        try stdout_file.writeStreamingAll(init.io, &header);
+        try stdout_file.writeStreamingAll(init.io, &payload);
+        return;
+    }
+    if (mode == .exit_before_result) {
+        var header: [5]u8 = .{ @backingInt(sinebar.diff.FrameType.hello), 14, 0, 0, 0 };
+        const payload = sinebar.diff.encodeHelloPayload(sinebar.actionSchemaHash(raster.WorkerAction));
+        try stdout_file.writeStreamingAll(init.io, &header);
+        try stdout_file.writeStreamingAll(init.io, &payload);
+        // Read first STEP frame header + payload, send ACK_START(0), then exit 0 cleanly.
+        const stdin_file = std.Io.File.stdin();
+        var hdr: [5]u8 = undefined;
+        var got: usize = 0;
+        while (got < hdr.len) {
+            var bufs = [_][]u8{hdr[got..]};
+            const n = try stdin_file.readStreaming(init.io, &bufs);
+            if (n == 0) return;
+            got += n;
+        }
+        const len = std.mem.readInt(u32, hdr[1..5], .little);
+        var skip: usize = 0;
+        var discard: [64]u8 = undefined;
+        while (skip < len) {
+            const want = @min(discard.len, len - skip);
+            var bufs = [_][]u8{discard[0..want]};
+            const n = try stdin_file.readStreaming(init.io, &bufs);
+            if (n == 0) return;
+            skip += n;
+        }
+        var ack_hdr: [5]u8 = .{ @backingInt(sinebar.diff.FrameType.ack_start), 4, 0, 0, 0 };
+        var ack_payload: [4]u8 = .{ 0, 0, 0, 0 };
+        try stdout_file.writeStreamingAll(init.io, &ack_hdr);
+        try stdout_file.writeStreamingAll(init.io, &ack_payload);
+        return;
+    }
 
     var state: WorkerState = .{
         .mode = mode,
@@ -163,6 +207,16 @@ pub fn main(init: std.process.Init) !void {
     }
     if (mode == .shutdown_nonzero) {
         std.process.exit(7);
+    }
+    if (mode == .shutdown_exit_256) {
+        if (@import("builtin").os.tag == .windows) {
+            const win = struct {
+                extern "kernel32" fn ExitProcess(uExitCode: std.os.windows.UINT) callconv(.winapi) noreturn;
+            };
+            win.ExitProcess(256);
+        } else {
+            std.process.exit(7);
+        }
     }
     if (mode == .close_stdout_then_hang) {
         stdout_file.close(init.io);

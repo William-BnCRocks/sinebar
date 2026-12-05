@@ -467,5 +467,42 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expect(gc_res.ack_received);
         try std.testing.expectEqualStrings("step_timeout", gc_res.error_detail);
         try std.testing.expect(elapsed_ns < 1_500 * std.time.ns_per_ms);
+
+        // Clean exit (0) before ACK_START or STEP_RESULT is classified as protocol_error, not crash.
+        const eof_ack_cfg: sinebar.SbppChildConfig = .{
+            .argv = &.{ opts.worker_exe_path, "--mode=exit-before-ack" },
+            .startup_timeout_ms = 5_000,
+            .step_timeout_ms = 500,
+        };
+        var eof_ack_res = try Driver.runTrace(io, allocator, &.{.{ .action = .noop }}, eof_ack_cfg, false);
+        defer eof_ack_res.deinit(allocator);
+        try std.testing.expectEqual(sinebar.SbppRunStatus.protocol_error, eof_ack_res.status);
+        try std.testing.expect(!eof_ack_res.ack_received);
+
+        const eof_res_cfg: sinebar.SbppChildConfig = .{
+            .argv = &.{ opts.worker_exe_path, "--mode=exit-before-result" },
+            .startup_timeout_ms = 5_000,
+            .step_timeout_ms = 500,
+        };
+        var eof_res_out = try Driver.runTrace(io, allocator, &.{.{ .action = .noop }}, eof_res_cfg, false);
+        defer eof_res_out.deinit(allocator);
+        try std.testing.expectEqual(sinebar.SbppRunStatus.protocol_error, eof_res_out.status);
+        try std.testing.expect(eof_res_out.ack_received);
+        try std.testing.expectEqualStrings("unexpected_eof_before_result", eof_res_out.error_detail);
+
+        // Nonzero exit 256 on Windows (low byte 0) must still fail as crash with full exit code preserved.
+        const exit256_cfg: sinebar.SbppChildConfig = .{
+            .argv = &.{ opts.worker_exe_path, "--mode=shutdown-exit-256" },
+            .startup_timeout_ms = 5_000,
+            .step_timeout_ms = 500,
+        };
+        var exit256_res = try Driver.runTrace(io, allocator, &.{.{ .action = .noop }}, exit256_cfg, false);
+        defer exit256_res.deinit(allocator);
+        try std.testing.expectEqual(sinebar.SbppRunStatus.crash, exit256_res.status);
+        try std.testing.expectEqualStrings("nonzero_exit_on_shutdown", exit256_res.error_detail);
+        if (@import("builtin").os.tag == .windows) {
+            try std.testing.expectEqual(@as(std.process.Child.Term, .{ .unknown = 256 }), exit256_res.term.?);
+            try std.testing.expectEqualStrings("exit_nonzero_wide", exit256_res.signature().?.error_code);
+        }
     }
 }

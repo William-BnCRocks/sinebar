@@ -401,10 +401,29 @@ fn crashTermErrorCode(term: ?std.process.Child.Term, fallback: []const u8) []con
                 break :blk "stopped_other";
             },
             .exited => |code| if (code == 0) fallback else exit_code_names[code],
-            .unknown => "unknown_term",
+            .unknown => |code| if (code == 0)
+                fallback
+            else if (code < exit_code_names.len)
+                exit_code_names[code]
+            else
+                "exit_nonzero_wide",
         };
     }
     return fallback;
+}
+
+fn isHostStartupError(detail: []const u8) bool {
+    return std.mem.eql(u8, detail, "spawn_failed") or
+        std.mem.eql(u8, detail, "missing_child_id") or
+        std.mem.eql(u8, detail, "job_create_failed") or
+        std.mem.eql(u8, detail, "job_assign_failed") or
+        std.mem.eql(u8, detail, "resume_failed") or
+        std.mem.eql(u8, detail, "watchdog_spawn_failed") or
+        std.mem.eql(u8, detail, "missing_stdin_pipe") or
+        std.mem.eql(u8, detail, "missing_stdout_pipe") or
+        std.mem.eql(u8, detail, "hello_read_io_error") or
+        std.mem.eql(u8, detail, "wait_failed") or
+        std.mem.eql(u8, detail, "shutdown_drain_io_error");
 }
 
 pub const ChildRunResult = struct {
@@ -428,7 +447,11 @@ pub const ChildRunResult = struct {
             .passed => null,
             .startup_error => .{
                 .failure_kind = .startup_error,
-                .origin = .sut,
+                .origin = if (isHostStartupError(self.error_detail)) .runner else .sut,
+                .failed_invariant_id = if (isHostStartupError(self.error_detail))
+                    "sbpp_host_startup_error"
+                else
+                    "sbpp_child_startup_error",
                 .error_code = self.error_detail,
             },
             .crash => .{
@@ -494,12 +517,26 @@ pub const CrossBinaryResult = struct {
             .passed => null,
             .ref_failed => blk: {
                 var sig = self.ref_result.signature() orelse break :blk null;
-                if (sig.origin != .runner) sig.origin = .model;
+                if (sig.origin == .runner) {
+                    sig.failed_invariant_id = switch (self.ref_result.status) {
+                        .startup_error => "ref_runner_startup_error",
+                        else => "ref_runner_protocol_error",
+                    };
+                } else {
+                    sig.origin = .model;
+                }
                 break :blk sig;
             },
             .cand_failed => blk: {
                 var sig = self.cand_result.signature() orelse break :blk null;
-                if (sig.origin != .runner) sig.origin = .sut;
+                if (sig.origin == .runner) {
+                    sig.failed_invariant_id = switch (self.cand_result.status) {
+                        .startup_error => "cand_runner_startup_error",
+                        else => "cand_runner_protocol_error",
+                    };
+                } else {
+                    sig.origin = .sut;
+                }
                 break :blk sig;
             },
             .digest_mismatch => .{
@@ -556,6 +593,20 @@ const win_pipe = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn TerminateJobObject(
         hJob: std.os.windows.HANDLE,
         uExitCode: std.os.windows.UINT,
+    ) callconv(.winapi) std.os.windows.BOOL;
+
+    extern "kernel32" fn ResumeThread(
+        hThread: std.os.windows.HANDLE,
+    ) callconv(.winapi) std.os.windows.DWORD;
+
+    extern "kernel32" fn GetExitCodeProcess(
+        hProcess: std.os.windows.HANDLE,
+        lpExitCode: *std.os.windows.DWORD,
+    ) callconv(.winapi) std.os.windows.BOOL;
+
+    extern "kernel32" fn CancelIoEx(
+        hFile: std.os.windows.HANDLE,
+        lpOverlapped: ?*anyopaque,
     ) callconv(.winapi) std.os.windows.BOOL;
 } else struct {};
 
@@ -726,8 +777,10 @@ fn writeAllFileDeadline(
     deadline: std.Io.Timestamp,
 ) WriteDeadlineStatus {
     // POSIX guarantees `PIPE_BUF >= 512` bytes are writable without blocking
-    // whenever `poll(POLL.OUT)` reports readiness.
-    const posix_chunk_cap: usize = 512;
+    // whenever `poll(POLL.OUT)` reports readiness. On Windows, bounded 4 KiB
+    // chunks combined with StepWatchdog's `CancelIoEx` + `TerminateJobObject`
+    // ensure blocked writes abort promptly on deadline expiry.
+    const chunk_cap: usize = if (builtin.os.tag == .windows) 4096 else 512;
     var written: usize = 0;
     while (written < data.len) {
         switch (waitPipeWritableDeadline(file, io, deadline)) {
@@ -736,13 +789,19 @@ fn writeAllFileDeadline(
             .timed_out => return .timed_out,
             .io_error => return .io_error,
         }
-        const chunk_len = if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        const chunk_len = if (builtin.os.tag == .wasi)
             data.len - written
         else
-            @min(data.len - written, posix_chunk_cap);
-        const n = file.writeStreaming(io, &.{}, &.{data[written .. written + chunk_len]}, 1) catch |err| switch (err) {
-            error.BrokenPipe => return .broken_pipe,
-            else => return .io_error,
+            @min(data.len - written, chunk_cap);
+        const n = file.writeStreaming(io, &.{}, &.{data[written .. written + chunk_len]}, 1) catch |err| {
+            if (builtin.os.tag == .windows and remainingDeadlineNs(io, deadline) <= 0) {
+                return .timed_out;
+            }
+            return switch (err) {
+                error.BrokenPipe => .broken_pipe,
+                error.Canceled => .timed_out,
+                else => .io_error,
+            };
         };
         if (n == 0) return .io_error;
         written += n;
@@ -945,6 +1004,7 @@ const StepWatchdog = struct {
     io: std.Io,
     child_id: std.process.Child.Id,
     job: JobHandle = if (builtin.os.tag == .windows) null else {},
+    stdin_handle: if (builtin.os.tag == .windows) ?std.os.windows.HANDLE else void = if (builtin.os.tag == .windows) null else {},
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     armed: bool = false,
@@ -954,6 +1014,22 @@ const StepWatchdog = struct {
     shutdown: bool = false,
     timed_out: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+
+    fn setStdinHandle(self: *StepWatchdog, handle: if (builtin.os.tag == .windows) ?std.os.windows.HANDLE else void) void {
+        if (builtin.os.tag == .windows) {
+            self.mutex.lockUncancelable(self.io);
+            self.stdin_handle = handle;
+            self.mutex.unlock(self.io);
+        }
+    }
+
+    fn clearStdinHandle(self: *StepWatchdog) void {
+        if (builtin.os.tag == .windows) {
+            self.mutex.lockUncancelable(self.io);
+            self.stdin_handle = null;
+            self.mutex.unlock(self.io);
+        }
+    }
 
     fn start(self: *StepWatchdog) !void {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
@@ -1022,7 +1098,13 @@ const StepWatchdog = struct {
             if (self.immediate_fire) {
                 self.timed_out.store(true, .release);
                 self.armed = false;
+                if (builtin.os.tag == .windows) {
+                    if (self.stdin_handle) |h| _ = win_pipe.CancelIoEx(h, null);
+                }
                 forceTerminateChildId(self.child_id, self.job);
+                if (builtin.os.tag == .windows) {
+                    if (self.stdin_handle) |h| _ = win_pipe.CancelIoEx(h, null);
+                }
                 return;
             }
             const timeout: std.Io.Timeout = .{
@@ -1036,7 +1118,13 @@ const StepWatchdog = struct {
                     if (!self.shutdown and self.armed and self.epoch == armed_epoch) {
                         self.timed_out.store(true, .release);
                         self.armed = false;
+                        if (builtin.os.tag == .windows) {
+                            if (self.stdin_handle) |h| _ = win_pipe.CancelIoEx(h, null);
+                        }
                         forceTerminateChildId(self.child_id, self.job);
+                        if (builtin.os.tag == .windows) {
+                            if (self.stdin_handle) |h| _ = win_pipe.CancelIoEx(h, null);
+                        }
                         return;
                     }
                 },
@@ -1230,10 +1318,21 @@ pub fn SbppDriver(comptime Action: type) type {
                         const status = std.os.windows.ntdll.NtWaitForSingleObject(id, .FALSE, &wait_100ns);
                         switch (status) {
                             .WAIT_0 => {
-                                const term = child.wait(io) catch {
+                                var raw_exit: std.os.windows.DWORD = 0;
+                                const got_exit = win_pipe.GetExitCodeProcess(id, &raw_exit) != .FALSE;
+                                const waited_term = child.wait(io) catch {
                                     forceKillAndReapChild(child, job, io);
                                     return .{ .timed_out = false, .wait_failed = true, .term = null };
                                 };
+                                if (!got_exit) {
+                                    return .{ .timed_out = false, .wait_failed = true, .term = null };
+                                }
+                                const term: std.process.Child.Term = if (raw_exit > std.math.maxInt(u8))
+                                    .{ .unknown = raw_exit }
+                                else if (raw_exit != 0)
+                                    .{ .exited = @intCast(raw_exit) }
+                                else
+                                    waited_term;
                                 return .{ .timed_out = false, .wait_failed = false, .term = term };
                             },
                             .TIMEOUT => {
@@ -1299,6 +1398,7 @@ pub fn SbppDriver(comptime Action: type) type {
             timeout_ms: u64,
         ) ShutdownOutcome {
             const job = watchdog.job;
+            watchdog.clearStdinHandle();
             closeStdin(child, io);
             const deadline = watchdog.arm(timeout_ms);
             var drain_timed_out = false;
@@ -1357,6 +1457,7 @@ pub fn SbppDriver(comptime Action: type) type {
             watchdog_stopped: *bool,
             io: std.Io,
         ) void {
+            watchdog.clearStdinHandle();
             closeStdin(child, io);
             if (!watchdog_stopped.*) {
                 watchdog.stop();
@@ -1370,16 +1471,225 @@ pub fn SbppDriver(comptime Action: type) type {
         /// Classifies `startup_error`, `crash`, `timeout`, `invariant_fail`,
         /// `protocol_error`, and `passed`. When `record_digests` is `true`,
         /// caller must call `result.deinit(allocator)`.
-        fn canLaunchExecutable(io: std.Io, argv: []const []const u8) bool {
-            if (argv.len == 0 or argv[0].len == 0) return false;
-            if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return true;
-            const exe = argv[0];
-            if (std.mem.indexOfScalar(u8, exe, '/') != null) {
-                const stat = std.Io.Dir.cwd().statFile(io, exe, .{}) catch return false;
-                if (stat.kind == .directory) return false;
-                std.Io.Dir.cwd().access(io, exe, .{ .execute = true }) catch return false;
+        fn spawnLinuxWorker(
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            argv: []const []const u8,
+        ) error{ OutOfMemory, SpawnFailed }!std.process.Child {
+            if (builtin.os.tag != .linux) unreachable;
+            if (argv.len == 0 or argv[0].len == 0) return error.SpawnFailed;
+
+            const linux = std.os.linux;
+            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            const argv_z = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
+            for (argv, 0..) |arg, i| {
+                argv_z[i] = (try arena.dupeSentinel(u8, arg, 0)).ptr;
             }
-            return true;
+
+            const default_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+            var path_env: []const u8 = default_path;
+            var envp_ptr: [*:null]const ?[*:0]const u8 = undefined;
+
+            if (builtin.link_libc) {
+                envp_ptr = @ptrCast(std.c.environ);
+                var i: usize = 0;
+                while (std.c.environ[i]) |entry| : (i += 1) {
+                    const s = std.mem.span(entry);
+                    if (std.mem.startsWith(u8, s, "PATH=")) {
+                        path_env = s["PATH=".len..];
+                        break;
+                    }
+                }
+            } else {
+                var env_bytes: std.ArrayList(u8) = .empty;
+                if (std.Io.Dir.openFileAbsolute(io, "/proc/self/environ", .{})) |ef| {
+                    defer ef.close(io);
+                    var tmp: [4096]u8 = undefined;
+                    while (true) {
+                        var bufs = [_][]u8{&tmp};
+                        const n = ef.readStreaming(io, &bufs) catch break;
+                        if (n == 0) break;
+                        try env_bytes.appendSlice(arena, tmp[0..n]);
+                    }
+                } else |_| {}
+                // Ensure trailing NUL if non-empty.
+                if (env_bytes.items.len > 0 and env_bytes.items[env_bytes.items.len - 1] != 0) {
+                    try env_bytes.append(arena, 0);
+                }
+                var env_ptrs: std.ArrayList(?[*:0]const u8) = .empty;
+                var start: usize = 0;
+                for (env_bytes.items, 0..) |b, idx| {
+                    if (b == 0) {
+                        if (idx > start) {
+                            const entry: [*:0]const u8 = @ptrCast(env_bytes.items.ptr + start);
+                            const slice = env_bytes.items[start..idx];
+                            if (std.mem.startsWith(u8, slice, "PATH=")) {
+                                path_env = slice["PATH=".len..];
+                            }
+                            try env_ptrs.append(arena, entry);
+                        }
+                        start = idx + 1;
+                    }
+                }
+                try env_ptrs.append(arena, null);
+                envp_ptr = @ptrCast(env_ptrs.items.ptr);
+            }
+
+            var stdin_pipe: [2]linux.fd_t = .{ -1, -1 };
+            var stdout_pipe: [2]linux.fd_t = .{ -1, -1 };
+            var err_pipe: [2]linux.fd_t = .{ -1, -1 };
+            var dev_null: linux.fd_t = -1;
+
+            const closeIfOpen = struct {
+                fn f(fd: *linux.fd_t) void {
+                    if (fd.* >= 0) {
+                        _ = linux.close(fd.*);
+                        fd.* = -1;
+                    }
+                }
+            }.f;
+
+            errdefer {
+                closeIfOpen(&stdin_pipe[0]);
+                closeIfOpen(&stdin_pipe[1]);
+                closeIfOpen(&stdout_pipe[0]);
+                closeIfOpen(&stdout_pipe[1]);
+                closeIfOpen(&err_pipe[0]);
+                closeIfOpen(&err_pipe[1]);
+                closeIfOpen(&dev_null);
+            }
+
+            if (linux.errno(linux.pipe2(&stdin_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
+            if (linux.errno(linux.pipe2(&stdout_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
+            if (linux.errno(linux.pipe2(&err_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
+
+            const null_rc = linux.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+            if (linux.errno(null_rc) != .SUCCESS) return error.SpawnFailed;
+            dev_null = @intCast(null_rc);
+
+            const fork_rc = linux.fork();
+            if (linux.errno(fork_rc) != .SUCCESS) return error.SpawnFailed;
+            const pid: linux.pid_t = @intCast(fork_rc);
+
+            if (pid == 0) {
+                // Child process: isolate process group, wire stdio, and exec.
+                const bail = struct {
+                    fn f(ep: linux.fd_t) noreturn {
+                        const marker = [_]u8{1};
+                        _ = linux.write(ep, &marker, 1);
+                        linux.exit_group(127);
+                    }
+                }.f;
+
+                var c_err = err_pipe[1];
+                var c_stdin = stdin_pipe[0];
+                var c_stdout = stdout_pipe[1];
+                var c_null = dev_null;
+
+                // Relocate any child-side fd < 3 so dup2 onto 0/1/2 never
+                // clobbers another pipe or becomes a no-op that retains CLOEXEC.
+                const moveAboveStdio = struct {
+                    fn f(fd: *linux.fd_t) bool {
+                        if (fd.* >= 3) return true;
+                        const dup_rc = linux.fcntl(fd.*, std.posix.F.DUPFD_CLOEXEC, @as(usize, 3));
+                        if (linux.errno(dup_rc) != .SUCCESS) return false;
+                        _ = linux.close(fd.*);
+                        fd.* = @intCast(dup_rc);
+                        return true;
+                    }
+                }.f;
+
+                if (!moveAboveStdio(&c_err)) bail(c_err);
+                if (!moveAboveStdio(&c_stdin)) bail(c_err);
+                if (!moveAboveStdio(&c_stdout)) bail(c_err);
+                if (!moveAboveStdio(&c_null)) bail(c_err);
+
+                if (linux.errno(linux.setpgid(0, 0)) != .SUCCESS) bail(c_err);
+                if (linux.errno(linux.dup2(c_stdin, 0)) != .SUCCESS) bail(c_err);
+                if (linux.errno(linux.dup2(c_stdout, 1)) != .SUCCESS) bail(c_err);
+                if (linux.errno(linux.dup2(c_null, 2)) != .SUCCESS) bail(c_err);
+
+                const arg0 = argv[0];
+                if (std.mem.indexOfScalar(u8, arg0, '/') != null) {
+                    _ = linux.execve(argv_z[0].?, argv_z.ptr, envp_ptr);
+                } else {
+                    var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+                    var it = std.mem.tokenizeScalar(u8, path_env, ':');
+                    while (it.next()) |dir| {
+                        const full_len = dir.len + 1 + arg0.len;
+                        if (full_len + 1 > path_buf.len) continue;
+                        @memcpy(path_buf[0..dir.len], dir);
+                        path_buf[dir.len] = '/';
+                        @memcpy(path_buf[dir.len + 1 .. full_len], arg0);
+                        path_buf[full_len] = 0;
+                        const full_z: [*:0]const u8 = @ptrCast(path_buf[0..full_len :0].ptr);
+                        const rc = linux.execve(full_z, argv_z.ptr, envp_ptr);
+                        switch (linux.errno(rc)) {
+                            .NOENT, .NOTDIR, .ACCES => continue,
+                            else => break,
+                        }
+                    }
+                }
+                bail(c_err);
+            }
+
+            // Parent process: close child-only fds immediately.
+            closeIfOpen(&err_pipe[1]);
+            closeIfOpen(&stdin_pipe[0]);
+            closeIfOpen(&stdout_pipe[1]);
+            closeIfOpen(&dev_null);
+
+            // Check err_pipe: EOF means execve succeeded (CLOEXEC closed write end);
+            // any byte means execve failed and we must close parent pipes and reap.
+            var err_byte: [1]u8 = undefined;
+            var exec_failed = false;
+            while (true) {
+                const rc = linux.read(err_pipe[0], &err_byte, 1);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc > 0) exec_failed = true;
+                        break;
+                    },
+                    .INTR => continue,
+                    else => {
+                        exec_failed = true;
+                        break;
+                    },
+                }
+            }
+            closeIfOpen(&err_pipe[0]);
+
+            if (exec_failed) {
+                closeIfOpen(&stdin_pipe[1]);
+                closeIfOpen(&stdout_pipe[0]);
+                var status: i32 = 0;
+                while (true) {
+                    const rc = linux.waitpid(pid, &status, 0);
+                    switch (linux.errno(rc)) {
+                        .SUCCESS => break,
+                        .INTR => continue,
+                        else => break,
+                    }
+                }
+                return error.SpawnFailed;
+            }
+
+            const parent_stdin_fd = stdin_pipe[1];
+            const parent_stdout_fd = stdout_pipe[0];
+            stdin_pipe[1] = -1;
+            stdout_pipe[0] = -1;
+
+            return .{
+                .id = pid,
+                .thread_handle = {},
+                .stdin = .{ .handle = parent_stdin_fd, .flags = .{ .nonblocking = false } },
+                .stdout = .{ .handle = parent_stdout_fd, .flags = .{ .nonblocking = false } },
+                .stderr = null,
+                .request_resource_usage_statistics = false,
+            };
         }
 
         pub fn runTrace(
@@ -1389,24 +1699,35 @@ pub fn SbppDriver(comptime Action: type) type {
             cfg: ChildConfig,
             record_digests: bool,
         ) error{OutOfMemory}!ChildRunResult {
-            if (!canLaunchExecutable(io, cfg.argv)) {
+            if (cfg.argv.len == 0 or cfg.argv[0].len == 0) {
                 return .{
                     .status = .startup_error,
                     .error_detail = "spawn_failed",
                 };
             }
-            var child = std.process.spawn(io, .{
-                .argv = cfg.argv,
-                .stdin = .pipe,
-                .stdout = .pipe,
-                .stderr = .ignore,
-                .pgid = if (builtin.os.tag == .windows or builtin.os.tag == .wasi) null else 0,
-            }) catch {
-                return .{
-                    .status = .startup_error,
-                    .error_detail = "spawn_failed",
+            var child = if (builtin.os.tag == .linux)
+                spawnLinuxWorker(io, allocator, cfg.argv) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.SpawnFailed => return .{
+                        .status = .startup_error,
+                        .error_detail = "spawn_failed",
+                    },
+                }
+            else
+                std.process.spawn(io, .{
+                    .argv = cfg.argv,
+                    .stdin = .pipe,
+                    .stdout = .pipe,
+                    .stderr = .ignore,
+                    .pgid = if (builtin.os.tag == .windows or builtin.os.tag == .wasi) null else 0,
+                    .start_suspended = builtin.os.tag == .windows,
+                }) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return .{
+                        .status = .startup_error,
+                        .error_detail = "spawn_failed",
+                    };
                 };
-            };
 
             const child_id = child.id orelse {
                 forceKillAndReapChild(&child, if (builtin.os.tag == .windows) null else {}, io);
@@ -1417,14 +1738,30 @@ pub fn SbppDriver(comptime Action: type) type {
             };
 
             var job: JobHandle = if (builtin.os.tag == .windows) blk: {
-                const h = win_pipe.CreateJobObjectW(null, null);
-                if (h) |jh| {
-                    if (win_pipe.AssignProcessToJobObject(jh, child_id) == .FALSE) {
-                        std.os.windows.CloseHandle(jh);
-                        break :blk null;
-                    }
+                const jh = win_pipe.CreateJobObjectW(null, null) orelse {
+                    forceKillAndReapChild(&child, null, io);
+                    return .{
+                        .status = .startup_error,
+                        .error_detail = "job_create_failed",
+                    };
+                };
+                if (win_pipe.AssignProcessToJobObject(jh, child_id) == .FALSE) {
+                    std.os.windows.CloseHandle(jh);
+                    forceKillAndReapChild(&child, null, io);
+                    return .{
+                        .status = .startup_error,
+                        .error_detail = "job_assign_failed",
+                    };
                 }
-                break :blk h;
+                if (win_pipe.ResumeThread(child.thread_handle) == std.math.maxInt(std.os.windows.DWORD)) {
+                    forceKillAndReapChild(&child, jh, io);
+                    std.os.windows.CloseHandle(jh);
+                    return .{
+                        .status = .startup_error,
+                        .error_detail = "resume_failed",
+                    };
+                }
+                break :blk jh;
             } else {};
             defer if (builtin.os.tag == .windows) {
                 if (job) |jh| {
@@ -1448,6 +1785,7 @@ pub fn SbppDriver(comptime Action: type) type {
             };
             var watchdog_stopped = false;
             defer {
+                watchdog.clearStdinHandle();
                 if (!watchdog_stopped) watchdog.stop();
                 if (child.id != null) forceKillAndReapChild(&child, job, io);
             }
@@ -1459,6 +1797,9 @@ pub fn SbppDriver(comptime Action: type) type {
                     .error_detail = "missing_stdin_pipe",
                 };
             };
+            if (builtin.os.tag == .windows) {
+                watchdog.setStdinHandle(stdin_file.handle);
+            }
             const stdout_file = child.stdout orelse {
                 killAndReap(&child, &watchdog, &watchdog_stopped, io);
                 return .{
@@ -1645,6 +1986,16 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = if (shut.wait_failed) "wait_failed" else "shutdown_drain_io_error",
                             };
                         }
+                        if (if (shut.term) |t| t.success() else false) {
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx,
+                                .failed_step_index = idx,
+                                .ack_received = false,
+                                .term = shut.term,
+                                .error_detail = "unexpected_eof_on_step_write",
+                            };
+                        }
                         return .{
                             .status = .crash,
                             .steps_executed = idx,
@@ -1771,14 +2122,17 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = if (shut.wait_failed) "wait_failed" else "shutdown_drain_io_error",
                             };
                         }
-                        if (ack_res == .truncated and (if (shut.term) |t| t.success() else false)) {
+                        if (if (shut.term) |t| t.success() else false) {
                             return .{
                                 .status = .protocol_error,
                                 .steps_executed = idx,
                                 .failed_step_index = idx,
                                 .ack_received = false,
                                 .term = shut.term,
-                                .error_detail = "truncated_ack_frame",
+                                .error_detail = if (ack_res == .truncated)
+                                    "truncated_ack_frame"
+                                else
+                                    "unexpected_eof_before_ack",
                             };
                         }
                         return .{
@@ -1935,14 +2289,17 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = if (shut.wait_failed) "wait_failed" else "shutdown_drain_io_error",
                             };
                         }
-                        if (res_frame == .truncated and (if (shut.term) |t| t.success() else false)) {
+                        if (if (shut.term) |t| t.success() else false) {
                             return .{
                                 .status = .protocol_error,
                                 .steps_executed = idx + 1,
                                 .failed_step_index = idx,
                                 .ack_received = true,
                                 .term = shut.term,
-                                .error_detail = "truncated_result_frame",
+                                .error_detail = if (res_frame == .truncated)
+                                    "truncated_result_frame"
+                                else
+                                    "unexpected_eof_before_result",
                             };
                         }
                         return .{
@@ -2431,4 +2788,89 @@ test "diff: crashTermErrorCode distinguishes exit codes and handles unnamed sign
         .error_detail = "step_crash",
     };
     try std.testing.expectEqualStrings("sig_60", rt_res.signature().?.error_code);
+}
+
+test "diff: CrossBinaryResult.signature keeps runner origin and isolates ref vs cand sides" {
+    const ref_proto: CrossBinaryResult = .{
+        .status = .ref_failed,
+        .ref_result = .{ .status = .protocol_error, .error_detail = "unexpected_trailing_stdout" },
+        .cand_result = .{ .status = .passed },
+    };
+    const cand_proto: CrossBinaryResult = .{
+        .status = .cand_failed,
+        .ref_result = .{ .status = .passed },
+        .cand_result = .{ .status = .protocol_error, .error_detail = "unexpected_trailing_stdout" },
+    };
+    const ref_sig = ref_proto.signature().?;
+    const cand_sig = cand_proto.signature().?;
+    try std.testing.expectEqual(shrink.FailureOrigin.runner, ref_sig.origin);
+    try std.testing.expectEqual(shrink.FailureOrigin.runner, cand_sig.origin);
+    try std.testing.expect(!ref_sig.eql(cand_sig));
+    try std.testing.expectEqualStrings("ref_runner_protocol_error", ref_sig.failed_invariant_id);
+    try std.testing.expectEqualStrings("cand_runner_protocol_error", cand_sig.failed_invariant_id);
+
+    // Host startup errors keep .runner origin and distinct side tags; child handshake errors map to .model / .sut.
+    const ref_host_start: CrossBinaryResult = .{
+        .status = .ref_failed,
+        .ref_result = .{ .status = .startup_error, .error_detail = "spawn_failed" },
+        .cand_result = .{ .status = .passed },
+    };
+    const cand_host_start: CrossBinaryResult = .{
+        .status = .cand_failed,
+        .ref_result = .{ .status = .passed },
+        .cand_result = .{ .status = .startup_error, .error_detail = "spawn_failed" },
+    };
+    try std.testing.expectEqual(shrink.FailureOrigin.runner, ref_host_start.signature().?.origin);
+    try std.testing.expectEqual(shrink.FailureOrigin.runner, cand_host_start.signature().?.origin);
+    try std.testing.expect(!ref_host_start.signature().?.eql(cand_host_start.signature().?));
+
+    const ref_child_start: CrossBinaryResult = .{
+        .status = .ref_failed,
+        .ref_result = .{ .status = .startup_error, .error_detail = "bad_hello_magic" },
+        .cand_result = .{ .status = .passed },
+    };
+    try std.testing.expectEqual(shrink.FailureOrigin.model, ref_child_start.signature().?.origin);
+
+    // Wide nonzero Windows exit code (e.g. 256) preserved in .unknown is never collapsed to fallback.
+    try std.testing.expectEqualStrings("exit_nonzero_wide", crashTermErrorCode(.{ .unknown = 256 }, "step_crash"));
+}
+
+test "diff: Linux failed bare-name launch reaps child and closes pipes" {
+    if (builtin.os.tag != .linux) return;
+    const Action = union(enum) { noop: void };
+    const Driver = SbppDriver(Action);
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const countOpenFds = struct {
+        fn f(io_ctx: std.Io) usize {
+            var dir = std.Io.Dir.openDirAbsolute(io_ctx, "/proc/self/fd", .{ .iterate = true }) catch return 0;
+            defer dir.close(io_ctx);
+            var it = dir.iterate();
+            var count: usize = 0;
+            while (it.next(io_ctx) catch null) |_| count += 1;
+            return count;
+        }
+    }.f;
+
+    const fds_before = countOpenFds(io);
+    const cfg: ChildConfig = .{
+        .argv = &.{"sinebar_nonexistent_bare_binary_xyz_99999"},
+        .startup_timeout_ms = 500,
+        .step_timeout_ms = 500,
+    };
+    for (0..4) |_| {
+        var res = try Driver.runTrace(io, allocator, &.{}, cfg, false);
+        defer res.deinit(allocator);
+        try std.testing.expectEqual(RunStatus.startup_error, res.status);
+        try std.testing.expectEqualStrings("spawn_failed", res.error_detail);
+        try std.testing.expectEqual(shrink.FailureOrigin.runner, res.signature().?.origin);
+    }
+
+    // No waitable zombie child left behind and no FD growth.
+    var status: i32 = 0;
+    const wrc = std.os.linux.waitpid(-1, &status, std.posix.W.NOHANG);
+    try std.testing.expect(std.os.linux.errno(wrc) == .CHILD or wrc == 0);
+    const fds_after = countOpenFds(io);
+    try std.testing.expectEqual(fds_before, fds_after);
 }
