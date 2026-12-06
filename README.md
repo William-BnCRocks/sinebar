@@ -15,7 +15,7 @@ Instead of chasing flaky bugs across wall-clock timers, random seeds, and `Relea
 
 ## Quick Start
 
-Status: Early development (`v0.0.0`) · Minimum toolchain: **Zig 0.17.1+** · Zero external dependencies.
+Status: `v0.1.0` · Minimum toolchain: **Zig 0.17.1+** · Zero external dependencies.
 
 When working in a local clone of this repository (`.githooks/` applies to clones only and is not needed when consuming Sinebar as a dependency):
 
