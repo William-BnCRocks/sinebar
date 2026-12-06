@@ -68,6 +68,8 @@ pub const SymId = hash.SymId;
 pub const canonicalOrder = hash.canonicalOrder;
 /// In-place deterministic sort for unordered fixed-slot pools inside `Model.canonicalize`.
 pub const sortCanonicalPool = hash.sortCanonicalPool;
+/// Comptime predicate reporting whether `canonicalizeSymIds` can traverse every `SymId` inside `T`.
+pub const canCanonicalizeSymIds = hash.canCanonicalizeSymIds;
 /// Renumbers occurrences of a `SymId` type by first appearance inside `Model.canonicalize`.
 pub const canonicalizeSymIds = hash.canonicalizeSymIds;
 
