@@ -1174,6 +1174,7 @@ pub const SimIo = struct {
         vt.clockResolution = clockResolution;
         vt.sleep = sleep;
         vt.checkCancel = checkCancel;
+        vt.operate = operate;
         vt.dirCreateDir = dirCreateDir;
         vt.dirCreateDirPath = dirCreateDirPath;
         vt.dirCreateDirPathOpen = dirCreateDirPathOpen;
@@ -1199,6 +1200,7 @@ pub const SimIo = struct {
         vt.fileSetPermissions = fileSetPermissions;
         vt.fileHardLink = fileHardLink;
         vt.netListenIp = netListenIp;
+        vt.netAccept = netAccept;
         vt.netBindIp = netBindIp;
         vt.netClose = netClose;
         break :blk vt;
@@ -1262,6 +1264,23 @@ pub const SimIo = struct {
             .ctime = ts,
             .block_size = 4096,
         };
+    }
+
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            switch (operation) {
+                .file_read_streaming,
+                .file_write_streaming,
+                .net_read,
+                .net_write,
+                .net_receive,
+                .net_send,
+                => return inner.vtable.operate(inner.userdata, operation),
+                .device_io_control => {},
+            }
+        }
+        return std.Io.failing.vtable.operate(std.Io.failing.userdata, operation);
     }
 
     fn dirCreateDir(
@@ -1383,6 +1402,9 @@ pub const SimIo = struct {
     ) std.Io.Dir.CreateFileAtomicError!std.Io.File.Atomic {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         try self.checkPosixMode(options.permissions, self.policy.max_file_mode);
+        if (options.make_path and std.Io.Dir.path.dirname(sub_path) != null) {
+            try self.checkPosixMode(.default_dir, self.policy.max_dir_mode);
+        }
         if (self.inner) |inner| {
             return inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, options);
         }
@@ -1596,6 +1618,18 @@ pub const SimIo = struct {
             return inner.vtable.netListenIp(inner.userdata, address, options);
         }
         return std.Io.failing.vtable.netListenIp(std.Io.failing.userdata, address, options);
+    }
+
+    fn netAccept(
+        userdata: ?*anyopaque,
+        server: std.Io.net.Socket.Handle,
+        options: std.Io.net.Server.AcceptOptions,
+    ) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            return inner.vtable.netAccept(inner.userdata, server, options);
+        }
+        return std.Io.failing.vtable.netAccept(std.Io.failing.userdata, server, options);
     }
 
     fn netBindIp(
@@ -2248,8 +2282,11 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
     var sub = try tmp.dir.openDir(io, "vault", .{});
     defer sub.close(io);
 
-    var f = try sub.createFile(io, "token.bin", .{ .permissions = priv_file_perms });
+    var f = try sub.createFile(io, "token.bin", .{ .read = true, .permissions = priv_file_perms });
     defer f.close(io);
+
+    // Streaming file write delegates through SimIo.operate to inner std.Io.
+    try f.writeStreamingAll(io, "secret");
 
     const st = try f.stat(io);
     try std.testing.expectEqual(@as(u64, 1), sim.host_stats.insecure_modes_injected);
@@ -2257,9 +2294,19 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
     if (comptime @hasDecl(std.Io.File.Permissions, "toMode")) {
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), st.permissions.toMode());
         try f.setPermissions(io, std.Io.File.Permissions.fromMode(0o600));
+        // Atomic make_path with a nested parent uses default_dir (0o777), which max_dir_mode (0o700) must reject.
+        try std.testing.expectError(
+            error.AccessDenied,
+            sub.createFileAtomic(io, "nested/atomic.bin", .{
+                .permissions = priv_file_perms,
+                .make_path = true,
+                .replace = true,
+            }),
+        );
+        try std.testing.expectEqual(@as(u64, 1), sim.host_stats.permissive_mode_attempts);
     }
 
-    // Atomic file creation + replace works end-to-end through initWrapping.
+    // Atomic file creation + replace without make_path works end-to-end through initWrapping.
     var atomic = try sub.createFileAtomic(io, "atomic.bin", .{
         .permissions = priv_file_perms,
         .replace = true,
