@@ -10,6 +10,7 @@
         "src",
         "examples",
         "tools",
+        "vectors",
         "LICENSE",
         "README.md",
         "CHANGELOG.md",
