@@ -90,6 +90,29 @@ pub const FailureSignature = struct {
         self.error_code = "";
         self.expected_error_code = "";
     }
+
+    /// Formats a human-readable summary of this failure signature for `{f}`.
+    /// String fields (`failed_invariant_id`, `error_code`, `expected_error_code`)
+    /// are printed as text rather than raw byte arrays.
+    pub fn format(self: FailureSignature, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("kind={s} origin={s} oom={any}", .{
+            @tagName(self.failure_kind),
+            @tagName(self.origin),
+            self.oom_injected,
+        });
+        if (self.failed_invariant_id.len > 0) {
+            try writer.print(" invariant='{s}'", .{self.failed_invariant_id});
+        }
+        if (self.error_code.len > 0) {
+            try writer.print(" error='{s}'", .{self.error_code});
+        }
+        if (self.expected_error_code.len > 0) {
+            try writer.print(" expected_error='{s}'", .{self.expected_error_code});
+        }
+        if (self.exit_code) |code| {
+            try writer.print(" exit_code={d}", .{code});
+        }
+    }
 };
 
 pub const ShrinkConfig = struct {
@@ -2050,4 +2073,34 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
         }
     };
     try std.testing.checkAllAllocationFailures(alloc, OomCase.run, .{});
+}
+
+test "FailureSignature.format renders readable strings for optional fields" {
+    const alloc = std.testing.allocator;
+
+    const minimal = FailureSignature{
+        .failure_kind = .state_mismatch,
+    };
+    const minimal_str = try std.fmt.allocPrint(alloc, "{f}", .{minimal});
+    defer alloc.free(minimal_str);
+    try std.testing.expectEqualStrings(
+        "kind=state_mismatch origin=unspecified oom=false",
+        minimal_str,
+    );
+
+    const full = FailureSignature{
+        .failure_kind = .error_mismatch,
+        .origin = .sut,
+        .oom_injected = true,
+        .failed_invariant_id = "inv_non_negative",
+        .error_code = "OutOfMemory",
+        .expected_error_code = "InvalidState",
+        .exit_code = 139,
+    };
+    const full_str = try std.fmt.allocPrint(alloc, "{f}", .{full});
+    defer alloc.free(full_str);
+    try std.testing.expectEqualStrings(
+        "kind=error_mismatch origin=sut oom=true invariant='inv_non_negative' error='OutOfMemory' expected_error='InvalidState' exit_code=139",
+        full_str,
+    );
 }
