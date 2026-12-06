@@ -49,7 +49,13 @@ pub const NearLimitConfig = env.NearLimitConfig;
 pub const FaultReader = env.FaultReader;
 /// Deterministic fault-injecting `std.Io.Writer` adapter bound to `Env`.
 pub const FaultWriter = env.FaultWriter;
-/// Deterministic `std.Io` adapter backed by `*VirtualClock`.
+/// Declarative host-security policy enforced by `SimIo` (mode fault injection and loopback-only binds).
+pub const HostPolicy = env.HostPolicy;
+/// Counters and last-violation diagnostics recorded by `SimIo` under a `HostPolicy`.
+pub const HostPolicyCounters = env.HostPolicyCounters;
+/// Returns `true` iff an IPv4/IPv6 `std.Io.net.IpAddress` is a loopback address.
+pub const isLoopbackIp = env.isLoopbackIp;
+/// Deterministic `std.Io` adapter backed by `*VirtualClock` and optional `HostPolicy`.
 pub const SimIo = env.SimIo;
 /// Re-exports `std.testing.checkAllAllocationFailures` for exhaustive allocation-failure testing.
 pub const checkAllAllocationFailures = env.checkAllAllocationFailures;
