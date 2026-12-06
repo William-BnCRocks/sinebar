@@ -1168,41 +1168,89 @@ pub const SimIo = struct {
     canceled: bool = false,
     max_sleep_calls: ?u64 = null,
 
+    fn forwardSlot(comptime field_name: []const u8) @FieldType(std.Io.VTable, field_name) {
+        const FnPtr = @FieldType(std.Io.VTable, field_name);
+        const fn_info = @typeInfo(@typeInfo(FnPtr).pointer.child).@"fn";
+        const P = fn_info.param_types;
+        const R = fn_info.return_type.?;
+        return switch (P.len) {
+            2 => &struct {
+                fn call(userdata: ?*anyopaque, a1: P[1].?) R {
+                    const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+                    if (self.inner) |inner| return @field(inner.vtable, field_name)(inner.userdata, a1);
+                    if (R == void) return;
+                    return @field(std.Io.failing.vtable, field_name)(std.Io.failing.userdata, a1);
+                }
+            }.call,
+            3 => &struct {
+                fn call(userdata: ?*anyopaque, a1: P[1].?, a2: P[2].?) R {
+                    const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+                    if (self.inner) |inner| return @field(inner.vtable, field_name)(inner.userdata, a1, a2);
+                    if (R == void) return;
+                    return @field(std.Io.failing.vtable, field_name)(std.Io.failing.userdata, a1, a2);
+                }
+            }.call,
+            4 => &struct {
+                fn call(userdata: ?*anyopaque, a1: P[1].?, a2: P[2].?, a3: P[3].?) R {
+                    const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+                    if (self.inner) |inner| return @field(inner.vtable, field_name)(inner.userdata, a1, a2, a3);
+                    if (R == void) return;
+                    return @field(std.Io.failing.vtable, field_name)(std.Io.failing.userdata, a1, a2, a3);
+                }
+            }.call,
+            5 => &struct {
+                fn call(userdata: ?*anyopaque, a1: P[1].?, a2: P[2].?, a3: P[3].?, a4: P[4].?) R {
+                    const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+                    if (self.inner) |inner| return @field(inner.vtable, field_name)(inner.userdata, a1, a2, a3, a4);
+                    if (R == void) return;
+                    return @field(std.Io.failing.vtable, field_name)(std.Io.failing.userdata, a1, a2, a3, a4);
+                }
+            }.call,
+            6 => &struct {
+                fn call(userdata: ?*anyopaque, a1: P[1].?, a2: P[2].?, a3: P[3].?, a4: P[4].?, a5: P[5].?) R {
+                    const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+                    if (self.inner) |inner| return @field(inner.vtable, field_name)(inner.userdata, a1, a2, a3, a4, a5);
+                    if (R == void) return;
+                    return @field(std.Io.failing.vtable, field_name)(std.Io.failing.userdata, a1, a2, a3, a4, a5);
+                }
+            }.call,
+            else => @compileError("unsupported std.Io.VTable slot arity: " ++ field_name),
+        };
+    }
+
     const vtable: std.Io.VTable = blk: {
         var vt = std.Io.failing.vtable.*;
+        // Forward all filesystem and network slots to `inner` when wrapping is active
+        // (keeping `std.Io.failing` fallbacks or safe void no-ops when `inner == null`).
+        for (std.meta.fieldNames(std.Io.VTable)) |field_name| {
+            if (std.mem.startsWith(u8, field_name, "dir") or
+                std.mem.startsWith(u8, field_name, "file") or
+                std.mem.startsWith(u8, field_name, "net"))
+            {
+                @field(vt, field_name) = forwardSlot(field_name);
+            }
+        }
+        // Virtual-clock and cancellation overrides (always deterministic, never delegated).
         vt.now = now;
         vt.clockResolution = clockResolution;
         vt.sleep = sleep;
         vt.checkCancel = checkCancel;
+        // Streaming file/socket operations via `operate`.
         vt.operate = operate;
+        // Policy-enforcing overrides.
         vt.dirCreateDir = dirCreateDir;
         vt.dirCreateDirPath = dirCreateDirPath;
         vt.dirCreateDirPathOpen = dirCreateDirPathOpen;
-        vt.dirOpenDir = dirOpenDir;
         vt.dirStat = dirStat;
         vt.dirStatFile = dirStatFile;
         vt.dirCreateFile = dirCreateFile;
         vt.dirCreateFileAtomic = dirCreateFileAtomic;
-        vt.dirOpenFile = dirOpenFile;
-        vt.dirClose = dirClose;
-        vt.dirDeleteFile = dirDeleteFile;
-        vt.dirDeleteDir = dirDeleteDir;
-        vt.dirRename = dirRename;
-        vt.dirRenamePreserve = dirRenamePreserve;
         vt.dirSetPermissions = dirSetPermissions;
         vt.dirSetFilePermissions = dirSetFilePermissions;
         vt.fileStat = fileStat;
-        vt.fileLength = fileLength;
-        vt.fileClose = fileClose;
-        vt.fileReadPositional = fileReadPositional;
-        vt.fileWritePositional = fileWritePositional;
-        vt.fileSync = fileSync;
         vt.fileSetPermissions = fileSetPermissions;
-        vt.fileHardLink = fileHardLink;
         vt.netListenIp = netListenIp;
-        vt.netAccept = netAccept;
         vt.netBindIp = netBindIp;
-        vt.netClose = netClose;
         break :blk vt;
     };
 
@@ -1326,19 +1374,6 @@ pub const SimIo = struct {
         return std.Io.failing.vtable.dirCreateDirPathOpen(std.Io.failing.userdata, dir, sub_path, permissions, open_options);
     }
 
-    fn dirOpenDir(
-        userdata: ?*anyopaque,
-        dir: std.Io.Dir,
-        sub_path: []const u8,
-        options: std.Io.Dir.OpenOptions,
-    ) std.Io.Dir.OpenError!std.Io.Dir {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.dirOpenDir(inner.userdata, dir, sub_path, options);
-        }
-        return std.Io.failing.vtable.dirOpenDir(std.Io.failing.userdata, dir, sub_path, options);
-    }
-
     fn dirStat(userdata: ?*anyopaque, dir: std.Io.Dir) std.Io.Dir.StatError!std.Io.Dir.Stat {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         if (self.inner) |inner| {
@@ -1411,70 +1446,6 @@ pub const SimIo = struct {
         return std.Io.failing.vtable.dirCreateFileAtomic(std.Io.failing.userdata, dir, sub_path, options);
     }
 
-    fn dirOpenFile(
-        userdata: ?*anyopaque,
-        dir: std.Io.Dir,
-        sub_path: []const u8,
-        flags: std.Io.Dir.OpenFileOptions,
-    ) std.Io.File.OpenError!std.Io.File {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.dirOpenFile(inner.userdata, dir, sub_path, flags);
-        }
-        return std.Io.failing.vtable.dirOpenFile(std.Io.failing.userdata, dir, sub_path, flags);
-    }
-
-    fn dirClose(userdata: ?*anyopaque, dirs: []const std.Io.Dir) void {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            inner.vtable.dirClose(inner.userdata, dirs);
-        }
-    }
-
-    fn dirDeleteFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8) std.Io.Dir.DeleteFileError!void {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.dirDeleteFile(inner.userdata, dir, sub_path);
-        }
-        return std.Io.failing.vtable.dirDeleteFile(std.Io.failing.userdata, dir, sub_path);
-    }
-
-    fn dirDeleteDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8) std.Io.Dir.DeleteDirError!void {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.dirDeleteDir(inner.userdata, dir, sub_path);
-        }
-        return std.Io.failing.vtable.dirDeleteDir(std.Io.failing.userdata, dir, sub_path);
-    }
-
-    fn dirRename(
-        userdata: ?*anyopaque,
-        old_dir: std.Io.Dir,
-        old_sub_path: []const u8,
-        new_dir: std.Io.Dir,
-        new_sub_path: []const u8,
-    ) std.Io.Dir.RenameError!void {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.dirRename(inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
-        }
-        return std.Io.failing.vtable.dirRename(std.Io.failing.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
-    }
-
-    fn dirRenamePreserve(
-        userdata: ?*anyopaque,
-        old_dir: std.Io.Dir,
-        old_sub_path: []const u8,
-        new_dir: std.Io.Dir,
-        new_sub_path: []const u8,
-    ) std.Io.Dir.RenamePreserveError!void {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.dirRenamePreserve(inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
-        }
-        return std.Io.failing.vtable.dirRenamePreserve(std.Io.failing.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
-    }
-
     fn dirSetPermissions(
         userdata: ?*anyopaque,
         dir: std.Io.Dir,
@@ -1522,57 +1493,6 @@ pub const SimIo = struct {
         return std.Io.failing.vtable.fileStat(std.Io.failing.userdata, file);
     }
 
-    fn fileLength(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.LengthError!u64 {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.fileLength(inner.userdata, file);
-        }
-        return std.Io.failing.vtable.fileLength(std.Io.failing.userdata, file);
-    }
-
-    fn fileClose(userdata: ?*anyopaque, files: []const std.Io.File) void {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            inner.vtable.fileClose(inner.userdata, files);
-        }
-    }
-
-    fn fileReadPositional(
-        userdata: ?*anyopaque,
-        file: std.Io.File,
-        data: []const []u8,
-        offset: u64,
-    ) std.Io.File.ReadPositionalError!usize {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.fileReadPositional(inner.userdata, file, data, offset);
-        }
-        return std.Io.failing.vtable.fileReadPositional(std.Io.failing.userdata, file, data, offset);
-    }
-
-    fn fileWritePositional(
-        userdata: ?*anyopaque,
-        file: std.Io.File,
-        header: []const u8,
-        data: []const []const u8,
-        splat: usize,
-        offset: u64,
-    ) std.Io.File.WritePositionalError!usize {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.fileWritePositional(inner.userdata, file, header, data, splat, offset);
-        }
-        return std.Io.failing.vtable.fileWritePositional(std.Io.failing.userdata, file, header, data, splat, offset);
-    }
-
-    fn fileSync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.fileSync(inner.userdata, file);
-        }
-        return std.Io.failing.vtable.fileSync(std.Io.failing.userdata, file);
-    }
-
     fn fileSetPermissions(
         userdata: ?*anyopaque,
         file: std.Io.File,
@@ -1584,20 +1504,6 @@ pub const SimIo = struct {
             return inner.vtable.fileSetPermissions(inner.userdata, file, permissions);
         }
         return std.Io.failing.vtable.fileSetPermissions(std.Io.failing.userdata, file, permissions);
-    }
-
-    fn fileHardLink(
-        userdata: ?*anyopaque,
-        file: std.Io.File,
-        new_dir: std.Io.Dir,
-        new_sub_path: []const u8,
-        options: std.Io.File.HardLinkOptions,
-    ) std.Io.File.HardLinkError!void {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.fileHardLink(inner.userdata, file, new_dir, new_sub_path, options);
-        }
-        return std.Io.failing.vtable.fileHardLink(std.Io.failing.userdata, file, new_dir, new_sub_path, options);
     }
 
     fn netListenIp(
@@ -1620,18 +1526,6 @@ pub const SimIo = struct {
         return std.Io.failing.vtable.netListenIp(std.Io.failing.userdata, address, options);
     }
 
-    fn netAccept(
-        userdata: ?*anyopaque,
-        server: std.Io.net.Socket.Handle,
-        options: std.Io.net.Server.AcceptOptions,
-    ) std.Io.net.Server.AcceptError!std.Io.net.Socket {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            return inner.vtable.netAccept(inner.userdata, server, options);
-        }
-        return std.Io.failing.vtable.netAccept(std.Io.failing.userdata, server, options);
-    }
-
     fn netBindIp(
         userdata: ?*anyopaque,
         address: *const std.Io.net.IpAddress,
@@ -1650,13 +1544,6 @@ pub const SimIo = struct {
             return inner.vtable.netBindIp(inner.userdata, address, options);
         }
         return std.Io.failing.vtable.netBindIp(std.Io.failing.userdata, address, options);
-    }
-
-    fn netClose(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
-        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
-        if (self.inner) |inner| {
-            inner.vtable.netClose(inner.userdata, sockets);
-        }
     }
 
     fn readClockNs(clock: *const VirtualClock, which: std.Io.Clock) i96 {
@@ -2313,4 +2200,22 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
     });
     defer atomic.deinit(io);
     try atomic.replace(io);
+
+    // File lock/unlock and non-empty deleteTree delegate cleanly through forwardSlot.
+    var locked = try sub.createFile(io, "locked.bin", .{
+        .permissions = priv_file_perms,
+        .lock = .exclusive,
+    });
+    locked.unlock(io);
+    locked.close(io);
+
+    try sub.createDir(io, "tree", priv_dir_perms);
+    var tree_dir = try sub.openDir(io, "tree", .{});
+    try tree_dir.createDir(io, "child", priv_dir_perms);
+    var child_dir = try tree_dir.openDir(io, "child", .{});
+    var payload = try child_dir.createFile(io, "payload", .{ .permissions = priv_file_perms });
+    payload.close(io);
+    child_dir.close(io);
+    tree_dir.close(io);
+    try sub.deleteTree(io, "tree");
 }
