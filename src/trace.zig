@@ -766,17 +766,132 @@ fn decodeFuzzFaultPlan(cursor: *poisons.ByteCursor) env.StepFaultPlan {
     return plan;
 }
 
-fn decodeFuzzValue(comptime T: type, cursor: *poisons.ByteCursor) T {
+fn validateIntRangeSpec(comptime T: type, comptime spec: anytype) struct { min: T, max: T } {
+    const SpecT = @TypeOf(spec);
+    const spec_info = @typeInfo(SpecT);
+    if (spec_info != .@"struct") {
+        @compileError("trace: fuzz_bounds entry for integer type " ++ @typeName(T) ++ " must be a struct .{ .min = ..., .max = ... }");
+    }
+    if (!@hasField(SpecT, "min") or !@hasField(SpecT, "max")) {
+        @compileError("trace: fuzz_bounds entry for integer type " ++ @typeName(T) ++ " must specify both .min and .max");
+    }
+    inline for (spec_info.@"struct".field_names) |fname| {
+        if (!std.mem.eql(u8, fname, "min") and !std.mem.eql(u8, fname, "max")) {
+            @compileError("trace: unknown field '" ++ fname ++ "' in integer fuzz_bounds for " ++ @typeName(T));
+        }
+    }
+    const min_val: T = @field(spec, "min");
+    const max_val: T = @field(spec, "max");
+    if (min_val > max_val) {
+        @compileError("trace: fuzz_bounds min must be <= max for " ++ @typeName(T));
+    }
+    return .{ .min = min_val, .max = max_val };
+}
+
+fn validateContainerBounds(comptime T: type, comptime bounds: anytype) void {
+    const BoundsT = @TypeOf(bounds);
+    const binfo = @typeInfo(BoundsT);
+    if (binfo != .@"struct") {
+        @compileError("trace: fuzz_bounds on " ++ @typeName(T) ++ " must be a struct literal mapping field names to bounds");
+    }
+    inline for (binfo.@"struct".field_names) |bname| {
+        if (!@hasField(T, bname)) {
+            @compileError("trace: fuzz_bounds references unknown field '" ++ bname ++ "' on " ++ @typeName(T));
+        }
+        const FieldT = @FieldType(T, bname);
+        validateFuzzBounds(FieldT, @field(bounds, bname));
+    }
+}
+
+fn validateFuzzBounds(comptime T: type, comptime override: anytype) void {
+    const has_override = @TypeOf(override) != void;
+    switch (@typeInfo(T)) {
+        .int => {
+            if (has_override) {
+                _ = validateIntRangeSpec(T, override);
+            }
+        },
+        .optional => |opt| {
+            validateFuzzBounds(opt.child, override);
+        },
+        .array => |arr| {
+            validateFuzzBounds(arr.child, override);
+        },
+        .@"struct" => |st| {
+            if (@hasDecl(T, "fuzz_bounds")) {
+                validateContainerBounds(T, T.fuzz_bounds);
+            }
+            if (has_override) {
+                validateContainerBounds(T, override);
+            }
+            inline for (st.field_types) |FieldT| {
+                validateFuzzBounds(FieldT, {});
+            }
+        },
+        .@"union" => |un| {
+            if (@hasDecl(T, "fuzz_bounds")) {
+                validateContainerBounds(T, T.fuzz_bounds);
+            }
+            if (has_override) {
+                validateContainerBounds(T, override);
+            }
+            inline for (un.field_types) |FieldT| {
+                validateFuzzBounds(FieldT, {});
+            }
+        },
+        else => {
+            if (has_override) {
+                @compileError("trace: fuzz_bounds is not supported for field type " ++ @typeName(T));
+            }
+        },
+    }
+}
+
+fn decodeBoundedInt(
+    comptime T: type,
+    comptime min_val: T,
+    comptime max_val: T,
+    cursor: *poisons.ByteCursor,
+) T {
+    if (min_val == max_val) return min_val;
+    const UnsignedT = @Int(.unsigned, @typeInfo(T).int.bits);
+    const span: UnsignedT = @bitCast(max_val -% min_val);
+    if (span == std.math.maxInt(UnsignedT)) {
+        return poisons.decodeInt(T, cursor);
+    }
+    const count: UnsignedT = span + 1;
+    const offset: UnsignedT = if (span <= std.math.maxInt(u8))
+        @intCast(@as(u16, cursor.nextU8()) % @as(u16, @intCast(count)))
+    else if (span <= std.math.maxInt(u16))
+        @intCast(@as(u32, cursor.nextInt(u16)) % @as(u32, @intCast(count)))
+    else
+        cursor.nextInt(UnsignedT) % count;
+    const min_bits: UnsignedT = @bitCast(min_val);
+    return @bitCast(min_bits +% offset);
+}
+
+fn decodeFuzzValueWithBounds(
+    comptime T: type,
+    comptime override: anytype,
+    cursor: *poisons.ByteCursor,
+) T {
+    const has_override = @TypeOf(override) != void;
     return switch (@typeInfo(T)) {
         .void => {},
         .bool => (cursor.nextU8() & 1) != 0,
-        .int => poisons.decodeInt(T, cursor),
+        .int => if (comptime has_override) blk: {
+            const range = comptime validateIntRangeSpec(T, override);
+            break :blk decodeBoundedInt(T, range.min, range.max, cursor);
+        } else poisons.decodeInt(T, cursor),
         .float => |info| if (info.bits == 32) poisons.decodeF32(cursor) else poisons.decodeF64(cursor),
-        .optional => |opt| if ((cursor.nextU8() & 3) == 0) null else decodeFuzzValue(opt.child, cursor),
+        .optional => |opt| if ((cursor.nextU8() & 3) == 0)
+            null
+        else
+            decodeFuzzValueWithBounds(opt.child, override, cursor),
         .array => |arr| blk: {
             var out: T = undefined;
             for (out[0..arr.len]) |*elem| {
-                elem.* = decodeFuzzValue(arr.child, cursor);
+                elem.* = decodeFuzzValueWithBounds(arr.child, override, cursor);
             }
             if (arr.sentinel_ptr) |s_ptr| {
                 const sentinel_val: *const arr.child = @ptrCast(@alignCast(s_ptr));
@@ -794,7 +909,13 @@ fn decodeFuzzValue(comptime T: type, cursor: *poisons.ByteCursor) T {
         .@"struct" => |st| blk: {
             var out: T = undefined;
             inline for (st.field_names, st.field_types) |fname, FieldT| {
-                @field(out, fname) = decodeFuzzValue(FieldT, cursor);
+                if (comptime has_override and @hasField(@TypeOf(override), fname)) {
+                    @field(out, fname) = decodeFuzzValueWithBounds(FieldT, @field(override, fname), cursor);
+                } else if (comptime @hasDecl(T, "fuzz_bounds") and @hasField(@TypeOf(T.fuzz_bounds), fname)) {
+                    @field(out, fname) = decodeFuzzValueWithBounds(FieldT, @field(T.fuzz_bounds, fname), cursor);
+                } else {
+                    @field(out, fname) = decodeFuzzValueWithBounds(FieldT, {}, cursor);
+                }
             }
             break :blk out;
         },
@@ -802,12 +923,24 @@ fn decodeFuzzValue(comptime T: type, cursor: *poisons.ByteCursor) T {
             const pick = cursor.nextInt(u16) % @as(u16, @intCast(un.field_names.len));
             inline for (un.field_names, un.field_types, 0..) |fname, FieldT, idx| {
                 if (pick == idx) {
-                    const payload = decodeFuzzValue(FieldT, cursor);
+                    const payload = if (comptime has_override and @hasField(@TypeOf(override), fname))
+                        decodeFuzzValueWithBounds(FieldT, @field(override, fname), cursor)
+                    else if (comptime @hasDecl(T, "fuzz_bounds") and @hasField(@TypeOf(T.fuzz_bounds), fname))
+                        decodeFuzzValueWithBounds(FieldT, @field(T.fuzz_bounds, fname), cursor)
+                    else
+                        decodeFuzzValueWithBounds(FieldT, {}, cursor);
                     break :blk @unionInit(T, fname, payload);
                 }
             }
             const FirstT = un.field_types[0];
-            break :blk @unionInit(T, un.field_names[0], decodeFuzzValue(FirstT, cursor));
+            const first_name = un.field_names[0];
+            const first_payload = if (comptime has_override and @hasField(@TypeOf(override), first_name))
+                decodeFuzzValueWithBounds(FirstT, @field(override, first_name), cursor)
+            else if (comptime @hasDecl(T, "fuzz_bounds") and @hasField(@TypeOf(T.fuzz_bounds), first_name))
+                decodeFuzzValueWithBounds(FirstT, @field(T.fuzz_bounds, first_name), cursor)
+            else
+                decodeFuzzValueWithBounds(FirstT, {}, cursor);
+            break :blk @unionInit(T, first_name, first_payload);
         },
         else => unreachable,
     };
@@ -816,19 +949,28 @@ fn decodeFuzzValue(comptime T: type, cursor: *poisons.ByteCursor) T {
 /// Total, infallible mapper converting arbitrary fuzz input bytes (`std.testing.fuzz`)
 /// into a valid slice of `TraceStep(Action)` entries inside `out_steps`.
 /// Never feeds raw fuzz bytes into strict `.sbtr` decoding.
+///
+/// Struct and tagged-union action types may declare an optional
+/// `pub const fuzz_bounds = .{ .field = .{ .min = ..., .max = ... }, ... };`
+/// to keep integer payloads (including optional integers, integer arrays, and
+/// nested struct/union payloads) within domain bounds without changing the
+/// action's layout or SBTR wire encoding.
 pub fn decodeFuzzBytes(
     comptime Action: type,
     fuzz_bytes: []const u8,
     out_steps: []TraceStep(Action),
 ) []TraceStep(Action) {
-    comptime validateActionType(Action);
+    comptime {
+        validateActionType(Action);
+        validateFuzzBounds(Action, {});
+    }
     if (fuzz_bytes.len == 0 or out_steps.len == 0) return out_steps[0..0];
 
     var cursor = poisons.ByteCursor.init(fuzz_bytes);
     var count: usize = 0;
     while (cursor.remaining() > 0 and count < out_steps.len) : (count += 1) {
         const plan = decodeFuzzFaultPlan(&cursor);
-        const action = decodeFuzzValue(Action, &cursor);
+        const action = decodeFuzzValueWithBounds(Action, {}, &cursor);
         out_steps[count] = .{
             .fault_plan = plan,
             .action = action,
@@ -1362,4 +1504,88 @@ test "TraceStep.init and TraceStep.withFault construct steps cleanly" {
     try std.testing.expectEqual(@as(u64, 250), faulted.monoDeltaNs());
     try std.testing.expectEqual(@as(i64, -50), faulted.wallDeltaNs());
     try std.testing.expectEqual(Action.reset, faulted.action);
+}
+
+test "decodeFuzzBytes honors fuzz_bounds on structs, unions, signed ints, optionals, and arrays" {
+    const SlotAction = struct {
+        slot: u8,
+        delta: i8,
+        opt_slot: ?u8,
+        pair: [2]u16,
+        fixed: i16,
+        unbounded: u8,
+
+        pub const fuzz_bounds = .{
+            .slot = .{ .min = 0, .max = 5 },
+            .delta = .{ .min = -3, .max = 4 },
+            .opt_slot = .{ .min = 1, .max = 6 },
+            .pair = .{ .min = 10, .max = 20 },
+            .fixed = .{ .min = -7, .max = -7 },
+        };
+    };
+
+    var prng = std.Random.SplitMix64.init(0x517e_ba70_f022_0001);
+    var noise: [2048]u8 = undefined;
+    for (&noise) |*b| b.* = @truncate(prng.next());
+
+    var out: [128]TraceStep(SlotAction) = undefined;
+    const steps = decodeFuzzBytes(SlotAction, &noise, &out);
+    try std.testing.expect(steps.len >= 32);
+
+    var saw_slot_0 = false;
+    var saw_slot_5 = false;
+    var saw_neg_delta = false;
+    var saw_pos_delta = false;
+    for (steps) |s| {
+        const a = s.action;
+        try std.testing.expect(a.slot <= 5);
+        try std.testing.expect(a.delta >= -3 and a.delta <= 4);
+        if (a.opt_slot) |opt| {
+            try std.testing.expect(opt >= 1 and opt <= 6);
+        }
+        for (a.pair) |v| {
+            try std.testing.expect(v >= 10 and v <= 20);
+        }
+        try std.testing.expectEqual(@as(i16, -7), a.fixed);
+        if (a.slot == 0) saw_slot_0 = true;
+        if (a.slot == 5) saw_slot_5 = true;
+        if (a.delta < 0) saw_neg_delta = true;
+        if (a.delta > 0) saw_pos_delta = true;
+    }
+    try std.testing.expect(saw_slot_0);
+    try std.testing.expect(saw_slot_5);
+    try std.testing.expect(saw_neg_delta);
+    try std.testing.expect(saw_pos_delta);
+
+    // Tagged union with both direct integer variant bounds and nested struct bounds.
+    const UnionAction = union(enum) {
+        del: u8,
+        put: struct {
+            slot: u8,
+            weight: i32,
+        },
+        nop: void,
+
+        pub const fuzz_bounds = .{
+            .del = .{ .min = 0, .max = 5 },
+            .put = .{
+                .slot = .{ .min = 0, .max = 5 },
+                .weight = .{ .min = -100, .max = 100 },
+            },
+        };
+    };
+
+    var union_out: [128]TraceStep(UnionAction) = undefined;
+    const union_steps = decodeFuzzBytes(UnionAction, &noise, &union_out);
+    try std.testing.expect(union_steps.len >= 32);
+    for (union_steps) |s| {
+        switch (s.action) {
+            .del => |slot| try std.testing.expect(slot <= 5),
+            .put => |p| {
+                try std.testing.expect(p.slot <= 5);
+                try std.testing.expect(p.weight >= -100 and p.weight <= 100);
+            },
+            .nop => {},
+        }
+    }
 }

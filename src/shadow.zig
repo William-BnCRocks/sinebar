@@ -35,7 +35,25 @@ pub const ShadowConfig = struct {
     /// Verify initial `SUT.projectToModel() == Model` and all `inv_*` predicates
     /// before executing step 0.
     check_initial_state: bool = true,
+    /// Optional caller-owned scratch buffer passed to buffer-backed
+    /// `Model.checkInvariants(state, buf)`, `Sut.checkInvariants(sut, buf)`,
+    /// and `Model.mismatchId(expected, actual, buf)` hooks. When `null`,
+    /// `ShadowRunner` supplies a thread-local `default_id_buffer_len`-byte
+    /// buffer valid until the next `ShadowRunner` run on the same thread
+    /// (call `FailureSignature.dupe` to retain across runs).
+    id_buffer: ?[]u8 = null,
 };
+
+/// Default byte capacity of the thread-local scratch buffer supplied to
+/// buffer-backed `checkInvariants(..., buf)` and `mismatchId(..., buf)` hooks
+/// when `ShadowConfig.id_buffer` is `null`.
+pub const default_id_buffer_len: usize = 256;
+
+threadlocal var default_id_buffer: [default_id_buffer_len]u8 = undefined;
+
+fn resolveIdBuffer(config: ShadowConfig) []u8 {
+    return config.id_buffer orelse &default_id_buffer;
+}
 
 pub const FailureInfo = struct {
     step_index: usize,
@@ -117,7 +135,39 @@ fn callStatePredicate(
     @compileError("shadow: " ++ @typeName(Container) ++ "." ++ decl_name ++ " parameter must be *const State or State");
 }
 
-fn checkModelInvariants(comptime Model: type, comptime StateT: type, state_ptr: *const StateT) ?[]const u8 {
+fn callCheckInvariants(
+    comptime Container: type,
+    comptime StateT: type,
+    state_ptr: *const StateT,
+    id_buf: []u8,
+) ?[]const u8 {
+    const func = Container.checkInvariants;
+    const fn_info = @typeInfo(@TypeOf(func)).@"fn";
+    if (fn_info.param_types.len == 1) {
+        const ParamT = fn_info.param_types[0] orelse return func(state_ptr);
+        if (ParamT == *const StateT) return func(state_ptr);
+        if (ParamT == StateT) return func(state_ptr.*);
+        @compileError("shadow: " ++ @typeName(Container) ++ ".checkInvariants parameter must be *const State or State");
+    }
+    if (fn_info.param_types.len == 2) {
+        const P0 = fn_info.param_types[0] orelse @compileError("shadow: " ++ @typeName(Container) ++ ".checkInvariants parameters must have concrete types");
+        const P1 = fn_info.param_types[1] orelse @compileError("shadow: " ++ @typeName(Container) ++ ".checkInvariants parameters must have concrete types");
+        if (P1 != []u8) {
+            @compileError("shadow: " ++ @typeName(Container) ++ ".checkInvariants second parameter must be []u8");
+        }
+        if (P0 == *const StateT) return func(state_ptr, id_buf);
+        if (P0 == StateT) return func(state_ptr.*, id_buf);
+        @compileError("shadow: " ++ @typeName(Container) ++ ".checkInvariants first parameter must be *const State or State");
+    }
+    @compileError("shadow: " ++ @typeName(Container) ++ ".checkInvariants must take (*const State), (State), (*const State, []u8), or (State, []u8)");
+}
+
+fn checkModelInvariants(
+    comptime Model: type,
+    comptime StateT: type,
+    state_ptr: *const StateT,
+    id_buf: []u8,
+) ?[]const u8 {
     const model_info = @typeInfo(Model);
     if (model_info != .@"struct") {
         @compileError("shadow: Model must be a struct container: " ++ @typeName(Model));
@@ -131,12 +181,12 @@ fn checkModelInvariants(comptime Model: type, comptime StateT: type, state_ptr: 
         }
     }
     if (@hasDecl(Model, "checkInvariants")) {
-        return callStatePredicate(?[]const u8, Model, StateT, "checkInvariants", state_ptr);
+        return callCheckInvariants(Model, StateT, state_ptr, id_buf);
     }
     return null;
 }
 
-fn checkSutInvariants(comptime Sut: type, sut_ptr: *const Sut) ?[]const u8 {
+fn checkSutInvariants(comptime Sut: type, sut_ptr: *const Sut, id_buf: []u8) ?[]const u8 {
     const decl_names: []const []const u8 = switch (@typeInfo(Sut)) {
         .@"struct" => |info| info.decl_names,
         .@"union" => |info| info.decl_names,
@@ -156,7 +206,7 @@ fn checkSutInvariants(comptime Sut: type, sut_ptr: *const Sut) ?[]const u8 {
         .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(Sut, "checkInvariants"),
         else => false,
     }) {
-        return callStatePredicate(?[]const u8, Sut, Sut, "checkInvariants", sut_ptr);
+        return callCheckInvariants(Sut, Sut, sut_ptr, id_buf);
     }
     return null;
 }
@@ -168,57 +218,96 @@ fn findStructMismatchPath(
     actual: T,
 ) ?[]const u8 {
     const info = @typeInfo(T);
-    if (info == .@"struct" and !@hasDecl(T, "canonicalView")) {
-        inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, FieldT| {
-            const exp_val: FieldT = @field(expected, field_name);
-            const act_val: FieldT = @field(actual, field_name);
-            if (!hash.canonicalEql(exp_val, act_val)) {
-                const path = if (prefix.len == 0) field_name else prefix ++ "." ++ field_name;
-                if (comptime (@typeInfo(FieldT) == .@"struct" and !@hasDecl(FieldT, "canonicalView"))) {
+    switch (info) {
+        .@"struct" => |st| {
+            if (comptime @hasDecl(T, "canonicalView")) return null;
+            inline for (st.field_names, st.field_types) |field_name, FieldT| {
+                const exp_val: FieldT = @field(expected, field_name);
+                const act_val: FieldT = @field(actual, field_name);
+                if (!hash.canonicalEql(exp_val, act_val)) {
+                    const path = if (prefix.len == 0) field_name else prefix ++ "." ++ field_name;
                     if (findStructMismatchPath(FieldT, path, exp_val, act_val)) |nested| {
                         return nested;
                     }
+                    return path;
                 }
-                return path;
             }
-        }
+            return null;
+        },
+        .array => |arr| {
+            for (expected, actual) |exp_elem, act_elem| {
+                if (!hash.canonicalEql(exp_elem, act_elem)) {
+                    if (findStructMismatchPath(arr.child, prefix, exp_elem, act_elem)) |nested| {
+                        return nested;
+                    }
+                    return if (prefix.len > 0) prefix else null;
+                }
+            }
+            return null;
+        },
+        .optional => |opt| {
+            if (expected != null and actual != null) {
+                if (findStructMismatchPath(opt.child, prefix, expected.?, actual.?)) |nested| {
+                    return nested;
+                }
+            }
+            return if (prefix.len > 0) prefix else null;
+        },
+        else => return null,
     }
-    return null;
 }
 
 /// Computes a stable, step-index-independent discriminator for a projection
 /// mismatch between `expected` (Model) and `actual` (SUT projection).
 ///
-/// Uses `Model.mismatchId(expected, actual)` when declared; otherwise, for
+/// Uses `Model.mismatchId(expected, actual)` or
+/// `Model.mismatchId(expected, actual, buf)` when declared; otherwise, for
 /// canonical struct states without a custom `canonicalView`, recurses at
-/// comptime through plain nested structs to return the static dotted path of
-/// the first differing field (e.g., `"nested.b"`).
+/// comptime through nested structs, fixed-size arrays (omitting element
+/// indices), and non-null optionals to return the static dotted path of the
+/// first differing field (e.g., `"nested.b"` or `"slots.tombstoned"`).
 fn projectionMismatchId(
     comptime Model: type,
     comptime StateT: type,
     expected: *const StateT,
     actual: *const StateT,
+    id_buf: []u8,
 ) []const u8 {
     if (comptime @hasDecl(Model, "mismatchId")) {
         const fn_info = @typeInfo(@TypeOf(Model.mismatchId)).@"fn";
-        if (fn_info.param_types.len != 2) {
-            @compileError("shadow: Model.mismatchId must take (*const State, *const State) or (State, State)");
+        if (fn_info.param_types.len == 2) {
+            const P0 = fn_info.param_types[0] orelse @compileError("shadow: Model.mismatchId parameters must have concrete types");
+            const P1 = fn_info.param_types[1] orelse @compileError("shadow: Model.mismatchId parameters must have concrete types");
+            if (P1 != P0) {
+                @compileError("shadow: Model.mismatchId parameters must share the same type");
+            }
+            if (P0 == *const StateT) {
+                return Model.mismatchId(expected, actual);
+            }
+            if (P0 == StateT) {
+                return Model.mismatchId(expected.*, actual.*);
+            }
+            @compileError("shadow: Model.mismatchId parameters must be *const State or State");
         }
-        const P0 = fn_info.param_types[0] orelse @compileError("shadow: Model.mismatchId parameters must have concrete types");
-        const P1 = fn_info.param_types[1] orelse @compileError("shadow: Model.mismatchId parameters must have concrete types");
-        if (P1 != P0) {
-            @compileError("shadow: Model.mismatchId parameters must share the same type");
+        if (fn_info.param_types.len == 3) {
+            const P0 = fn_info.param_types[0] orelse @compileError("shadow: Model.mismatchId parameters must have concrete types");
+            const P1 = fn_info.param_types[1] orelse @compileError("shadow: Model.mismatchId parameters must have concrete types");
+            const P2 = fn_info.param_types[2] orelse @compileError("shadow: Model.mismatchId parameters must have concrete types");
+            if (P1 != P0) {
+                @compileError("shadow: Model.mismatchId state parameters must share the same type");
+            }
+            if (P2 != []u8) {
+                @compileError("shadow: Model.mismatchId third parameter must be []u8");
+            }
+            if (P0 == *const StateT) {
+                return Model.mismatchId(expected, actual, id_buf);
+            }
+            if (P0 == StateT) {
+                return Model.mismatchId(expected.*, actual.*, id_buf);
+            }
+            @compileError("shadow: Model.mismatchId state parameters must be *const State or State");
         }
-        if (fn_info.return_type != []const u8) {
-            @compileError("shadow: Model.mismatchId must return []const u8");
-        }
-        if (P0 == *const StateT) {
-            return Model.mismatchId(expected, actual);
-        }
-        if (P0 == StateT) {
-            return Model.mismatchId(expected.*, actual.*);
-        }
-        @compileError("shadow: Model.mismatchId parameters must be *const State or State");
+        @compileError("shadow: Model.mismatchId must take (*const State, *const State), (State, State), (*const State, *const State, []u8), or (State, State, []u8)");
     }
 
     return findStructMismatchPath(StateT, "", expected.*, actual.*) orelse "";
@@ -554,10 +643,17 @@ fn callModelOnOom(comptime Model: type, comptime StateT: type, comptime Action: 
 /// (`runTrace` / `compareChildren` and `shrinkChildFailure` /
 /// `shrinkCrossBinaryFailure`) over SBPP.
 ///
-/// Lifetime contract: optional `Model.checkInvariants`, `Sut.checkInvariants`,
-/// and `Model.mismatchId` hooks must return static string literals (or slices
-/// that outlive `RunSummary` after `Sut.deinit` runs), matching `@errorName`
-/// and comptime `inv_*` declaration names.
+/// Lifetime contract: 1-arg `checkInvariants(state)` and 2-arg
+/// `mismatchId(expected, actual)` hooks must return static string literals (or
+/// slices that outlive `RunSummary` after `Sut.deinit` runs), matching
+/// `@errorName` and comptime `inv_*` declaration names. Buffer-backed 2-arg
+/// `checkInvariants(state, buf: []u8)` and 3-arg
+/// `mismatchId(expected, actual, buf: []u8)` hooks write into a runner-owned
+/// scratch buffer (`ShadowConfig.id_buffer` or a thread-local buffer) valid
+/// until the next `ShadowRunner` run on the same thread; callers retaining a
+/// `FailureSignature` across runs should duplicate it via
+/// `FailureSignature.dupe` (done automatically by `shrink.shrinkTrace` and
+/// `ShadowRunner.shrinkFailure`).
 pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: type) type {
     const StateT = ModelStateType(Model);
     comptime {
@@ -666,6 +762,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             if (config.check_initial_state) {
                 const init_proj = sut.projectToModel();
+                const id_buf = resolveIdBuffer(config);
                 if (!hash.canonicalEql(init_proj, model.*)) {
                     return .{
                         .passed = false,
@@ -679,12 +776,12 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .failure_kind = .state_mismatch,
                                 .origin = .sut,
                                 .oom_injected = false,
-                                .failed_invariant_id = projectionMismatchId(Model, StateT, model, &init_proj),
+                                .failed_invariant_id = projectionMismatchId(Model, StateT, model, &init_proj, id_buf),
                             },
                         },
                     };
                 }
-                if (checkModelInvariants(Model, StateT, model)) |inv_name| {
+                if (checkModelInvariants(Model, StateT, model, id_buf)) |inv_name| {
                     return .{
                         .passed = false,
                         .steps_executed = 0,
@@ -702,7 +799,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         },
                     };
                 }
-                if (checkSutInvariants(Sut, sut)) |inv_name| {
+                if (checkSutInvariants(Sut, sut, id_buf)) |inv_name| {
                     return .{
                         .passed = false,
                         .steps_executed = 0,
@@ -733,6 +830,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             idx: usize,
             oom_injections: *usize,
             expected_rejections: *usize,
+            id_buf: []u8,
         ) ?RunSummary {
             const pre_live_bytes = env_inst.alloc.liveBytes();
             env_inst.beginStep(step.fault_plan);
@@ -813,13 +911,13 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .failure_kind = .oom_corruption,
                                 .origin = .sut,
                                 .oom_injected = true,
-                                .failed_invariant_id = projectionMismatchId(Model, StateT, model, &projected),
+                                .failed_invariant_id = projectionMismatchId(Model, StateT, model, &projected, id_buf),
                                 .error_code = "OutOfMemory",
                             },
                         },
                     };
                 }
-                if (checkModelInvariants(Model, StateT, model)) |inv_name| {
+                if (checkModelInvariants(Model, StateT, model, id_buf)) |inv_name| {
                     return .{
                         .passed = false,
                         .steps_executed = idx + 1,
@@ -838,7 +936,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         },
                     };
                 }
-                if (checkSutInvariants(Sut, sut)) |inv_name| {
+                if (checkSutInvariants(Sut, sut, id_buf)) |inv_name| {
                     return .{
                         .passed = false,
                         .steps_executed = idx + 1,
@@ -946,13 +1044,13 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .failure_kind = .state_mismatch,
                             .origin = .sut,
                             .oom_injected = odo.oom_injected,
-                            .failed_invariant_id = projectionMismatchId(Model, StateT, model, &projected),
+                            .failed_invariant_id = projectionMismatchId(Model, StateT, model, &projected, id_buf),
                         },
                     },
                 };
             }
 
-            if (checkModelInvariants(Model, StateT, model)) |inv_name| {
+            if (checkModelInvariants(Model, StateT, model, id_buf)) |inv_name| {
                 return .{
                     .passed = false,
                     .steps_executed = idx + 1,
@@ -970,7 +1068,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     },
                 };
             }
-            if (checkSutInvariants(Sut, sut)) |inv_name| {
+            if (checkSutInvariants(Sut, sut, id_buf)) |inv_name| {
                 return .{
                     .passed = false,
                     .steps_executed = idx + 1,
@@ -1106,6 +1204,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     idx,
                     &oom_injections,
                     &expected_rejections,
+                    resolveIdBuffer(config),
                 )) |fail_summary| {
                     return fail_summary;
                 }
@@ -1281,6 +1380,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     idx,
                     &oom_injections,
                     &expected_rejections,
+                    resolveIdBuffer(config),
                 )) |fail_summary| {
                     deinitSutEarly(&env_inst, &sut, &sut_deinited);
                     deinitModel(Model, StateT, &model, model_alloc, model_used_alloc);
@@ -1402,22 +1502,29 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             if (!summary.passed) {
                 const prefix_len = @min(summary.steps_executed, steps.len);
                 const failing_prefix = steps[0..prefix_len];
+                // Pre-format the failure report before invoking `ctx.on_failure`
+                // so a re-entrant `runTrace`/`shrinkFailure` inside the callback
+                // cannot overwrite a shared `default_id_buffer` or
+                // `ctx.config.id_buffer` before logging.
+                const preformatted_report: ?[]u8 = if (ctx.log_failures)
+                    formatFailureAlloc(ctx.allocator, summary, failing_prefix) catch null
+                else
+                    null;
+                defer if (preformatted_report) |report| ctx.allocator.free(report);
+
                 if (ctx.on_failure) |cb| {
                     cb(ctx.on_failure_ctx, summary, failing_prefix);
                 }
                 if (ctx.log_failures) {
-                    if (formatFailureAlloc(ctx.allocator, summary, failing_prefix)) |report| {
-                        defer ctx.allocator.free(report);
+                    if (preformatted_report) |report| {
                         std.log.err("{s}", .{report});
-                    } else |_| {
-                        if (summary.failure) |f| {
-                            std.log.err(
-                                "sinebar shadow failure: kind={s} origin={s} step={d} (trace formatting skipped: OutOfMemory)",
-                                .{ @tagName(f.signature.failure_kind), @tagName(f.signature.origin), f.step_index },
-                            );
-                        } else {
-                            std.log.err("sinebar shadow failure: steps_executed={d}", .{summary.steps_executed});
-                        }
+                    } else if (summary.failure) |f| {
+                        std.log.err(
+                            "sinebar shadow failure: kind={s} origin={s} step={d} (trace formatting skipped: OutOfMemory)",
+                            .{ @tagName(f.signature.failure_kind), @tagName(f.signature.origin), f.step_index },
+                        );
+                    } else {
+                        std.log.err("sinebar shadow failure: steps_executed={d}", .{summary.steps_executed});
                     }
                 }
                 return error.ShadowVerificationFailed;
@@ -3107,4 +3214,352 @@ test "FailureInfo.format and RunSummary.format render readable failure details" 
         "passed=false steps_executed=2 oom_injections=0 expected_rejections=0 failure=(step=1 initial=false oom_injected=false signature=(kind=missing_expected_error origin=sut oom=false expected_error=\"MustReject\"))",
         missing_run_str,
     );
+}
+
+test "default projectionMismatchId descends into fixed-size arrays and optionals without element indices" {
+    const Slot = struct {
+        id: u16 = 0,
+        tombstoned: bool = false,
+    };
+    const RingState = struct {
+        shots: [4]Slot = @splat(.{}),
+        optional_slots: [2]?Slot = .{ null, null },
+        raw_bytes: [3]u8 = .{ 0, 0, 0 },
+    };
+    const Action = enum(u8) {
+        corrupt_shot_tombstone = 0,
+        corrupt_optional_slot_id = 1,
+        corrupt_optional_presence = 2,
+        corrupt_raw_bytes = 3,
+    };
+
+    const Model = struct {
+        pub const State = RingState;
+        pub fn init() RingState {
+            var st: RingState = .{};
+            st.optional_slots[1] = .{ .id = 7, .tombstoned = false };
+            return st;
+        }
+        pub fn step(_: *State, _: Action) void {}
+    };
+
+    const Sut = struct {
+        state: RingState,
+        pub fn init(_: *env.Env) @This() {
+            return .{ .state = Model.init() };
+        }
+        pub fn step(self: *@This(), _: *env.Env, action: Action) void {
+            switch (action) {
+                .corrupt_shot_tombstone => self.state.shots[3].tombstoned = true,
+                .corrupt_optional_slot_id => self.state.optional_slots[1].?.id = 99,
+                .corrupt_optional_presence => self.state.optional_slots[1] = null,
+                .corrupt_raw_bytes => self.state.raw_bytes[2] = 0xff,
+            }
+        }
+        pub fn projectToModel(self: *const @This()) RingState {
+            return self.state;
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+
+    const r1 = Runner.runTrace(&.{Runner.Step.init(.corrupt_shot_tombstone)}, .{});
+    try std.testing.expect(!r1.passed);
+    try std.testing.expectEqual(FailureKind.state_mismatch, r1.failure.?.signature.failure_kind);
+    try std.testing.expectEqualStrings("shots.tombstoned", r1.failure.?.signature.failed_invariant_id);
+
+    const r2 = Runner.runTrace(&.{Runner.Step.init(.corrupt_optional_slot_id)}, .{});
+    try std.testing.expect(!r2.passed);
+    try std.testing.expectEqualStrings("optional_slots.id", r2.failure.?.signature.failed_invariant_id);
+
+    const r3 = Runner.runTrace(&.{Runner.Step.init(.corrupt_optional_presence)}, .{});
+    try std.testing.expect(!r3.passed);
+    try std.testing.expectEqualStrings("optional_slots", r3.failure.?.signature.failed_invariant_id);
+
+    const r4 = Runner.runTrace(&.{Runner.Step.init(.corrupt_raw_bytes)}, .{});
+    try std.testing.expect(!r4.passed);
+    try std.testing.expectEqualStrings("raw_bytes", r4.failure.?.signature.failed_invariant_id);
+}
+
+test "buffer-backed mismatchId and checkInvariants survive runTrace and shrinkFailure" {
+    const Action = union(enum) {
+        noop: void,
+        trigger_mismatch: u8,
+        trigger_model_inv: u8,
+        trigger_sut_inv: u8,
+    };
+
+    const Model = struct {
+        pub const State = struct {
+            bucket: u8 = 0,
+            bad_model_bucket: u8 = 0,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(self: *State, action: Action) void {
+            switch (action) {
+                .noop => {},
+                .trigger_mismatch => |b| self.bucket = b,
+                .trigger_model_inv => |b| self.bad_model_bucket = b,
+                .trigger_sut_inv => {},
+            }
+        }
+        pub fn mismatchId(expected: *const State, actual: *const State, buf: []u8) []const u8 {
+            return std.fmt.bufPrint(buf, "bucket_mismatch:{d}!={d}", .{ expected.bucket, actual.bucket }) catch "bucket_mismatch";
+        }
+        pub fn checkInvariants(state: *const State, buf: []u8) ?[]const u8 {
+            if (state.bad_model_bucket != 0) {
+                return std.fmt.bufPrint(buf, "model_inv_bucket_{d}", .{state.bad_model_bucket}) catch "model_inv";
+            }
+            return null;
+        }
+    };
+
+    const Sut = struct {
+        bucket: u8 = 0,
+        bad_model_bucket: u8 = 0,
+        bad_sut_tag: u8 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, action: Action) void {
+            switch (action) {
+                .noop => {},
+                .trigger_mismatch => |b| self.bucket = b +% 1,
+                .trigger_model_inv => |b| self.bad_model_bucket = b,
+                .trigger_sut_inv => |t| self.bad_sut_tag = t,
+            }
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{
+                .bucket = self.bucket,
+                .bad_model_bucket = self.bad_model_bucket,
+            };
+        }
+        pub fn checkInvariants(self: *const @This(), buf: []u8) ?[]const u8 {
+            if (self.bad_sut_tag != 0) {
+                return std.fmt.bufPrint(buf, "sut_inv_tag_{d}", .{self.bad_sut_tag}) catch "sut_inv";
+            }
+            return null;
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+
+    // 1. Buffer-backed mismatchId with caller-supplied buffer and shrinkFailure.
+    var custom_buf: [64]u8 = undefined;
+    const trace_steps = [_]Runner.Step{
+        Runner.Step.init(.noop),
+        Runner.Step.init(.{ .trigger_mismatch = 4 }),
+        Runner.Step.init(.noop),
+    };
+    const res_mismatch = Runner.runTrace(&trace_steps, .{ .id_buffer = &custom_buf });
+    try std.testing.expect(!res_mismatch.passed);
+    try std.testing.expectEqualStrings("bucket_mismatch:4!=5", res_mismatch.failure.?.signature.failed_invariant_id);
+
+    var shrunk = try Runner.shrinkFailure(
+        std.testing.allocator,
+        &trace_steps,
+        res_mismatch.signature(),
+        .{},
+        .{ .max_evals = 256, .shrink_payloads = false },
+    );
+    defer shrunk.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), shrunk.steps.len);
+    try std.testing.expectEqualStrings("bucket_mismatch:4!=5", shrunk.signature.failed_invariant_id);
+
+    // 2. Buffer-backed Model.checkInvariants using default thread-local buffer.
+    const res_model_inv = Runner.runTrace(&.{Runner.Step.init(.{ .trigger_model_inv = 9 })}, .{});
+    try std.testing.expect(!res_model_inv.passed);
+    try std.testing.expectEqual(FailureOrigin.model, res_model_inv.failure.?.signature.origin);
+    try std.testing.expectEqualStrings("model_inv_bucket_9", res_model_inv.failure.?.signature.failed_invariant_id);
+
+    // 3. Buffer-backed Sut.checkInvariants using default thread-local buffer.
+    const res_sut_inv = Runner.runTrace(&.{Runner.Step.init(.{ .trigger_sut_inv = 3 })}, .{});
+    try std.testing.expect(!res_sut_inv.passed);
+    try std.testing.expectEqual(FailureOrigin.sut, res_sut_inv.failure.?.signature.origin);
+    try std.testing.expectEqualStrings("sut_inv_tag_3", res_sut_inv.failure.?.signature.failed_invariant_id);
+}
+
+test "checkInvariants and mismatchId accept coercible mutable slice return types (?[]u8 and []u8)" {
+    const Action = enum(u8) { trigger_mismatch, trigger_model_inv, trigger_sut_inv };
+
+    const Model = struct {
+        pub const State = struct {
+            bucket: u8 = 0,
+            bad_model: bool = false,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(self: *State, action: Action) void {
+            switch (action) {
+                .trigger_mismatch => self.bucket = 7,
+                .trigger_model_inv => self.bad_model = true,
+                .trigger_sut_inv => {},
+            }
+        }
+        pub fn mismatchId(expected: *const State, actual: *const State, buf: []u8) []u8 {
+            return std.fmt.bufPrint(buf, "mut_mismatch:{d}:{d}", .{ expected.bucket, actual.bucket }) catch buf[0..0];
+        }
+        pub fn checkInvariants(state: *const State, buf: []u8) ?[]u8 {
+            if (state.bad_model) {
+                return std.fmt.bufPrint(buf, "mut_model_inv", .{}) catch null;
+            }
+            return null;
+        }
+    };
+
+    const Sut = struct {
+        var static_inv_buf: [16]u8 = "mut_sut_inv_1arg".*;
+        bucket: u8 = 0,
+        bad_model: bool = false,
+        bad_sut: bool = false,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, action: Action) void {
+            switch (action) {
+                .trigger_mismatch => self.bucket = 8,
+                .trigger_model_inv => self.bad_model = true,
+                .trigger_sut_inv => self.bad_sut = true,
+            }
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .bucket = self.bucket, .bad_model = self.bad_model };
+        }
+        // 1-arg checkInvariants returning ?[]u8 (regression for strict return-type check).
+        pub fn checkInvariants(self: *const @This()) ?[]u8 {
+            if (self.bad_sut) return &static_inv_buf;
+            return null;
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+
+    const r1 = Runner.runTrace(&.{Runner.Step.init(.trigger_mismatch)}, .{});
+    try std.testing.expect(!r1.passed);
+    try std.testing.expectEqualStrings("mut_mismatch:7:8", r1.failure.?.signature.failed_invariant_id);
+
+    const r2 = Runner.runTrace(&.{Runner.Step.init(.trigger_model_inv)}, .{});
+    try std.testing.expect(!r2.passed);
+    try std.testing.expectEqualStrings("mut_model_inv", r2.failure.?.signature.failed_invariant_id);
+
+    const r3 = Runner.runTrace(&.{Runner.Step.init(.trigger_sut_inv)}, .{});
+    try std.testing.expect(!r3.passed);
+    try std.testing.expectEqualStrings("mut_sut_inv_1arg", r3.failure.?.signature.failed_invariant_id);
+}
+
+test "fuzzTestOne and shrinkFailure handle re-entrant runTrace sharing default_id_buffer" {
+    const Action = union(enum) {
+        noop: void,
+        fail_a: u8,
+        fail_b: u8,
+    };
+
+    const Model = struct {
+        pub const State = struct {
+            val: u8 = 0,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(self: *State, action: Action) void {
+            switch (action) {
+                .noop => {},
+                .fail_a => |v| self.val = v,
+                .fail_b => |v| self.val = v,
+            }
+        }
+        pub fn mismatchId(expected: *const State, actual: *const State, buf: []u8) []const u8 {
+            return std.fmt.bufPrint(buf, "reent:{d}!={d}", .{ expected.val, actual.val }) catch "reent";
+        }
+    };
+
+    const Sut = struct {
+        val: u8 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, action: Action) void {
+            switch (action) {
+                .noop => {},
+                .fail_a => |v| self.val = v +% 1,
+                .fail_b => |v| self.val = v +% 2,
+            }
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .val = self.val };
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+
+    // 1. Both runTrace and shrinkFailure sharing default_id_buffer (id_buffer == null).
+    const trace_steps = [_]Runner.Step{
+        Runner.Step.init(.noop),
+        Runner.Step.init(.{ .fail_a = 10 }),
+        Runner.Step.init(.noop),
+    };
+    const r = Runner.runTrace(&trace_steps, .{});
+    try std.testing.expect(!r.passed);
+    try std.testing.expectEqualStrings("reent:10!=11", r.failure.?.signature.failed_invariant_id);
+
+    var shrunk = try Runner.shrinkFailure(
+        std.testing.allocator,
+        &trace_steps,
+        r.signature(),
+        .{},
+        .{ .max_evals = 256, .shrink_payloads = false },
+    );
+    defer shrunk.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), shrunk.steps.len);
+    try std.testing.expectEqualStrings("reent:10!=11", shrunk.signature.failed_invariant_id);
+
+    // 2. fuzzTestOne where on_failure re-enters shrinkFailure and runTrace on the same thread.
+    const Capture = struct {
+        shrunk_id: ?[]u8 = null,
+        overwrite_id: ?[]u8 = null,
+
+        fn onFailure(raw_ctx: ?*anyopaque, summary: RunSummary, failing_prefix: []const Runner.Step) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (Runner.shrinkFailure(
+                std.testing.allocator,
+                failing_prefix,
+                summary.signature(),
+                .{},
+                .{ .max_evals = 256, .shrink_payloads = false },
+            )) |res| {
+                var owned_res = res;
+                defer owned_res.deinit(std.testing.allocator);
+                self.shrunk_id = std.testing.allocator.dupe(u8, owned_res.signature.failed_invariant_id) catch null;
+            } else |_| {}
+
+            // Explicitly overwrite default_id_buffer with a different mismatch.
+            const other = Runner.runTrace(&.{Runner.Step.init(.{ .fail_b = 77 })}, .{});
+            if (other.failure) |f| {
+                self.overwrite_id = std.testing.allocator.dupe(u8, f.signature.failed_invariant_id) catch null;
+            }
+        }
+    };
+
+    var capture: Capture = .{};
+    defer if (capture.shrunk_id) |s| std.testing.allocator.free(s);
+    defer if (capture.overwrite_id) |s| std.testing.allocator.free(s);
+
+    const fuzz_seed: [64]u8 = @splat(0x01);
+    var smith: std.testing.Smith = .{ .in = &fuzz_seed };
+    const err_res = Runner.fuzzTestOne(.{
+        .allocator = std.testing.allocator,
+        .config = .{ .max_fuzz_steps = 8 },
+        .log_failures = false,
+        .on_failure = Capture.onFailure,
+        .on_failure_ctx = &capture,
+    }, &smith);
+
+    try std.testing.expectError(error.ShadowVerificationFailed, err_res);
+    try std.testing.expect(capture.shrunk_id != null);
+    try std.testing.expect(std.mem.startsWith(u8, capture.shrunk_id.?, "reent:"));
+    try std.testing.expectEqualStrings("reent:77!=79", capture.overwrite_id.?);
 }
