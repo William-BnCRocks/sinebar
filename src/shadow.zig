@@ -42,6 +42,16 @@ pub const FailureInfo = struct {
     initial_state_failure: bool = false,
     signature: FailureSignature,
     oom_injected: bool = false,
+
+    /// Formats a human-readable summary of this failure for `{f}`.
+    pub fn format(self: FailureInfo, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("step={d} initial={any} oom_injected={any} signature=({f})", .{
+            self.step_index,
+            self.initial_state_failure,
+            self.oom_injected,
+            self.signature,
+        });
+    }
 };
 
 pub const RunSummary = struct {
@@ -54,6 +64,19 @@ pub const RunSummary = struct {
     pub fn signature(self: RunSummary) ?FailureSignature {
         if (self.failure) |f| return f.signature;
         return null;
+    }
+
+    /// Formats a human-readable summary of this run for `{f}`.
+    pub fn format(self: RunSummary, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("passed={any} steps_executed={d} oom_injections={d} expected_rejections={d}", .{
+            self.passed,
+            self.steps_executed,
+            self.oom_injections,
+            self.expected_rejections,
+        });
+        if (self.failure) |f| {
+            try writer.print(" failure=({f})", .{f});
+        }
     }
 };
 
@@ -3012,4 +3035,54 @@ test "ShadowRunner: runGuided releases model before trimGeneratedSteps on failur
     try std.testing.expect(!res.summary.passed);
     try std.testing.expectEqual(@as(usize, 0), res.steps.len);
     try std.testing.expectEqual(@as(usize, 0), shared_fba.end_index);
+}
+
+test "FailureInfo.format and RunSummary.format render readable failure details" {
+    const alloc = std.testing.allocator;
+
+    const info = FailureInfo{
+        .step_index = 4,
+        .initial_state_failure = false,
+        .oom_injected = true,
+        .signature = .{
+            .failure_kind = .invariant_violation,
+            .origin = .sut,
+            .oom_injected = true,
+            .failed_invariant_id = "inv_balance_non_negative",
+            .error_code = "OutOfMemory",
+        },
+    };
+    const info_str = try std.fmt.allocPrint(alloc, "{f}", .{info});
+    defer alloc.free(info_str);
+    try std.testing.expectEqualStrings(
+        "step=4 initial=false oom_injected=true signature=(kind=invariant_violation origin=sut oom=true invariant='inv_balance_non_negative' error='OutOfMemory')",
+        info_str,
+    );
+
+    const passing = RunSummary{
+        .passed = true,
+        .steps_executed = 12,
+        .oom_injections = 2,
+        .expected_rejections = 3,
+    };
+    const passing_str = try std.fmt.allocPrint(alloc, "{f}", .{passing});
+    defer alloc.free(passing_str);
+    try std.testing.expectEqualStrings(
+        "passed=true steps_executed=12 oom_injections=2 expected_rejections=3",
+        passing_str,
+    );
+
+    const failing = RunSummary{
+        .passed = false,
+        .steps_executed = 5,
+        .oom_injections = 1,
+        .expected_rejections = 0,
+        .failure = info,
+    };
+    const failing_str = try std.fmt.allocPrint(alloc, "{f}", .{failing});
+    defer alloc.free(failing_str);
+    try std.testing.expectEqualStrings(
+        "passed=false steps_executed=5 oom_injections=1 expected_rejections=0 failure=(step=4 initial=false oom_injected=true signature=(kind=invariant_violation origin=sut oom=true invariant='inv_balance_non_negative' error='OutOfMemory'))",
+        failing_str,
+    );
 }
