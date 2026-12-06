@@ -1,0 +1,159 @@
+{
+  "protocol": "sinebar-pipe/1",
+  "endianness": "little",
+  "constants": {
+    "magic_ascii": "SBPP",
+    "magic_hex": "53425050",
+    "protocol_version": 1,
+    "frame_header_bytes": 5,
+    "hello_payload_bytes": 14,
+    "ack_start_payload_bytes": 4,
+    "step_result_payload_bytes": 13,
+    "fault_plan_bytes": 32,
+    "max_frame_payload_bytes": 4194304,
+    "frame_types": {
+      "hello": 1,
+      "step": 2,
+      "ack_start": 3,
+      "step_result": 4
+    },
+    "step_outcomes": {
+      "ok": 0,
+      "expected_err": 1,
+      "invariant_fail": 2
+    }
+  },
+  "schemas": {
+    "simple_enum": {
+      "zig_definition": "enum(u8) { noop = 0, increment = 1, reset = 2 }",
+      "action_schema_hash_hex": "0x9ea2d453d7260cb5",
+      "hello_payload_hex": "534250500100b50c26d753d4a29e",
+      "hello_frame_hex": "010e000000534250500100b50c26d753d4a29e"
+    },
+    "reference_union": {
+      "zig_definition": "union(enum) { nop, add: u32, set_flag: struct { active: bool, delta: i16 }, tag: ?u8 }",
+      "action_schema_hash_hex": "0x7932e246384cebd6",
+      "hello_payload_hex": "534250500100d6eb4c3846e23279",
+      "hello_frame_hex": "010e000000534250500100d6eb4c3846e23279"
+    }
+  },
+  "invalid_hello_cases": [
+    {
+      "name": "bad_magic",
+      "expected_schema_hash_hex": "0x7932e246384cebd6",
+      "payload_hex": "584250500100d6eb4c3846e23279",
+      "expected_error": "bad_hello_magic"
+    },
+    {
+      "name": "unsupported_version",
+      "expected_schema_hash_hex": "0x7932e246384cebd6",
+      "payload_hex": "534250500200d6eb4c3846e23279",
+      "expected_error": "unsupported_protocol_version"
+    },
+    {
+      "name": "schema_hash_mismatch",
+      "expected_schema_hash_hex": "0x7932e246384cebd6",
+      "payload_hex": "534250500100b50c26d753d4a29e",
+      "expected_error": "schema_hash_mismatch"
+    },
+    {
+      "name": "invalid_length",
+      "expected_schema_hash_hex": "0x7932e246384cebd6",
+      "payload_hex": "534250500100",
+      "expected_error": "invalid_hello_length"
+    }
+  ],
+  "step_vectors": [
+    {
+      "step_index": 0,
+      "schema": "reference_union",
+      "description": "StepFaultPlan.none + .nop",
+      "fault_plan_hex": "00000000000000000000000000000000ffff0000ffffffff0000ffff00000000",
+      "action_hex": "0000",
+      "step_payload_hex": "0000000000000000000000000000000000000000ffff0000ffffffff0000ffff000000000000",
+      "step_frame_hex": "02260000000000000000000000000000000000000000000000ffff0000ffffffff0000ffff000000000000"
+    },
+    {
+      "step_index": 1,
+      "schema": "reference_union",
+      "description": "StepFaultPlan.withClock(1000, -500) + .add(42)",
+      "fault_plan_hex": "e8030000000000000cfeffffffffffffffff0000ffffffff0000ffff00000000",
+      "action_hex": "01002a000000",
+      "step_payload_hex": "01000000e8030000000000000cfeffffffffffffffff0000ffffffff0000ffff0000000001002a000000",
+      "step_frame_hex": "022a00000001000000e8030000000000000cfeffffffffffffffff0000ffffffff0000ffff0000000001002a000000"
+    },
+    {
+      "step_index": 2,
+      "schema": "reference_union",
+      "description": "StepFaultPlan.withOom(3) + .set_flag(.{ .active = true, .delta = -7 })",
+      "fault_plan_hex": "0000000000000000000000000000000003000000ffffffff0000ffff00000000",
+      "action_hex": "020001f9ff",
+      "step_payload_hex": "020000000000000000000000000000000000000003000000ffffffff0000ffff00000000020001f9ff",
+      "step_frame_hex": "0229000000020000000000000000000000000000000000000003000000ffffffff0000ffff00000000020001f9ff"
+    },
+    {
+      "step_index": 3,
+      "schema": "reference_union",
+      "description": "StepFaultPlan.withStreamFault(.rst, 2, 16) + .tag(0xab)",
+      "fault_plan_hex": "00000000000000000000000000000000ffff0200100000000000ffff04000000",
+      "action_hex": "030001ab",
+      "step_payload_hex": "0300000000000000000000000000000000000000ffff0200100000000000ffff04000000030001ab",
+      "step_frame_hex": "02280000000300000000000000000000000000000000000000ffff0200100000000000ffff04000000030001ab"
+    },
+    {
+      "step_index": 4,
+      "schema": "reference_union",
+      "description": "StepFaultPlan.none + .tag(null)",
+      "fault_plan_hex": "00000000000000000000000000000000ffff0000ffffffff0000ffff00000000",
+      "action_hex": "030000",
+      "step_payload_hex": "0400000000000000000000000000000000000000ffff0000ffffffff0000ffff00000000030000",
+      "step_frame_hex": "02270000000400000000000000000000000000000000000000ffff0000ffffffff0000ffff00000000030000"
+    }
+  ],
+  "ack_start_vectors": [
+    {
+      "step_index": 0,
+      "payload_hex": "00000000",
+      "frame_hex": "030400000000000000"
+    },
+    {
+      "step_index": 1,
+      "payload_hex": "01000000",
+      "frame_hex": "030400000001000000"
+    },
+    {
+      "step_index": 305419896,
+      "payload_hex": "78563412",
+      "frame_hex": "030400000078563412"
+    }
+  ],
+  "step_result_vectors": [
+    {
+      "step_index": 0,
+      "outcome": "ok",
+      "outcome_byte": 0,
+      "observable_state": "ObservableState{ .counter = 0, .flag = false }",
+      "observable_digest_hex": "0xec3a009490bea58d",
+      "payload_hex": "00000000008da5be9094003aec",
+      "frame_hex": "040d00000000000000008da5be9094003aec"
+    },
+    {
+      "step_index": 1,
+      "outcome": "expected_err",
+      "outcome_byte": 1,
+      "observable_state": "ObservableState{ .counter = 42, .flag = true }",
+      "observable_digest_hex": "0x9ee792197001bd08",
+      "payload_hex": "010000000108bd01701992e79e",
+      "frame_hex": "040d000000010000000108bd01701992e79e"
+    },
+    {
+      "step_index": 2,
+      "outcome": "invariant_fail",
+      "outcome_byte": 2,
+      "observable_state": "fixed sentinel 0xdeadbeefcafebabe",
+      "observable_digest_hex": "0xdeadbeefcafebabe",
+      "payload_hex": "0200000002bebafecaefbeadde",
+      "frame_hex": "040d0000000200000002bebafecaefbeadde"
+    }
+  ]
+}

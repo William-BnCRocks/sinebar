@@ -857,6 +857,27 @@ fn writeAllFileDeadline(
     return .ok;
 }
 
+pub const FrameHeader = struct {
+    frame_type: FrameType,
+    payload_len: u32,
+};
+
+pub fn encodeFrameHeader(frame_type: FrameType, payload_len: u32) [frame_header_bytes]u8 {
+    var header: [frame_header_bytes]u8 = undefined;
+    header[0] = @backingInt(frame_type);
+    std.mem.writeInt(u32, header[1..5], payload_len, .little);
+    return header;
+}
+
+pub fn decodeFrameHeader(header: *const [frame_header_bytes]u8) ?FrameHeader {
+    const frame_type = parseFrameTypeByte(header[0]) orelse return null;
+    const payload_len = std.mem.readInt(u32, header[1..5], .little);
+    return .{
+        .frame_type = frame_type,
+        .payload_len = payload_len,
+    };
+}
+
 fn writeFrameDeadline(
     file: std.Io.File,
     io: std.Io,
@@ -865,9 +886,7 @@ fn writeFrameDeadline(
     deadline: std.Io.Timestamp,
 ) WriteDeadlineStatus {
     if (payload.len > max_frame_payload_bytes) return .frame_too_large;
-    var header: [frame_header_bytes]u8 = undefined;
-    header[0] = @backingInt(frame_type);
-    std.mem.writeInt(u32, header[1..5], @intCast(payload.len), .little);
+    const header = encodeFrameHeader(frame_type, @intCast(payload.len));
     const hdr_status = writeAllFileDeadline(file, io, &header, deadline);
     if (hdr_status != .ok) return hdr_status;
     if (payload.len > 0) {
@@ -878,9 +897,7 @@ fn writeFrameDeadline(
 
 fn writeFrame(file: std.Io.File, io: std.Io, frame_type: FrameType, payload: []const u8) !void {
     if (payload.len > max_frame_payload_bytes) return error.FrameTooLarge;
-    var header: [frame_header_bytes]u8 = undefined;
-    header[0] = @backingInt(frame_type);
-    std.mem.writeInt(u32, header[1..5], @intCast(payload.len), .little);
+    const header = encodeFrameHeader(frame_type, @intCast(payload.len));
     try file.writeStreamingAll(io, &header);
     if (payload.len > 0) {
         try file.writeStreamingAll(io, payload);
@@ -955,8 +972,9 @@ fn readFixedFrameOptDeadline(
         .io_error => return .io_error,
         .timed_out => return .timed_out,
     }
-    const frame_type = parseFrameTypeByte(header[0]) orelse return .invalid_frame_type;
-    const payload_len = std.mem.readInt(u32, header[1..5], .little);
+    const parsed_hdr = decodeFrameHeader(&header) orelse return .invalid_frame_type;
+    const frame_type = parsed_hdr.frame_type;
+    const payload_len = parsed_hdr.payload_len;
     if (payload_len > max_frame_payload_bytes) return .frame_too_large;
     if (frame_type != expected_type) return .unexpected_frame_type;
     if (payload_len != expected_len) return .unexpected_payload_len;
@@ -981,8 +999,9 @@ fn readFrameAlloc(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator) R
         .io_error => return .io_error,
         .timed_out => return .timed_out,
     }
-    const frame_type = parseFrameTypeByte(header[0]) orelse return .invalid_frame_type;
-    const payload_len = std.mem.readInt(u32, header[1..5], .little);
+    const parsed_hdr = decodeFrameHeader(&header) orelse return .invalid_frame_type;
+    const frame_type = parsed_hdr.frame_type;
+    const payload_len = parsed_hdr.payload_len;
     if (payload_len > max_frame_payload_bytes) return .frame_too_large;
 
     const payload = allocator.alloc(u8, payload_len) catch return .out_of_memory;
@@ -1022,6 +1041,76 @@ pub fn validateHelloPayload(payload: []const u8, expected_schema_hash: u64) ?[]c
     const got_hash = std.mem.readInt(u64, payload[6..14], .little);
     if (got_hash != expected_schema_hash) return "schema_hash_mismatch";
     return null;
+}
+
+pub fn encodeStepPayloadInto(
+    comptime Action: type,
+    step_idx: u32,
+    step: trace.TraceStep(Action),
+    out: []u8,
+) trace.TraceError![]const u8 {
+    if (out.len < 4) return error.BufferTooSmall;
+    std.mem.writeInt(u32, out[0..4], step_idx, .little);
+    const encoded = try trace.encodeStepInto(Action, step, out[4..]);
+    return out[0 .. 4 + encoded.len];
+}
+
+pub fn DecodedStepPayload(comptime Action: type) type {
+    return struct {
+        step_index: u32,
+        step: trace.TraceStep(Action),
+    };
+}
+
+pub fn decodeStepPayload(comptime Action: type, payload: []const u8) !DecodedStepPayload(Action) {
+    if (payload.len < 4) return error.CorruptStepFrame;
+    const step_idx = std.mem.readInt(u32, payload[0..4], .little);
+    const step = try trace.decodeStep(Action, payload[4..]);
+    return .{
+        .step_index = step_idx,
+        .step = step,
+    };
+}
+
+pub fn encodeAckStartPayload(step_idx: u32) [ack_start_payload_bytes]u8 {
+    var buf: [ack_start_payload_bytes]u8 = undefined;
+    std.mem.writeInt(u32, &buf, step_idx, .little);
+    return buf;
+}
+
+pub fn decodeAckStartPayload(payload: *const [ack_start_payload_bytes]u8) u32 {
+    return std.mem.readInt(u32, payload[0..4], .little);
+}
+
+pub const DecodedStepResult = struct {
+    step_index: u32,
+    result: StepResultPayload,
+};
+
+pub fn encodeStepResultPayload(step_idx: u32, res: StepResultPayload) [step_result_payload_bytes]u8 {
+    var buf: [step_result_payload_bytes]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], step_idx, .little);
+    buf[4] = @backingInt(res.outcome);
+    std.mem.writeInt(u64, buf[5..13], res.observable_digest, .little);
+    return buf;
+}
+
+pub fn decodeStepResultPayload(payload: *const [step_result_payload_bytes]u8) ?DecodedStepResult {
+    const step_idx = std.mem.readInt(u32, payload[0..4], .little);
+    const outcome: StepOutcome = switch (payload[4]) {
+        @backingInt(StepOutcome.ok) => .ok,
+        @backingInt(StepOutcome.expected_err) => .expected_err,
+        @backingInt(StepOutcome.invariant_fail) => .invariant_fail,
+        else => return null,
+    };
+    const digest = std.mem.readInt(u64, payload[5..13], .little);
+    return .{
+        .step_index = step_idx,
+        .result = .{
+            .outcome = outcome,
+            .observable_digest = digest,
+        },
+    };
 }
 
 fn forceTerminateChildId(child_id: std.process.Child.Id, job: JobHandle) void {
@@ -1215,23 +1304,18 @@ pub fn SbppChild(comptime Action: type) type {
                     .frame => |raw| {
                         defer allocator.free(raw.payload);
                         if (raw.frame_type != .step) return error.UnexpectedFrameType;
-                        if (raw.payload.len < 4) return error.CorruptStepFrame;
-
-                        const step_idx = std.mem.readInt(u32, raw.payload[0..4], .little);
-                        const step = try trace.decodeStep(Action, raw.payload[4..]);
+                        const decoded = try decodeStepPayload(Action, raw.payload);
+                        const step_idx = decoded.step_index;
+                        const step = decoded.step;
 
                         // Flush ACK_START before running the step so a crash or
                         // hang pins the exact failing step index in the parent.
-                        var ack_buf: [ack_start_payload_bytes]u8 = undefined;
-                        std.mem.writeInt(u32, &ack_buf, step_idx, .little);
+                        const ack_buf = encodeAckStartPayload(step_idx);
                         try writeFrame(stdout_file, io, .ack_start, &ack_buf);
 
                         const res = onStep(ctx, step_idx, step);
 
-                        var res_buf: [step_result_payload_bytes]u8 = undefined;
-                        std.mem.writeInt(u32, res_buf[0..4], step_idx, .little);
-                        res_buf[4] = @backingInt(res.outcome);
-                        std.mem.writeInt(u64, res_buf[5..13], res.observable_digest, .little);
+                        const res_buf = encodeStepResultPayload(step_idx, res);
                         try writeFrame(stdout_file, io, .step_result, &res_buf);
                     },
                     .truncated => return error.TruncatedFrame,
@@ -2010,8 +2094,7 @@ pub fn SbppDriver(comptime Action: type) type {
                     };
                 }
                 const step_idx: u32 = @intCast(idx);
-                std.mem.writeInt(u32, step_buf[0..4], step_idx, .little);
-                const encoded = trace.encodeStepInto(Action, step, step_buf[4..]) catch {
+                const frame_payload = encodeStepPayloadInto(Action, step_idx, step, step_buf) catch {
                     killAndReap(&child, &watchdog, &watchdog_stopped, io);
                     if (digests.len > 0) allocator.free(digests);
                     return .{
@@ -2021,7 +2104,6 @@ pub fn SbppDriver(comptime Action: type) type {
                         .error_detail = "step_encode_failed",
                     };
                 };
-                const frame_payload = step_buf[0 .. 4 + encoded.len];
 
                 const step_deadline = watchdog.arm(cfg.step_timeout_ms);
                 switch (writeFrameDeadline(stdin_file, io, .step, frame_payload, step_deadline)) {
@@ -2128,7 +2210,7 @@ pub fn SbppDriver(comptime Action: type) type {
                         // complete, valid ACK received right as the deadline fires
                         // is classified as acknowledged (`step_timeout`) while
                         // malformed ACKs remain unacknowledged protocol errors.
-                        const ack_idx = std.mem.readInt(u32, ack_payload[0..4], .little);
+                        const ack_idx = decodeAckStartPayload(&ack_payload);
                         if (ack_idx != step_idx) {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             if (digests.len > 0) allocator.free(digests);
@@ -2275,8 +2357,18 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = "step_timeout",
                             };
                         }
-                        const res_idx = std.mem.readInt(u32, res_payload[0..4], .little);
-                        if (res_idx != step_idx) {
+                        const decoded_res = decodeStepResultPayload(&res_payload) orelse {
+                            killAndReap(&child, &watchdog, &watchdog_stopped, io);
+                            if (digests.len > 0) allocator.free(digests);
+                            return .{
+                                .status = .protocol_error,
+                                .steps_executed = idx + 1,
+                                .failed_step_index = idx,
+                                .ack_received = true,
+                                .error_detail = "invalid_outcome_tag",
+                            };
+                        };
+                        if (decoded_res.step_index != step_idx) {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
                             if (digests.len > 0) allocator.free(digests);
                             return .{
@@ -2287,23 +2379,8 @@ pub fn SbppDriver(comptime Action: type) type {
                                 .error_detail = "result_step_index_mismatch",
                             };
                         }
-                        const outcome: StepOutcome = switch (res_payload[4]) {
-                            @backingInt(StepOutcome.ok) => .ok,
-                            @backingInt(StepOutcome.expected_err) => .expected_err,
-                            @backingInt(StepOutcome.invariant_fail) => .invariant_fail,
-                            else => {
-                                killAndReap(&child, &watchdog, &watchdog_stopped, io);
-                                if (digests.len > 0) allocator.free(digests);
-                                return .{
-                                    .status = .protocol_error,
-                                    .steps_executed = idx + 1,
-                                    .failed_step_index = idx,
-                                    .ack_received = true,
-                                    .error_detail = "invalid_outcome_tag",
-                                };
-                            },
-                        };
-                        const digest = std.mem.readInt(u64, res_payload[5..13], .little);
+                        const outcome = decoded_res.result.outcome;
+                        const digest = decoded_res.result.observable_digest;
                         if (digests.len > 0) {
                             digests[idx] = .{ .outcome = outcome, .observable_digest = digest };
                         }
