@@ -101,13 +101,13 @@ pub const FailureSignature = struct {
             self.oom_injected,
         });
         if (self.failed_invariant_id.len > 0) {
-            try writer.print(" invariant='{s}'", .{self.failed_invariant_id});
+            try writer.print(" invariant={q}", .{self.failed_invariant_id});
         }
-        if (self.error_code.len > 0) {
-            try writer.print(" error='{s}'", .{self.error_code});
+        if (self.failure_kind != .missing_expected_error and self.error_code.len > 0) {
+            try writer.print(" error={q}", .{self.error_code});
         }
         if (self.expected_error_code.len > 0) {
-            try writer.print(" expected_error='{s}'", .{self.expected_error_code});
+            try writer.print(" expected_error={q}", .{self.expected_error_code});
         }
         if (self.exit_code) |code| {
             try writer.print(" exit_code={d}", .{code});
@@ -2100,7 +2100,40 @@ test "FailureSignature.format renders readable strings for optional fields" {
     const full_str = try std.fmt.allocPrint(alloc, "{f}", .{full});
     defer alloc.free(full_str);
     try std.testing.expectEqualStrings(
-        "kind=error_mismatch origin=sut oom=true invariant='inv_non_negative' error='OutOfMemory' expected_error='InvalidState' exit_code=139",
+        "kind=error_mismatch origin=sut oom=true invariant=\"inv_non_negative\" error=\"OutOfMemory\" expected_error=\"InvalidState\" exit_code=139",
         full_str,
+    );
+
+    const missing = FailureSignature{
+        .failure_kind = .missing_expected_error,
+        .origin = .sut,
+        .error_code = "MustReject",
+        .expected_error_code = "MustReject",
+    };
+    const missing_str = try std.fmt.allocPrint(alloc, "{f}", .{missing});
+    defer alloc.free(missing_str);
+    try std.testing.expectEqualStrings(
+        "kind=missing_expected_error origin=sut oom=false expected_error=\"MustReject\"",
+        missing_str,
+    );
+
+    const quoted_a = FailureSignature{
+        .failure_kind = .invariant_violation,
+        .failed_invariant_id = "a\" expected_error=\"b",
+    };
+    const quoted_b = FailureSignature{
+        .failure_kind = .invariant_violation,
+        .failed_invariant_id = "a",
+        .expected_error_code = "b",
+    };
+    try std.testing.expect(!quoted_a.eql(quoted_b));
+    const quoted_a_str = try std.fmt.allocPrint(alloc, "{f}", .{quoted_a});
+    defer alloc.free(quoted_a_str);
+    const quoted_b_str = try std.fmt.allocPrint(alloc, "{f}", .{quoted_b});
+    defer alloc.free(quoted_b_str);
+    try std.testing.expect(!std.mem.eql(u8, quoted_a_str, quoted_b_str));
+    try std.testing.expectEqualStrings(
+        "kind=invariant_violation origin=unspecified oom=false invariant=\"a\\\" expected_error=\\\"b\"",
+        quoted_a_str,
     );
 }
