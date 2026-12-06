@@ -3,6 +3,11 @@ const builtin = @import("builtin");
 
 /// Dual-clock deterministic time source tracking monotonic nanoseconds (`u64`)
 /// and signed wall-clock nanoseconds (`i64`, supporting backward NTP/clock jumps).
+///
+/// Under `ShadowRunner`, `Sut.init` and `Sut.step` must treat `env.clock` as read-only
+/// (`sut_clock_mutation` invariant): drive all monotonic advances and wall-clock
+/// jumps declaratively via `TraceStep.fault_plan` (`StepFaultPlan.withClock` /
+/// `andClock`) rather than mutating `env.clock` directly inside the SUT.
 pub const VirtualClock = struct {
     mono_ns: u64 = 0,
     wall_ns: i64 = 0,
@@ -264,6 +269,80 @@ pub const StepFaultPlan = extern struct {
             .disk_target_op = target_op,
             .disk_max_bytes = max_bytes,
         };
+    }
+
+    /// Alias for `withClock` emphasizing independent monotonic and wall deltas.
+    pub fn withClockDeltas(mono_delta_ns: u64, wall_delta_ns: i64) StepFaultPlan {
+        return withClock(mono_delta_ns, wall_delta_ns);
+    }
+
+    /// Returns a copy of `self` with both clock deltas updated.
+    pub fn andClock(self: StepFaultPlan, mono_delta_ns: u64, wall_delta_ns: i64) StepFaultPlan {
+        var out = self;
+        out.mono_delta_ns = mono_delta_ns;
+        out.wall_delta_ns = wall_delta_ns;
+        return out;
+    }
+
+    /// Returns a copy of `self` with `mono_delta_ns` updated.
+    pub fn andMonoDelta(self: StepFaultPlan, mono_delta_ns: u64) StepFaultPlan {
+        var out = self;
+        out.mono_delta_ns = mono_delta_ns;
+        return out;
+    }
+
+    /// Returns a copy of `self` with `wall_delta_ns` updated.
+    pub fn andWallDelta(self: StepFaultPlan, wall_delta_ns: i64) StepFaultPlan {
+        var out = self;
+        out.wall_delta_ns = wall_delta_ns;
+        return out;
+    }
+
+    /// Returns a copy of `self` with step-scoped OOM fault targeting updated.
+    pub fn andOom(self: StepFaultPlan, nth_alloc: ?u16) StepFaultPlan {
+        var out = self;
+        out.oom_on_nth_alloc = nth_alloc orelse no_oom;
+        return out;
+    }
+
+    /// Returns a copy of `self` with a stream fault on `.any` channel updated.
+    pub fn andStreamFault(
+        self: StepFaultPlan,
+        kind: StreamFaultKind,
+        target_op: u16,
+        max_bytes: u32,
+    ) StepFaultPlan {
+        return self.andChannelStreamFault(.any, kind, target_op, max_bytes);
+    }
+
+    /// Returns a copy of `self` with a channel-scoped stream fault updated.
+    pub fn andChannelStreamFault(
+        self: StepFaultPlan,
+        channel: StreamChannel,
+        kind: StreamFaultKind,
+        target_op: u16,
+        max_bytes: u32,
+    ) StepFaultPlan {
+        var out = self;
+        out.stream_fault_kind = @backingInt(kind);
+        out.stream_channel = @backingInt(channel);
+        out.stream_target_op = target_op;
+        out.stream_max_bytes = max_bytes;
+        return out;
+    }
+
+    /// Returns a copy of `self` with a disk fault updated.
+    pub fn andDiskFault(
+        self: StepFaultPlan,
+        kind: DiskFaultKind,
+        target_op: u16,
+        max_bytes: u16,
+    ) StepFaultPlan {
+        var out = self;
+        out.disk_fault_kind = @backingInt(kind);
+        out.disk_target_op = target_op;
+        out.disk_max_bytes = max_bytes;
+        return out;
     }
 
     pub fn oomIndex(self: StepFaultPlan) ?u16 {
@@ -1471,4 +1550,48 @@ test "Env.beginStepWithStreamRules is atomic on RuleCapacityExceeded" {
     // Clock and odometer must remain untouched after error.
     try std.testing.expectEqual(@as(u64, 42), env.clock.nowMonoNs());
     try std.testing.expectEqual(@as(u32, 1), env.odometer.stream_read_ops);
+}
+
+test "StepFaultPlan chainable builders combine clock, OOM, stream, and disk directives" {
+    const combined = StepFaultPlan.withClockDeltas(1_000, -250)
+        .andOom(2)
+        .andChannelStreamFault(.write, .partial, 1, 64)
+        .andDiskFault(.torn_write, 3, 128);
+
+    try std.testing.expectEqual(@as(u64, 1_000), combined.mono_delta_ns);
+    try std.testing.expectEqual(@as(i64, -250), combined.wall_delta_ns);
+    try std.testing.expectEqual(@as(?u16, 2), combined.oomIndex());
+    try std.testing.expectEqual(StreamChannel.write, combined.streamChannel());
+    try std.testing.expectEqual(StreamFaultKind.partial, combined.streamKind());
+    try std.testing.expectEqual(@as(u16, 1), combined.stream_target_op);
+    try std.testing.expectEqual(@as(u32, 64), combined.stream_max_bytes);
+    try std.testing.expectEqual(DiskFaultKind.torn_write, combined.diskKind());
+    try std.testing.expectEqual(@as(u16, 3), combined.disk_target_op);
+    try std.testing.expectEqual(@as(u16, 128), combined.disk_max_bytes);
+
+    // Chaining overrides only the targeted fields and leaves all others intact.
+    const updated = combined
+        .andMonoDelta(5_000)
+        .andWallDelta(500)
+        .andOom(null)
+        .andStreamFault(.rst, 4, 0);
+    try std.testing.expectEqual(@as(u64, 5_000), updated.mono_delta_ns);
+    try std.testing.expectEqual(@as(i64, 500), updated.wall_delta_ns);
+    try std.testing.expectEqual(@as(?u16, null), updated.oomIndex());
+    try std.testing.expectEqual(StreamChannel.any, updated.streamChannel());
+    try std.testing.expectEqual(StreamFaultKind.rst, updated.streamKind());
+    try std.testing.expectEqual(@as(u16, 4), updated.stream_target_op);
+    try std.testing.expectEqual(@as(u32, 0), updated.stream_max_bytes);
+    try std.testing.expectEqual(DiskFaultKind.torn_write, updated.diskKind());
+    try std.testing.expectEqual(@as(u16, 3), updated.disk_target_op);
+    try std.testing.expectEqual(@as(u16, 128), updated.disk_max_bytes);
+
+    // andClock updates both deltas on an existing fault plan.
+    const oom_with_clock = StepFaultPlan.withOom(0).andClock(42, -7);
+    try std.testing.expectEqual(@as(u64, 42), oom_with_clock.mono_delta_ns);
+    try std.testing.expectEqual(@as(i64, -7), oom_with_clock.wall_delta_ns);
+    try std.testing.expectEqual(@as(?u16, 0), oom_with_clock.oomIndex());
+
+    // Round-trip through SBTR 32-byte wire representation.
+    try std.testing.expectEqual(combined, StepFaultPlan.fromBytes(combined.toBytes()));
 }

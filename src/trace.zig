@@ -35,6 +35,22 @@ pub fn TraceStep(comptime Action: type) type {
         fault_plan: env.StepFaultPlan = .none,
         action: Action,
 
+        /// Creates a trace step with `action` and no injected faults (`StepFaultPlan.none`).
+        pub fn init(action: Action) @This() {
+            return .{
+                .fault_plan = .none,
+                .action = action,
+            };
+        }
+
+        /// Creates a trace step pairing `action` with a step-scoped `fault_plan`.
+        pub fn withFault(action: Action, fault_plan: env.StepFaultPlan) @This() {
+            return .{
+                .fault_plan = fault_plan,
+                .action = action,
+            };
+        }
+
         pub fn monoDeltaNs(self: @This()) u64 {
             return self.fault_plan.mono_delta_ns;
         }
@@ -1328,4 +1344,22 @@ test "encodeStepInto and decodeStep round-trip and reject invalid buffers and re
     var bad_ch = buf;
     bad_ch[30] = 0x7f;
     try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, bad_ch[0..encoded.len]));
+}
+
+test "TraceStep.init and TraceStep.withFault construct steps cleanly" {
+    const Action = union(enum) { ping: u16, reset: void };
+    const Step = TraceStep(Action);
+
+    const plain = Step.init(.{ .ping = 7 });
+    try std.testing.expectEqual(env.StepFaultPlan.none, plain.fault_plan);
+    try std.testing.expectEqual(@as(u64, 0), plain.monoDeltaNs());
+    try std.testing.expectEqual(@as(i64, 0), plain.wallDeltaNs());
+    try std.testing.expectEqual(Action{ .ping = 7 }, plain.action);
+
+    const plan = env.StepFaultPlan.withClock(250, -50).andOom(1);
+    const faulted = Step.withFault(.reset, plan);
+    try std.testing.expectEqual(plan, faulted.fault_plan);
+    try std.testing.expectEqual(@as(u64, 250), faulted.monoDeltaNs());
+    try std.testing.expectEqual(@as(i64, -50), faulted.wallDeltaNs());
+    try std.testing.expectEqual(Action.reset, faulted.action);
 }
