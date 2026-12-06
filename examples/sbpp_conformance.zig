@@ -115,11 +115,31 @@ fn decodeHexAlloc(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
 }
 
 fn encodeFrameAlloc(alloc: std.mem.Allocator, frame_type: sinebar.diff.FrameType, payload: []const u8) ![]u8 {
+    const hdr = sinebar.diff.encodeFrameHeader(frame_type, @intCast(payload.len));
     const out = try alloc.alloc(u8, sinebar.diff.frame_header_bytes + payload.len);
-    out[0] = @backingInt(frame_type);
-    std.mem.writeInt(u32, out[1..5], @intCast(payload.len), .little);
-    @memcpy(out[5..], payload);
+    @memcpy(out[0..sinebar.diff.frame_header_bytes], &hdr);
+    @memcpy(out[sinebar.diff.frame_header_bytes..], payload);
     return out;
+}
+
+fn expectGoldenFrameMatches(
+    alloc: std.mem.Allocator,
+    expected_type: sinebar.diff.FrameType,
+    live_payload: []const u8,
+    vec_frame_hex: []const u8,
+) !void {
+    const live_frame = try encodeFrameAlloc(alloc, expected_type, live_payload);
+    defer alloc.free(live_frame);
+    const vec_frame = try decodeHexAlloc(alloc, vec_frame_hex);
+    defer alloc.free(vec_frame);
+    try std.testing.expectEqualSlices(u8, live_frame, vec_frame);
+
+    try std.testing.expect(vec_frame.len >= sinebar.diff.frame_header_bytes);
+    const parsed = sinebar.diff.decodeFrameHeader(vec_frame[0..sinebar.diff.frame_header_bytes]) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(expected_type, parsed.frame_type);
+    try std.testing.expectEqual(@as(u32, @intCast(live_payload.len)), parsed.payload_len);
+    try std.testing.expectEqualSlices(u8, live_payload, vec_frame[sinebar.diff.frame_header_bytes..]);
 }
 
 test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_START, and STEP_RESULT codecs" {
@@ -140,7 +160,7 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
     try std.testing.expectEqual(sinebar.diff.hello_payload_bytes, doc.constants.hello_payload_bytes);
     try std.testing.expectEqual(sinebar.diff.ack_start_payload_bytes, doc.constants.ack_start_payload_bytes);
     try std.testing.expectEqual(sinebar.diff.step_result_payload_bytes, doc.constants.step_result_payload_bytes);
-    try std.testing.expectEqual(@as(usize, 32), doc.constants.fault_plan_bytes);
+    try std.testing.expectEqual(@sizeOf(sinebar.StepFaultPlan), doc.constants.fault_plan_bytes);
     try std.testing.expectEqual(sinebar.diff.max_frame_payload_bytes, doc.constants.max_frame_payload_bytes);
     try std.testing.expectEqual(@backingInt(sinebar.diff.FrameType.hello), doc.constants.frame_types.hello);
     try std.testing.expectEqual(@backingInt(sinebar.diff.FrameType.step), doc.constants.frame_types.step);
@@ -167,11 +187,7 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
         try std.testing.expectEqualSlices(u8, &hello_payload, vec_payload);
         try std.testing.expectEqual(@as(?[]const u8, null), sinebar.diff.validateHelloPayload(vec_payload, live_hash));
 
-        const live_frame = try encodeFrameAlloc(alloc, .hello, &hello_payload);
-        defer alloc.free(live_frame);
-        const vec_frame = try decodeHexAlloc(alloc, vec.hello_frame_hex);
-        defer alloc.free(vec_frame);
-        try std.testing.expectEqualSlices(u8, live_frame, vec_frame);
+        try expectGoldenFrameMatches(alloc, .hello, &hello_payload, vec.hello_frame_hex);
     }
 
     // 3. Invalid HELLO rejection vectors.
@@ -199,52 +215,44 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
         try std.testing.expectEqual(@as(u32, @intCast(idx)), vec.step_index);
         try std.testing.expectEqualStrings("reference_union", vec.schema);
 
-        var step_buf: [256]u8 = undefined;
-        const encoded_step = try sinebar.trace.encodeStepInto(ReferenceUnion, step, &step_buf);
+        var payload_buf: [260]u8 = undefined;
+        const live_payload = try sinebar.diff.encodeStepPayloadInto(ReferenceUnion, vec.step_index, step, &payload_buf);
+        const encoded_step = live_payload[4..];
 
         const vec_fault_plan = try decodeHexAlloc(alloc, vec.fault_plan_hex);
         defer alloc.free(vec_fault_plan);
-        try std.testing.expectEqualSlices(u8, encoded_step[0..32], vec_fault_plan);
+        try std.testing.expectEqualSlices(u8, encoded_step[0..@sizeOf(sinebar.StepFaultPlan)], vec_fault_plan);
 
         const vec_action = try decodeHexAlloc(alloc, vec.action_hex);
         defer alloc.free(vec_action);
-        try std.testing.expectEqualSlices(u8, encoded_step[32..], vec_action);
-
-        const live_payload = try alloc.alloc(u8, 4 + encoded_step.len);
-        defer alloc.free(live_payload);
-        std.mem.writeInt(u32, live_payload[0..4], vec.step_index, .little);
-        @memcpy(live_payload[4..], encoded_step);
+        try std.testing.expectEqualSlices(u8, encoded_step[@sizeOf(sinebar.StepFaultPlan)..], vec_action);
 
         const vec_payload = try decodeHexAlloc(alloc, vec.step_payload_hex);
         defer alloc.free(vec_payload);
         try std.testing.expectEqualSlices(u8, live_payload, vec_payload);
 
-        const decoded = try sinebar.trace.decodeStep(ReferenceUnion, vec_payload[4..]);
-        try std.testing.expect(sinebar.hash.canonicalEql(step.fault_plan, decoded.fault_plan));
-        try std.testing.expect(sinebar.hash.canonicalEql(step.action, decoded.action));
+        const decoded = try sinebar.diff.decodeStepPayload(ReferenceUnion, vec_payload);
+        try std.testing.expectEqual(vec.step_index, decoded.step_index);
+        try std.testing.expect(sinebar.hash.canonicalEql(step.fault_plan, decoded.step.fault_plan));
+        try std.testing.expect(sinebar.hash.canonicalEql(step.action, decoded.step.action));
 
-        const live_frame = try encodeFrameAlloc(alloc, .step, live_payload);
-        defer alloc.free(live_frame);
-        const vec_frame = try decodeHexAlloc(alloc, vec.step_frame_hex);
-        defer alloc.free(vec_frame);
-        try std.testing.expectEqualSlices(u8, live_frame, vec_frame);
+        try expectGoldenFrameMatches(alloc, .step, live_payload, vec.step_frame_hex);
     }
 
     // 5. Golden ACK_START vectors.
     try std.testing.expectEqual(@as(usize, 3), doc.ack_start_vectors.len);
     for (doc.ack_start_vectors) |vec| {
-        var live_payload: [sinebar.diff.ack_start_payload_bytes]u8 = undefined;
-        std.mem.writeInt(u32, &live_payload, vec.step_index, .little);
+        const live_payload = sinebar.diff.encodeAckStartPayload(vec.step_index);
 
         const vec_payload = try decodeHexAlloc(alloc, vec.payload_hex);
         defer alloc.free(vec_payload);
         try std.testing.expectEqualSlices(u8, &live_payload, vec_payload);
+        try std.testing.expectEqual(
+            vec.step_index,
+            sinebar.diff.decodeAckStartPayload(vec_payload[0..sinebar.diff.ack_start_payload_bytes]),
+        );
 
-        const live_frame = try encodeFrameAlloc(alloc, .ack_start, &live_payload);
-        defer alloc.free(live_frame);
-        const vec_frame = try decodeHexAlloc(alloc, vec.frame_hex);
-        defer alloc.free(vec_frame);
-        try std.testing.expectEqualSlices(u8, live_frame, vec_frame);
+        try expectGoldenFrameMatches(alloc, .ack_start, &live_payload, vec.frame_hex);
     }
 
     // 6. Golden STEP_RESULT & canonicalHash observable digest vectors.
@@ -277,19 +285,20 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
         try std.testing.expectEqual(@backingInt(exp.outcome), vec.outcome_byte);
         try std.testing.expectEqual(exp.digest, try parseHexU64(vec.observable_digest_hex));
 
-        var live_payload: [sinebar.diff.step_result_payload_bytes]u8 = undefined;
-        std.mem.writeInt(u32, live_payload[0..4], exp.step_index, .little);
-        live_payload[4] = @backingInt(exp.outcome);
-        std.mem.writeInt(u64, live_payload[5..13], exp.digest, .little);
+        const live_payload = sinebar.diff.encodeStepResultPayload(exp.step_index, .{
+            .outcome = exp.outcome,
+            .observable_digest = exp.digest,
+        });
 
         const vec_payload = try decodeHexAlloc(alloc, vec.payload_hex);
         defer alloc.free(vec_payload);
         try std.testing.expectEqualSlices(u8, &live_payload, vec_payload);
+        const decoded_res = sinebar.diff.decodeStepResultPayload(vec_payload[0..sinebar.diff.step_result_payload_bytes]) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqual(exp.step_index, decoded_res.step_index);
+        try std.testing.expectEqual(exp.outcome, decoded_res.result.outcome);
+        try std.testing.expectEqual(exp.digest, decoded_res.result.observable_digest);
 
-        const live_frame = try encodeFrameAlloc(alloc, .step_result, &live_payload);
-        defer alloc.free(live_frame);
-        const vec_frame = try decodeHexAlloc(alloc, vec.frame_hex);
-        defer alloc.free(vec_frame);
-        try std.testing.expectEqualSlices(u8, live_frame, vec_frame);
+        try expectGoldenFrameMatches(alloc, .step_result, &live_payload, vec.frame_hex);
     }
 }
