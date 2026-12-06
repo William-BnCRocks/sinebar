@@ -51,6 +51,8 @@ pub const FaultReader = env.FaultReader;
 pub const FaultWriter = env.FaultWriter;
 /// Deterministic `std.Io` adapter backed by `*VirtualClock`.
 pub const SimIo = env.SimIo;
+/// Re-exports `std.testing.checkAllAllocationFailures` for exhaustive allocation-failure testing.
+pub const checkAllAllocationFailures = env.checkAllAllocationFailures;
 
 /// Computes a padding-free, deterministic 64-bit hash of a canonical value.
 pub const canonicalHash = hash.canonicalHash;
@@ -113,9 +115,9 @@ pub const SeededRunResult = shadow.SeededRunResult;
 pub const Tolerance = diff.Tolerance;
 /// In-process reference-vs-candidate differential comparison helper.
 pub const DifferentialOracle = diff.DifferentialOracle;
-/// Computes the ULP distance between two `f32` values (or `null` for NaN/signed-infinity mismatch).
+/// Computes the ULP distance between two `f32` values (or `null` for NaN, infinite-vs-finite, or opposite-signed infinities).
 pub const ulpDistanceF32 = diff.ulpDistanceF32;
-/// Computes the ULP distance between two `f64` values (or `null` for NaN/signed-infinity mismatch).
+/// Computes the ULP distance between two `f64` values (or `null` for NaN, infinite-vs-finite, or opposite-signed infinities).
 pub const ulpDistanceF64 = diff.ulpDistanceF64;
 /// Out-of-process `SBPP` worker endpoint executed inside a child binary.
 pub const SbppChild = diff.SbppChild;

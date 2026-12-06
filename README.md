@@ -7,15 +7,17 @@ Instead of chasing flaky bugs across wall-clock timers, random seeds, and `Relea
 ## What It Gives You
 
 * **Zero Runtime Overhead:** Add Sinebar as a lazy, test-only dependency and run your test suite across `Debug`, `ReleaseSafe`, and `ReleaseFast` from one build step. Release builds never link it, and offline builds that skip verification never fetch it.
-* **Controlled Fault Injection:** Drive monotonic and wall-clock jumps, step-scoped allocation failures, partial stream reads, disk errors, and hostile float, integer, and UTF-8 inputs from a single deterministic environment.
+* **Controlled Fault Injection:** Drive monotonic and wall-clock jumps, step-scoped allocation failures, directional partial stream reads/writes (`FaultReader`, `FaultWriter`), deterministic `std.Io` virtual time (`SimIo`), disk errors, and hostile float, integer, and UTF-8 inputs from a single deterministic environment.
 * **Exhaustive State Exploration:** Check invariants across reachable value states with exact collision safety, catch deadlocks and spin loops, and stop cleanly when a search budget is reached.
 * **Model-Driven Shadow Testing & Fuzzing:** Step a pure reference model alongside your implementation under paired near-limit initialization, verify error-path and OOM rollback parity, and bridge directly into `std.testing.fuzz`.
-* **Replayable Traces & Signature-Locked Shrinking:** Shrink long failing traces and action payloads while preserving the original failure signature, save failing runs to versioned binary trace files, and emit runnable `.zig` regression tests.
-* **Cross-Binary Differential Testing *(planned)*:** Compare outputs across build modes or external oracle binaries to catch panics, hangs, and silent mismatches.
+* **Replayable Traces & Signature-Locked Shrinking:** Shrink long failing traces and action payloads while preserving the original failure signature, save failing runs to versioned binary trace files (`SBTR`), and emit runnable `.zig` regression tests.
+* **Cross-Binary Differential Testing:** Compare outputs in-process (`DifferentialOracle` with bit-exact or ULP bounds) or across external oracle binaries over `SBPP` (`SbppDriver` / `SbppChild`) to catch panics, hangs, and silent mismatches.
 
 ## Quick Start
 
 Status: Early development (`v0.0.0`) · Minimum toolchain: **Zig 0.17.1+** · Zero external dependencies.
+
+When working in a local clone of this repository (`.githooks/` applies to clones only and is not needed when consuming Sinebar as a dependency):
 
 ```bash
 git config core.hooksPath .githooks
@@ -24,40 +26,61 @@ zig build test
 zig build audit
 ```
 
-Add Sinebar to your project with `zig fetch`, then mark the generated entry `.lazy = true` in `build.zig.zon`:
+## Lazy Dependency Integration (Zig 0.17.1+)
 
-```bash
-zig fetch --save=sinebar git+https://github.com/William-BnCRocks/sinebar#main
-```
+Add Sinebar to your `build.zig.zon` with `.lazy = true` pinned to a commit or release tag:
 
 ```zig
 .dependencies = .{
     .sinebar = .{
-        .url = "git+https://github.com/William-BnCRocks/sinebar#<commit>",
+        .url = "git+https://github.com/William-BnCRocks/sinebar#<commit-or-tag>",
         .hash = "<zig-package-hash>",
         .lazy = true,
     },
 },
 ```
 
-Wire the verification matrix into your own `build.zig` step (omitting `-Denable-audit=true` skips fetching Sinebar):
+Populate `.hash` once with `zig fetch --save=sinebar git+https://github.com/William-BnCRocks/sinebar#<commit-or-tag>`, then add `.lazy = true` to the generated `build.zig.zon` entry. With a pinned `.hash` and `.lazy = true`, subsequent cold-cache builds defer downloading Sinebar until the audit step is enabled. Keep any local `zig-pkg/` unpack directory untracked in `.gitignore`.
+
+In Zig `0.17.1`, `b.dependencyLazy("sinebar", .{})` returns `error{LazyDependencyNeeded}!*std.Build.Dependency` (convenient with `try` inside `pub fn build(b: *std.Build) !void`), while `b.lazyDependency("sinebar", .{})` is a convenience wrapper returning `?*std.Build.Dependency` (`null` until Zig fetches the lazy package). Either form keeps normal builds completely offline when the audit option is off:
 
 ```zig
-if (b.option(bool, "enable-audit", "Run Sinebar audit matrix") orelse false) {
-    if (b.lazyImport(@This(), "sinebar")) |sinebar_build| {
-        if (b.dependencyLazy("sinebar", .{}) catch null) |dep| {
-            const audit = b.step("audit", "Run verification matrix");
-            sinebar_build.addAuditMatrix(b, audit, .{
-                .root_source_file = b.path("src/root.zig"),
-                .target = target,
-                .imports = &.{.{ .name = "sinebar", .module = dep.module("sinebar") }},
-            });
-        }
+pub fn build(b: *std.Build) !void {
+    const target = b.standardTargetOptions(.{});
+    const enable_audit = b.option(bool, "enable-audit", "Run Sinebar audit matrix") orelse false;
+
+    const audit_step = b.step("audit", "Run verification matrix");
+    if (!enable_audit) {
+        audit_step.dependOn(&b.addFail("pass -Denable-audit=true to run the lazy Sinebar audit matrix").step);
+        return;
     }
+
+    const sinebar_build = b.lazyImport(@This(), "sinebar") orelse return;
+    const sinebar_dep = try b.dependencyLazy("sinebar", .{});
+    const sinebar_mod = sinebar_dep.module("sinebar");
+
+    // Attach Sinebar's multi-mode matrix to your existing `audit` step.
+    sinebar_build.addAuditMatrix(b, audit_step, .{
+        .name = "my-audit",
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .modes = &.{ .debug, .safe, .fast },
+        .imports = &.{
+            .{ .name = "sinebar", .module = sinebar_mod },
+        },
+        .profile = .smoke,
+    });
 }
 ```
 
 Run it with `zig build audit -Denable-audit=true`.
+
+### `addAuditMatrix` Module Rules & Profiles
+
+* **Unpinned `.optimize` / `.target` for static `imports`:** Modules passed in `.imports` (and their transitive imports) must leave `.optimize` unset (and `.target` unset when `.cross_targets` is non-empty) so each matrix leg inherits its own optimization mode and target.
+* **Dependencies that pin `.optimize` / `.target`:** If an imported dependency pins `.optimize` or `.target` (for example `b.dependency("foo", .{ .target = target, .optimize = optimize })`), pass a `.make_imports` factory callback instead so `addAuditMatrix` builds fresh per-leg imports for each `(target, optimize)` pair.
+* **Per-leg customization:** Use `.configure_module` to attach C libraries, system libraries, or `addOptions` per leg while keeping `sinebar` imports inside `.imports` / `.make_imports`.
+* **Smoke vs. deep budgets:** `addAuditMatrix` injects the `"sinebar_audit_options"` module with the configured `.profile` (`.smoke` or `.deep`). Inside tests, call `sinebar.activeAuditProfile()` (and `.defaultIterationBudget()`, returning `256` for `.smoke` and `4096` for `.deep`) to scale fuzz or simulation iteration budgets automatically.
 
 ## License
 
