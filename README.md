@@ -11,7 +11,7 @@ Instead of chasing flaky bugs across wall-clock timers, random seeds, and `Relea
 * **Exhaustive State Exploration:** Check invariants across reachable value states with exact collision safety, catch deadlocks and spin loops, and stop cleanly when a search budget is reached.
 * **Model-Driven Shadow Testing & Fuzzing:** Step a pure reference model alongside your implementation under paired near-limit initialization, verify error-path and OOM rollback parity, and bridge directly into `std.testing.fuzz`.
 * **Replayable Traces & Signature-Locked Shrinking:** Shrink long failing traces and action payloads while preserving the original failure signature, save failing runs to versioned binary trace files (`SBTR`), and emit runnable `.zig` regression tests.
-* **Cross-Binary Differential Testing:** Compare outputs in-process (`DifferentialOracle` with bit-exact or ULP bounds) or across external oracle binaries over `SBPP` (`SbppDriver` / `SbppChild`) to catch panics, hangs, and silent mismatches.
+* **Cross-Binary Differential Testing:** Compare outputs in-process (`DifferentialOracle` with bit-exact or ULP bounds) or across external oracle binaries over `SBPP` (`SbppDriver` / `SbppChild`, with language-neutral golden wire conformance vectors in `vectors/sbpp_v1.json`) to catch panics, hangs, and silent mismatches.
 
 ## Quick Start
 

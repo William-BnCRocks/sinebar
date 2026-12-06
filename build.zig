@@ -548,6 +548,17 @@ fn makeLeaseReplayImports(
     return imports;
 }
 
+fn configureSbppConformanceModule(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    _: std.Build.ResolvedTarget,
+    _: std.builtin.Optimize,
+) void {
+    mod.addAnonymousImport("sbpp_vectors", .{
+        .root_source_file = b.path("vectors/sbpp_v1.json"),
+    });
+}
+
 fn configureRasterDiffModule(
     b: *std.Build,
     mod: *std.Build.Module,
@@ -713,12 +724,26 @@ pub fn build(b: *std.Build) void {
     });
     const run_example_raster_tests = b.addRunArtifact(example_raster_tests);
 
+    const example_sbpp_conformance_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sbpp_conformance.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+    });
+    configureSbppConformanceModule(b, example_sbpp_conformance_mod, target, optimize);
+    const example_sbpp_conformance_tests = b.addTest(.{
+        .name = "example-sbpp-conformance",
+        .root_module = example_sbpp_conformance_mod,
+    });
+    const run_example_sbpp_conformance_tests = b.addRunArtifact(example_sbpp_conformance_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_example_alloc_tests.step);
     test_step.dependOn(&run_example_lease_tests.step);
     test_step.dependOn(&run_example_shadow_tests.step);
     test_step.dependOn(&run_example_raster_tests.step);
+    test_step.dependOn(&run_example_sbpp_conformance_tests.step);
 
     const fmt_paths = [_]std.Build.LazyPath{
         b.path("build.zig"),
@@ -851,6 +876,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
         .configure_module = configureRasterDiffModule,
+        .profile = profile,
+    });
+    addAuditMatrix(b, audit_step, .{
+        .name = "example-sbpp-conformance-audit",
+        .root_source_file = b.path("examples/sbpp_conformance.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        .configure_module = configureSbppConformanceModule,
         .profile = profile,
     });
 }
