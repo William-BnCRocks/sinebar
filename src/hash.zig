@@ -552,6 +552,389 @@ fn canonicalEqlImpl(
     };
 }
 
+/// Opt-in nominal symmetric identifier type for symmetry reduction in
+/// `BfsModelChecker` via `Model.canonicalize`.
+///
+/// Distinct `tag` values produce distinct Zig types so interchangeable peer,
+/// lease, or handle IDs are never confused with monotonic counters, epochs,
+/// or tie-breaker IDs. Use `canonicalizeSymIds` inside `Model.canonicalize`
+/// to renumber `SymId(tag)` values canonically by first appearance.
+pub fn SymId(comptime tag: anytype) type {
+    return struct {
+        const Self = @This();
+        pub const sym_tag = tag;
+        pub const is_sym_id = true;
+
+        raw: u16,
+
+        pub fn init(raw: u16) Self {
+            return .{ .raw = raw };
+        }
+
+        pub fn eql(a: Self, b: Self) bool {
+            return a.raw == b.raw;
+        }
+
+        pub fn order(a: Self, b: Self) std.math.Order {
+            return std.math.order(a.raw, b.raw);
+        }
+    };
+}
+
+/// Computes a deterministic, padding-free total order over any canonical value
+/// type `T`, consistent with `canonicalEql` (including bit-level float order).
+pub fn canonicalOrder(comptime T: type, a: T, b: T) std.math.Order {
+    comptime validateCanonicalType(T, false, &.{});
+    return orderValue(T, &a, &b, false);
+}
+
+fn orderValue(
+    comptime T: type,
+    a_ptr: *const T,
+    b_ptr: *const T,
+    comptime in_canonical_view: bool,
+) std.math.Order {
+    return switch (@typeInfo(T)) {
+        .void => .eq,
+        .bool => std.math.order(@intFromBool(a_ptr.*), @intFromBool(b_ptr.*)),
+        .int => std.math.order(a_ptr.*, b_ptr.*),
+        .float => |fl| blk: {
+            const IntBits = @Int(.unsigned, fl.bits);
+            const a_bits: IntBits = @bitCast(a_ptr.*);
+            const b_bits: IntBits = @bitCast(b_ptr.*);
+            break :blk std.math.order(a_bits, b_bits);
+        },
+        .@"enum" => |en| blk: {
+            if (@hasDecl(T, "canonicalView")) {
+                const a_view = invokeCanonicalView(T, a_ptr);
+                const b_view = invokeCanonicalView(T, b_ptr);
+                break :blk orderValue(@TypeOf(a_view), &a_view, &b_view, true);
+            }
+            const a_tag: en.tag_type = @backingInt(a_ptr.*);
+            const b_tag: en.tag_type = @backingInt(b_ptr.*);
+            break :blk std.math.order(a_tag, b_tag);
+        },
+        .error_set => std.mem.order(u8, @errorName(a_ptr.*), @errorName(b_ptr.*)),
+        .optional => |opt| blk: {
+            if (a_ptr.*) |*av| {
+                if (b_ptr.*) |*bv| {
+                    break :blk orderValue(opt.child, av, bv, in_canonical_view);
+                }
+                break :blk .gt;
+            }
+            break :blk if (b_ptr.* == null) .eq else .lt;
+        },
+        .error_union => |eu| blk: {
+            if (a_ptr.*) |*av| {
+                if (b_ptr.*) |*bv| {
+                    break :blk orderValue(eu.payload, av, bv, in_canonical_view);
+                } else |_| {
+                    break :blk .gt;
+                }
+            } else |ae| {
+                if (b_ptr.*) |_| {
+                    break :blk .lt;
+                } else |be| {
+                    break :blk std.mem.order(u8, @errorName(ae), @errorName(be));
+                }
+            }
+        },
+        .array => |arr| blk: {
+            if (arr.child == u8) {
+                break :blk std.mem.order(u8, a_ptr, b_ptr);
+            }
+            for (a_ptr, b_ptr) |*ae, *be| {
+                const ord = orderValue(arr.child, ae, be, in_canonical_view);
+                if (ord != .eq) break :blk ord;
+            }
+            break :blk .eq;
+        },
+        .vector => |vec| blk: {
+            var i: usize = 0;
+            while (i < vec.len) : (i += 1) {
+                const ae = a_ptr.*[i];
+                const be = b_ptr.*[i];
+                const ord = orderValue(vec.child, &ae, &be, in_canonical_view);
+                if (ord != .eq) break :blk ord;
+            }
+            break :blk .eq;
+        },
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => blk: {
+                if (!in_canonical_view) unreachable;
+                const a_slice = a_ptr.*;
+                const b_slice = b_ptr.*;
+                if (ptr.child == u8) {
+                    break :blk std.mem.order(u8, a_slice, b_slice);
+                }
+                const min_len = @min(a_slice.len, b_slice.len);
+                for (a_slice[0..min_len], b_slice[0..min_len]) |ae, be| {
+                    const a_elem = ae;
+                    const b_elem = be;
+                    const ord = orderValue(ptr.child, &a_elem, &b_elem, in_canonical_view);
+                    if (ord != .eq) break :blk ord;
+                }
+                break :blk std.math.order(a_slice.len, b_slice.len);
+            },
+            else => unreachable,
+        },
+        .@"struct" => |st| blk: {
+            if (@hasDecl(T, "canonicalView")) {
+                const a_view = invokeCanonicalView(T, a_ptr);
+                const b_view = invokeCanonicalView(T, b_ptr);
+                break :blk orderValue(@TypeOf(a_view), &a_view, &b_view, true);
+            }
+            inline for (st.field_names, st.field_types) |field_name, FieldT| {
+                const a_field: FieldT = @field(a_ptr.*, field_name);
+                const b_field: FieldT = @field(b_ptr.*, field_name);
+                const ord = orderValue(FieldT, &a_field, &b_field, in_canonical_view);
+                if (ord != .eq) break :blk ord;
+            }
+            break :blk .eq;
+        },
+        .@"union" => |un| blk: {
+            if (@hasDecl(T, "canonicalView")) {
+                const a_view = invokeCanonicalView(T, a_ptr);
+                const b_view = invokeCanonicalView(T, b_ptr);
+                break :blk orderValue(@TypeOf(a_view), &a_view, &b_view, true);
+            }
+            const Tag = un.tag_type.?;
+            const TagInt = @typeInfo(Tag).@"enum".tag_type;
+            const a_tag: TagInt = @backingInt(std.meta.activeTag(a_ptr.*));
+            const b_tag: TagInt = @backingInt(std.meta.activeTag(b_ptr.*));
+            const tag_ord = std.math.order(a_tag, b_tag);
+            if (tag_ord != .eq) break :blk tag_ord;
+            switch (a_ptr.*) {
+                inline else => |a_payload, active_tag| {
+                    const PayloadT = @TypeOf(a_payload);
+                    const b_payload: PayloadT = @field(b_ptr.*, @tagName(active_tag));
+                    break :blk orderValue(PayloadT, &a_payload, &b_payload, in_canonical_view);
+                },
+            }
+        },
+        else => unreachable,
+    };
+}
+
+/// Deterministically sorts an unordered fixed-slot slice in place using
+/// `canonicalOrder`, with zero heap allocation.
+///
+/// Strictly opt-in: invoke inside `Model.canonicalize` only on unordered pools
+/// of interchangeable slots (never on ordered queues or monotonic logs).
+pub fn sortCanonicalPool(comptime T: type, items: []T) void {
+    comptime validateCanonicalType(T, false, &.{});
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        const key = items[i];
+        var j: usize = i;
+        while (j > 0 and canonicalOrder(T, key, items[j - 1]) == .lt) : (j -= 1) {
+            items[j] = items[j - 1];
+        }
+        items[j] = key;
+    }
+}
+
+fn typeContainsSymId(comptime SymIdT: type, comptime T: type, comptime visited: []const type) bool {
+    if (T == SymIdT) return true;
+    inline for (visited) |prev| {
+        if (prev == T) return false;
+    }
+    const next_visited = visited ++ .{T};
+    return switch (@typeInfo(T)) {
+        .@"struct" => |st| blk: {
+            inline for (st.field_types) |FieldT| {
+                if (typeContainsSymId(SymIdT, FieldT, next_visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .array => |arr| typeContainsSymId(SymIdT, arr.child, next_visited),
+        .vector => |vec| typeContainsSymId(SymIdT, vec.child, next_visited),
+        .optional => |opt| typeContainsSymId(SymIdT, opt.child, next_visited),
+        .error_union => |eu| typeContainsSymId(SymIdT, eu.payload, next_visited),
+        .@"union" => |un| blk: {
+            inline for (un.field_types) |FieldT| {
+                if (typeContainsSymId(SymIdT, FieldT, next_visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .pointer => |ptr| typeContainsSymId(SymIdT, ptr.child, next_visited),
+        else => false,
+    };
+}
+
+fn symIdWalkError(comptime SymIdT: type, comptime T: type, comptime visited: []const type) ?[]const u8 {
+    if (T == SymIdT) return null;
+    inline for (visited) |prev| {
+        if (prev == T) return "canonicalizeSymIds: recursive types are not supported: " ++ @typeName(T);
+    }
+    const next_visited = visited ++ .{T};
+    return switch (@typeInfo(T)) {
+        .@"struct" => |st| blk: {
+            if (st.layout == .@"packed") {
+                if (typeContainsSymId(SymIdT, T, &.{})) {
+                    break :blk "canonicalizeSymIds: packed struct cannot contain " ++ @typeName(SymIdT);
+                }
+                break :blk null;
+            }
+            inline for (st.field_names, st.field_types) |field_name, FieldT| {
+                if (@FieldType(T, field_name) != FieldT) unreachable;
+                if (symIdWalkError(SymIdT, FieldT, next_visited)) |err| break :blk err;
+            }
+            break :blk null;
+        },
+        .array => |arr| symIdWalkError(SymIdT, arr.child, next_visited),
+        .vector => |vec| blk: {
+            if (typeContainsSymId(SymIdT, vec.child, &.{})) {
+                break :blk "canonicalizeSymIds: vectors cannot contain " ++ @typeName(SymIdT);
+            }
+            break :blk null;
+        },
+        .optional => |opt| symIdWalkError(SymIdT, opt.child, next_visited),
+        .error_union => |eu| symIdWalkError(SymIdT, eu.payload, next_visited),
+        .@"union" => |un| blk: {
+            if (un.tag_type == null) {
+                if (typeContainsSymId(SymIdT, T, &.{})) {
+                    break :blk "canonicalizeSymIds: untagged union cannot contain " ++ @typeName(SymIdT);
+                }
+                break :blk null;
+            }
+            inline for (un.field_types) |FieldT| {
+                if (symIdWalkError(SymIdT, FieldT, next_visited)) |err| break :blk err;
+            }
+            break :blk null;
+        },
+        .pointer => |ptr| blk: {
+            if (ptr.size == .slice and !ptr.attrs.@"const" and !ptr.attrs.@"volatile" and !ptr.attrs.@"allowzero") {
+                if (ptr.attrs.@"align") |al| {
+                    if (al < @alignOf(ptr.child) and typeContainsSymId(SymIdT, ptr.child, &.{})) {
+                        break :blk "canonicalizeSymIds: under-aligned mutable slice cannot contain " ++ @typeName(SymIdT);
+                    }
+                }
+                break :blk symIdWalkError(SymIdT, ptr.child, next_visited);
+            }
+            if (typeContainsSymId(SymIdT, ptr.child, &.{})) {
+                break :blk "canonicalizeSymIds: const slices and raw pointers cannot contain " ++ @typeName(SymIdT) ++ " (use arrays or mutable slices)";
+            }
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+/// Returns `true` when `canonicalizeSymIds` can traverse every `SymIdT` inside `T`.
+pub fn canCanonicalizeSymIds(comptime SymIdT: type, comptime T: type) bool {
+    const sym_info = @typeInfo(SymIdT);
+    if (sym_info != .@"struct" or !@hasDecl(SymIdT, "is_sym_id") or !SymIdT.is_sym_id) {
+        return false;
+    }
+    return symIdWalkError(SymIdT, T, &.{}) == null;
+}
+
+/// Renumbers every occurrence of the nominal symmetric ID type `SymIdT` inside
+/// `value_ptr` in deterministic first-appearance traversal order (`0, 1, 2, ...`),
+/// preserving equality/aliasing across fields while leaving all non-`SymIdT`
+/// integers (such as monotonic counters or tie-breaker IDs) untouched.
+///
+/// Traverses structs, arrays, mutable slices (`[]T`), optionals, error unions,
+/// and tagged unions. Rejects `SymIdT` values hidden inside const slices, raw
+/// pointers, packed structs, or untagged unions at compile time so raw IDs can
+/// never silently escape renumbering.
+///
+/// Uses a fixed stack table of capacity `max_ids` (zero heap allocation).
+/// Panics if more than `max_ids` distinct `SymIdT` values are encountered.
+pub fn canonicalizeSymIds(comptime SymIdT: type, comptime max_ids: usize, value_ptr: anytype) void {
+    comptime {
+        if (max_ids > 4096) {
+            @compileError("canonicalizeSymIds: max_ids must be <= 4096 to keep the stack table bounded");
+        }
+        const sym_info = @typeInfo(SymIdT);
+        if (sym_info != .@"struct" or !@hasDecl(SymIdT, "is_sym_id") or !SymIdT.is_sym_id) {
+            @compileError("canonicalizeSymIds: first argument must be a sinebar.SymId(tag) type");
+        }
+        const ptr_info = @typeInfo(@TypeOf(value_ptr));
+        if (ptr_info != .pointer or ptr_info.pointer.size != .one or ptr_info.pointer.attrs.@"const") {
+            @compileError("canonicalizeSymIds: value_ptr must be a mutable single-item pointer (*State)");
+        }
+        if (symIdWalkError(SymIdT, ptr_info.pointer.child, &.{})) |err| {
+            @compileError(err);
+        }
+    }
+    var seen_raw: [max_ids]u16 = undefined;
+    var seen_len: usize = 0;
+    canonicalizeSymIdsWalk(SymIdT, max_ids, &seen_raw, &seen_len, value_ptr);
+}
+
+fn canonicalizeSymIdsWalk(
+    comptime SymIdT: type,
+    comptime max_ids: usize,
+    seen_raw: *[max_ids]u16,
+    seen_len: *usize,
+    ptr: anytype,
+) void {
+    const T = @typeInfo(@TypeOf(ptr)).pointer.child;
+    if (comptime !typeContainsSymId(SymIdT, T, &.{})) return;
+    if (T == SymIdT) {
+        for (seen_raw[0..seen_len.*], 0..) |raw, idx| {
+            if (raw == ptr.raw) {
+                ptr.raw = @intCast(idx);
+                return;
+            }
+        }
+        if (seen_len.* >= max_ids) {
+            @panic("canonicalizeSymIds: distinct SymId count exceeded max_ids");
+        }
+        const assigned: u16 = @intCast(seen_len.*);
+        seen_raw[seen_len.*] = ptr.raw;
+        seen_len.* += 1;
+        ptr.raw = assigned;
+        return;
+    }
+
+    switch (@typeInfo(T)) {
+        .@"struct" => |st| {
+            if (st.layout == .@"packed") return;
+            inline for (st.field_names) |field_name| {
+                canonicalizeSymIdsWalk(SymIdT, max_ids, seen_raw, seen_len, &@field(ptr.*, field_name));
+            }
+        },
+        .array => {
+            for (ptr) |*elem| {
+                canonicalizeSymIdsWalk(SymIdT, max_ids, seen_raw, seen_len, elem);
+            }
+        },
+        .pointer => |ptr_info| {
+            if (ptr_info.size == .slice and !ptr_info.attrs.@"const" and !ptr_info.attrs.@"volatile" and !ptr_info.attrs.@"allowzero") {
+                for (ptr.*) |*elem| {
+                    canonicalizeSymIdsWalk(SymIdT, max_ids, seen_raw, seen_len, elem);
+                }
+            }
+        },
+        .optional => {
+            if (ptr.*) |*payload| {
+                canonicalizeSymIdsWalk(SymIdT, max_ids, seen_raw, seen_len, payload);
+            }
+        },
+        .error_union => {
+            if (ptr.*) |*payload| {
+                if (@TypeOf(payload.*) != void) {
+                    canonicalizeSymIdsWalk(SymIdT, max_ids, seen_raw, seen_len, payload);
+                }
+            } else |_| {}
+        },
+        .@"union" => |un| {
+            if (un.tag_type == null) return;
+            switch (ptr.*) {
+                inline else => |*payload| {
+                    if (@TypeOf(payload.*) != void) {
+                        canonicalizeSymIdsWalk(SymIdT, max_ids, seen_raw, seen_len, payload);
+                    }
+                },
+            }
+        },
+        else => {},
+    }
+}
+
 /// `std.ArrayHashMap` context backed by `canonicalHash` and `canonicalEql`.
 pub fn CanonicalHashContext(comptime T: type) type {
     comptime validateCanonicalType(T, false, &.{});
@@ -690,6 +1073,9 @@ test "canonicalHash and canonicalEql deterministic value hashing and canonicalVi
     try std.testing.expectEqual(canonicalHash(us1), canonicalHash(us2));
     try std.testing.expect(canonicalEql(us1, us2));
     try std.testing.expect(!canonicalEql(us1, us3));
+    try std.testing.expectEqual(std.math.Order.eq, canonicalOrder(UnderAlignedSliceView, us1, us2));
+    try std.testing.expectEqual(std.math.Order.lt, canonicalOrder(UnderAlignedSliceView, us1, us3));
+    try std.testing.expectEqual(std.math.Order.gt, canonicalOrder(UnderAlignedSliceView, us3, us1));
 }
 
 test "isCanonicalType rejects raw pointers, unnormalized or volatile slices, cycles, and non-runtime hooks" {
@@ -786,4 +1172,187 @@ test "isCanonicalType rejects raw pointers, unnormalized or volatile slices, cyc
         GoodByValueScalarView{ .raw = 7, .ignored = 1 },
         GoodByValueScalarView{ .raw = 7, .ignored = 2 },
     ));
+}
+
+test "SymId nominal distinctness and canonicalizeSymIds preserves aliasing without touching counters" {
+    const PeerId = SymId(.peer);
+    const LeaseId = SymId(.lease);
+    try std.testing.expect(PeerId != LeaseId);
+    try std.testing.expect(isCanonicalType(PeerId));
+
+    const State = struct {
+        leader: ?PeerId,
+        peers: [3]?PeerId,
+        lease: LeaseId,
+        epoch_counter: u64,
+    };
+
+    var s1 = State{
+        .leader = PeerId.init(42),
+        .peers = .{ PeerId.init(7), PeerId.init(42), null },
+        .lease = LeaseId.init(99),
+        .epoch_counter = 42,
+    };
+    var s2 = State{
+        .leader = PeerId.init(100),
+        .peers = .{ PeerId.init(200), PeerId.init(100), null },
+        .lease = LeaseId.init(99),
+        .epoch_counter = 42,
+    };
+
+    canonicalizeSymIds(PeerId, 4, &s1);
+    canonicalizeSymIds(PeerId, 4, &s2);
+
+    try std.testing.expect(canonicalEql(s1, s2));
+    try std.testing.expectEqual(canonicalHash(s1), canonicalHash(s2));
+    try std.testing.expectEqual(@as(u16, 0), s1.leader.?.raw);
+    try std.testing.expectEqual(@as(u16, 1), s1.peers[0].?.raw);
+    try std.testing.expectEqual(@as(u16, 0), s1.peers[1].?.raw);
+    try std.testing.expectEqual(@as(u16, 99), s1.lease.raw);
+    try std.testing.expectEqual(@as(u64, 42), s1.epoch_counter);
+}
+
+test "canonicalOrder and sortCanonicalPool collapse permuted fixed-slot pools" {
+    const Slot = struct {
+        active: bool,
+        ttl: u8,
+        score: f32,
+    };
+    var a = [_]Slot{
+        .{ .active = true, .ttl = 5, .score = 1.0 },
+        .{ .active = false, .ttl = 0, .score = -0.0 },
+        .{ .active = true, .ttl = 2, .score = 0.0 },
+    };
+    var b = [_]Slot{
+        .{ .active = true, .ttl = 2, .score = 0.0 },
+        .{ .active = true, .ttl = 5, .score = 1.0 },
+        .{ .active = false, .ttl = 0, .score = -0.0 },
+    };
+
+    sortCanonicalPool(Slot, &a);
+    sortCanonicalPool(Slot, &b);
+
+    try std.testing.expect(canonicalEql(a, b));
+    try std.testing.expectEqual(canonicalHash(a), canonicalHash(b));
+    try std.testing.expectEqual(std.math.Order.lt, canonicalOrder(Slot, a[0], a[1]));
+    try std.testing.expectEqual(std.math.Order.lt, canonicalOrder(Slot, a[1], a[2]));
+}
+
+test "canonicalizeSymIds handles tagged unions, error unions, and packed structs" {
+    const NodeId = SymId(.node);
+    const Flags = packed struct(u8) {
+        ready: bool = false,
+        _pad: u7 = 0,
+    };
+    const Event = union(enum) {
+        idle: void,
+        assign: NodeId,
+    };
+    const Err = error{Failed};
+    const State = struct {
+        flags: Flags,
+        event: Event,
+        result: Err!NodeId,
+        err_result: Err!NodeId,
+    };
+
+    var a = State{
+        .flags = .{ .ready = true },
+        .event = .{ .assign = NodeId.init(50) },
+        .result = NodeId.init(60),
+        .err_result = error.Failed,
+    };
+    var b = State{
+        .flags = .{ .ready = true },
+        .event = .{ .assign = NodeId.init(9) },
+        .result = NodeId.init(10),
+        .err_result = error.Failed,
+    };
+    var idle = State{
+        .flags = .{ .ready = false },
+        .event = .idle,
+        .result = NodeId.init(77),
+        .err_result = error.Failed,
+    };
+
+    canonicalizeSymIds(NodeId, 4, &a);
+    canonicalizeSymIds(NodeId, 4, &b);
+    canonicalizeSymIds(NodeId, 4, &idle);
+
+    try std.testing.expect(canonicalEql(a, b));
+    try std.testing.expectEqual(@as(u16, 0), a.event.assign.raw);
+    try std.testing.expectEqual(@as(u16, 1), (try a.result).raw);
+    try std.testing.expectEqual(@as(u16, 0), (try idle.result).raw);
+}
+
+test "canonicalizeSymIds walks mutable slices and rejects const slices, pointers, and untagged unions" {
+    const PeerId = SymId(.peer);
+
+    const MutSliceState = struct {
+        leader: ?PeerId = null,
+        pool: []PeerId,
+    };
+
+    var pool_a = [_]PeerId{ PeerId.init(42), PeerId.init(7) };
+    var pool_b = [_]PeerId{ PeerId.init(9), PeerId.init(3) };
+    var a = MutSliceState{ .leader = PeerId.init(7), .pool = &pool_a };
+    var b = MutSliceState{ .leader = PeerId.init(3), .pool = &pool_b };
+
+    canonicalizeSymIds(PeerId, 4, &a);
+    canonicalizeSymIds(PeerId, 4, &b);
+
+    try std.testing.expectEqual(@as(u16, 0), a.leader.?.raw);
+    try std.testing.expectEqual(@as(u16, 1), a.pool[0].raw);
+    try std.testing.expectEqual(@as(u16, 0), a.pool[1].raw);
+    try std.testing.expectEqual(a.leader.?.raw, b.leader.?.raw);
+    try std.testing.expectEqualSlices(PeerId, a.pool, b.pool);
+
+    const ConstSliceState = struct {
+        leader: ?PeerId = null,
+        pool: []const PeerId,
+    };
+    const RawPtrState = struct {
+        peer: *PeerId,
+    };
+    const UntaggedUnionState = union {
+        peer: PeerId,
+        raw: u16,
+    };
+
+    try std.testing.expect(canCanonicalizeSymIds(PeerId, MutSliceState));
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, ConstSliceState));
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, RawPtrState));
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, UntaggedUnionState));
+
+    const RecursiveSliceState = struct {
+        id: PeerId,
+        children: []@This(),
+    };
+    const AllowZeroSliceState = struct {
+        pool: []allowzero PeerId,
+    };
+    const RecursiveConstSliceState = struct {
+        id: PeerId,
+        children: []const @This(),
+    };
+    const RecursivePtrState = struct {
+        id: PeerId,
+        parent: ?*const @This(),
+    };
+    const VolatileSliceState = struct {
+        pool: []volatile PeerId,
+    };
+    const UnderAlignedSliceState = struct {
+        pool: []align(1) PeerId,
+    };
+    const VectorPtrState = struct {
+        ptrs: @Vector(2, *PeerId),
+    };
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, RecursiveSliceState));
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, AllowZeroSliceState));
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, RecursiveConstSliceState));
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, RecursivePtrState));
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, VolatileSliceState));
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, UnderAlignedSliceState));
+    try std.testing.expect(!canCanonicalizeSymIds(PeerId, VectorPtrState));
 }

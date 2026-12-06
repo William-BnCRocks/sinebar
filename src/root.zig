@@ -62,6 +62,16 @@ pub const canonicalEql = hash.canonicalEql;
 pub const isCanonicalType = hash.isCanonicalType;
 /// `std.ArrayHashMap` context using `canonicalHash` and `canonicalEql`.
 pub const CanonicalHashContext = hash.CanonicalHashContext;
+/// Opt-in nominal symmetric identifier type for `Model.canonicalize` symmetry reduction.
+pub const SymId = hash.SymId;
+/// Padding-free deterministic total order over canonical values consistent with `canonicalEql`.
+pub const canonicalOrder = hash.canonicalOrder;
+/// In-place deterministic sort for unordered fixed-slot pools inside `Model.canonicalize`.
+pub const sortCanonicalPool = hash.sortCanonicalPool;
+/// Comptime predicate reporting whether `canonicalizeSymIds` can traverse every `SymId` inside `T`.
+pub const canCanonicalizeSymIds = hash.canCanonicalizeSymIds;
+/// Renumbers occurrences of a `SymId` type by first appearance inside `Model.canonicalize`.
+pub const canonicalizeSymIds = hash.canonicalizeSymIds;
 
 /// Pairs a step-scoped `StepFaultPlan` with a serializable domain `Action`.
 pub const TraceStep = trace.TraceStep;

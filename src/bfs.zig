@@ -243,6 +243,68 @@ fn applyModelStep(
     }
 }
 
+fn hasCanonicalize(comptime Model: type) bool {
+    return @hasDecl(Model, "canonicalize");
+}
+
+fn typeContainsMutablePointer(comptime T: type, comptime visited: []const type) bool {
+    inline for (visited) |prev| {
+        if (prev == T) return false;
+    }
+    const next_visited = visited ++ .{T};
+    return switch (@typeInfo(T)) {
+        .pointer => |ptr| !ptr.attrs.@"const" or typeContainsMutablePointer(ptr.child, next_visited),
+        .@"struct" => |st| blk: {
+            inline for (st.field_types) |FieldT| {
+                if (typeContainsMutablePointer(FieldT, next_visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .array => |arr| typeContainsMutablePointer(arr.child, next_visited),
+        .vector => |vec| typeContainsMutablePointer(vec.child, next_visited),
+        .optional => |opt| typeContainsMutablePointer(opt.child, next_visited),
+        .error_union => |eu| typeContainsMutablePointer(eu.payload, next_visited),
+        .@"union" => |un| blk: {
+            inline for (un.field_types) |FieldT| {
+                if (typeContainsMutablePointer(FieldT, next_visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn validateCanonicalize(comptime Model: type) void {
+    if (comptime !hasCanonicalize(Model)) return;
+    if (typeContainsMutablePointer(Model.State, &.{})) {
+        @compileError("bfs: Model.State cannot contain mutable pointers or slices when Model.canonicalize is declared");
+    }
+    const func = Model.canonicalize;
+    const fn_info = @typeInfo(@TypeOf(func));
+    if (fn_info != .@"fn") {
+        @compileError("bfs: Model.canonicalize must be a function fn(*State) void");
+    }
+    if (fn_info.@"fn".param_types.len != 1) {
+        @compileError("bfs: Model.canonicalize must take exactly 1 parameter (*State)");
+    }
+    const ParamT = fn_info.@"fn".param_types[0] orelse {
+        @compileError("bfs: Model.canonicalize parameter must be *" ++ @typeName(Model.State));
+    };
+    if (ParamT != *Model.State) {
+        @compileError("bfs: Model.canonicalize parameter must be *" ++ @typeName(Model.State));
+    }
+    if (fn_info.@"fn".return_type != void) {
+        @compileError("bfs: Model.canonicalize must return void");
+    }
+}
+
+fn canonicalizeState(comptime Model: type, state: Model.State) Model.State {
+    if (comptime !hasCanonicalize(Model)) return state;
+    var copy = state;
+    Model.canonicalize(&copy);
+    return copy;
+}
+
 /// Exhaustive small-scope Breadth-First Search model checker storing full canonical
 /// value states with exact equality on hash collision, `inv_*` safety checking,
 /// declared terminal states (`isTerminal`), livelock stutter-step and non-progressing
@@ -252,6 +314,12 @@ fn applyModelStep(
 /// Terminal states are always kept distinct from non-terminal states during visited
 /// deduplication (even if a custom `canonicalView()` projects them to the same value)
 /// and never participate in same-progress livelock cycles.
+///
+/// Optional `Model.canonicalize(*State) void` hook: must only permute or renumber
+/// interchangeable identifiers, must preserve `progressMetric`, `isTerminal`, and
+/// the transition relation (canonically equal states must have equal progress and
+/// equivalent successors), and requires `Model.State` to own its mutable data by
+/// value (no mutable pointers or slices).
 pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     comptime {
         if (!@hasDecl(Model, "State")) {
@@ -260,11 +328,13 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
         if (!hash_mod.isCanonicalType(Model.State)) {
             @compileError("bfs: Model.State must satisfy canonicalHash (no raw pointers or unnormalized slices without canonicalView)");
         }
+        validateCanonicalize(Model);
         _ = trace.TraceStep(Action);
     }
 
     const State = Model.State;
     const Step = trace.TraceStep(Action);
+    const has_canonicalize = hasCanonicalize(Model);
     const StateContext = BfsStateContext(Model);
     const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
     const no_parent: u32 = std.math.maxInt(u32);
@@ -321,6 +391,14 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
         progress: u64 = 0,
         state_id: u32 = 0,
         via_action: ?Action = null,
+        concrete_state: if (has_canonicalize) State else void = if (has_canonicalize) undefined else {},
+    };
+
+    const ConcreteStateAccess = struct {
+        fn get(visited_keys: []const VisitedKey, nodes: []const StateNode, idx: usize) State {
+            if (comptime has_canonicalize) return nodes[idx].concrete_state;
+            return visited_keys[idx].state;
+        }
     };
 
     const SameProgressEdge = struct {
@@ -402,6 +480,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
         /// until `max_stutter_steps` consecutive non-progressing steps occur.
         fn findAndUnrollSameProgressCycle(
             allocator: std.mem.Allocator,
+            visited_keys: []const VisitedKey,
             states: []const ProgressStateKey,
             state_first_nodes: []const u32,
             nodes: []const StateNode,
@@ -452,26 +531,33 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
             if (!found) return null;
 
-            // Reconstruct cycle actions: start_state_id -> ... -> goal_state_id -> start_state_id
+            // Reconstruct cycle actions and target state IDs: start_state_id -> ... -> goal_state_id -> start_state_id
             var cycle_rev: std.ArrayList(Action) = .empty;
             defer cycle_rev.deinit(allocator);
+            var cycle_targets_rev: std.ArrayList(u32) = .empty;
+            defer cycle_targets_rev.deinit(allocator);
 
             try cycle_rev.append(allocator, closing_action);
+            try cycle_targets_rev.append(allocator, start_state_id);
             var walk: u32 = goal_state_id;
             while (walk != start_state_id) {
                 try cycle_rev.append(allocator, prev_action[walk].?);
+                try cycle_targets_rev.append(allocator, walk);
                 walk = prev_state[walk];
             }
 
             const cycle_len = cycle_rev.items.len;
             const cycle_steps = try allocator.alloc(Step, cycle_len);
             defer allocator.free(cycle_steps);
+            const cycle_target_ids = try allocator.alloc(u32, cycle_len);
+            defer allocator.free(cycle_target_ids);
             for (0..cycle_len) |i| {
                 const act = cycle_rev.items[cycle_len - 1 - i];
                 cycle_steps[i] = .{
                     .fault_plan = faultPlanForAction(Model, act),
                     .action = act,
                 };
+                cycle_target_ids[i] = cycle_targets_rev.items[cycle_len - 1 - i];
             }
 
             const start_node_idx = state_first_nodes[start_state_id];
@@ -492,31 +578,56 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 @memcpy(out[0..prefix.len], prefix);
             }
 
-            var final_state = states[start_state_id].state;
+            var final_state = ConcreteStateAccess.get(visited_keys, nodes, start_node_idx);
             const expected_progress = states[start_state_id].progress;
             var i: usize = 0;
             while (i < repeat_steps) : (i += 1) {
-                const step_entry = cycle_steps[i % cycle_len];
-                out[prefix.len + i] = step_entry;
                 if (isStateTerminal(Model, &final_state)) {
                     allocator.free(out);
                     return null;
                 }
+                const step_entry = cycle_steps[i % cycle_len];
+                const target_canon = states[cycle_target_ids[i % cycle_len]].state;
                 const before_state = final_state;
-                if (!applyModelStep(Model, &final_state, step_entry.action, step_entry.fault_plan)) {
-                    allocator.free(out);
-                    return null;
+
+                var direct_next = before_state;
+                const direct_ok = applyModelStep(Model, &direct_next, step_entry.action, step_entry.fault_plan) and
+                    checkStateInvariants(Model, &direct_next) == null and
+                    checkStateTransition(Model, &before_state, &direct_next, step_entry.action) == null and
+                    evalProgressMetric(Model, &direct_next) == expected_progress and
+                    (!has_canonicalize or StateContext.eql(.{}, canonicalizeState(Model, direct_next), target_canon, 0));
+
+                if (direct_ok) {
+                    out[prefix.len + i] = step_entry;
+                    final_state = direct_next;
+                    continue;
                 }
-                if (checkStateInvariants(Model, &final_state) != null or
-                    checkStateTransition(Model, &before_state, &final_state, step_entry.action) != null)
-                {
-                    allocator.free(out);
-                    return null;
+
+                if (comptime has_canonicalize) {
+                    var actions_buf: [max_actions_per_state]Action = undefined;
+                    const candidates = Model.actions(&before_state, &actions_buf);
+                    var lifted = false;
+                    for (candidates) |cand_act| {
+                        const cand_plan = faultPlanForAction(Model, cand_act);
+                        var cand_next = before_state;
+                        if (!applyModelStep(Model, &cand_next, cand_act, cand_plan)) continue;
+                        if (checkStateInvariants(Model, &cand_next) != null) continue;
+                        if (checkStateTransition(Model, &before_state, &cand_next, cand_act) != null) continue;
+                        if (evalProgressMetric(Model, &cand_next) != expected_progress) continue;
+                        if (!StateContext.eql(.{}, canonicalizeState(Model, cand_next), target_canon, 0)) continue;
+                        out[prefix.len + i] = .{
+                            .fault_plan = cand_plan,
+                            .action = cand_act,
+                        };
+                        final_state = cand_next;
+                        lifted = true;
+                        break;
+                    }
+                    if (lifted) continue;
                 }
-                if (evalProgressMetric(Model, &final_state) != expected_progress) {
-                    allocator.free(out);
-                    return null;
-                }
+
+                allocator.free(out);
+                return null;
             }
 
             return .{
@@ -567,10 +678,11 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
             const init_is_terminal = isStateTerminal(Model, &init_state);
             const init_progress = evalProgressMetric(Model, &init_state);
+            const init_canon = canonicalizeState(Model, init_state);
             try visited.putContext(
                 allocator,
                 .{
-                    .state = init_state,
+                    .state = init_canon,
                     .stutter_run = 0,
                     .progress = if (stutter_enabled) init_progress else 0,
                     .is_terminal = init_is_terminal,
@@ -582,11 +694,12 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     .progress = init_progress,
                     .state_id = 0,
                     .via_action = null,
+                    .concrete_state = if (comptime has_canonicalize) init_state else {},
                 },
                 .{},
             );
             if (stutter_enabled and !init_is_terminal) {
-                try state_first_node.putContext(allocator, .{ .state = init_state, .progress = init_progress }, 0, .{});
+                try state_first_node.putContext(allocator, .{ .state = init_canon, .progress = init_progress }, 0, .{});
                 try first_out_edge.append(allocator, no_edge);
             }
 
@@ -597,7 +710,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
             while (queue_head < visited.count()) : (queue_head += 1) {
                 const curr_idx: u32 = @intCast(queue_head);
-                const curr_state = visited.keys()[queue_head].state;
+                const curr_state = ConcreteStateAccess.get(visited.keys(), visited.values(), queue_head);
                 const curr_meta = visited.values()[queue_head];
 
                 if (curr_meta.depth > max_depth_reached) {
@@ -652,8 +765,9 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     }
 
                     const next_is_terminal = isStateTerminal(Model, &next_state);
+                    const next_canon = canonicalizeState(Model, next_state);
                     const next_progress_key = ProgressStateKey{
-                        .state = next_state,
+                        .state = next_canon,
                         .progress = next_progress,
                     };
                     if (stutter_enabled and same_progress and !next_is_terminal) {
@@ -661,6 +775,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             const target_state_id: u32 = @intCast(existing_state_idx);
                             if (try findAndUnrollSameProgressCycle(
                                 allocator,
+                                visited.keys(),
                                 state_first_node.keys(),
                                 state_first_node.values(),
                                 visited.values(),
@@ -693,7 +808,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     }
 
                     const next_key = VisitedKey{
-                        .state = next_state,
+                        .state = next_canon,
                         .stutter_run = if (stutter_enabled and !next_is_terminal) next_stutter else 0,
                         .progress = if (stutter_enabled and !next_is_terminal) next_progress else 0,
                         .is_terminal = next_is_terminal,
@@ -745,6 +860,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             .progress = next_progress,
                             .state_id = next_state_id,
                             .via_action = action,
+                            .concrete_state = if (comptime has_canonicalize) next_state else {},
                         },
                         .{},
                     );
@@ -1458,4 +1574,443 @@ test "bfs.replayTrace passes decoded StepFaultPlan to 3-arg Model.step" {
     try std.testing.expectEqual(@as(?usize, 0), replay.failed_step_index);
     try std.testing.expectEqual(@as(u64, 500), replay.final_state.clock_ns);
     try std.testing.expect(replay.final_state.saw_oom);
+}
+
+test "BfsModelChecker Model.canonicalize collapses N! slot permutations and preserves counterexample replay" {
+    const alloc = std.testing.allocator;
+
+    const SlotAction = union(enum) {
+        acquire: u8,
+        bump: u8,
+        release: u8,
+    };
+
+    const PoolState = struct {
+        slots: [4]u8 = .{ 0, 0, 0, 0 },
+    };
+
+    const UnreducedModel = struct {
+        pub const State = PoolState;
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(_: *const State) bool {
+            return false;
+        }
+
+        pub fn actions(_: *const State, out: []SlotAction) []const SlotAction {
+            var n: usize = 0;
+            for (0..4) |i| {
+                out[n] = .{ .acquire = @intCast(i) };
+                n += 1;
+                out[n] = .{ .bump = @intCast(i) };
+                n += 1;
+                out[n] = .{ .release = @intCast(i) };
+                n += 1;
+            }
+            return out[0..n];
+        }
+
+        pub fn step(state: *State, action: SlotAction) bool {
+            switch (action) {
+                .acquire => |idx| {
+                    if (state.slots[idx] != 0) return false;
+                    state.slots[idx] = 1;
+                    return true;
+                },
+                .bump => |idx| {
+                    if (state.slots[idx] == 0 or state.slots[idx] >= 2) return false;
+                    state.slots[idx] += 1;
+                    return true;
+                },
+                .release => |idx| {
+                    if (state.slots[idx] == 0) return false;
+                    state.slots[idx] = 0;
+                    return true;
+                },
+            }
+        }
+    };
+
+    const ReducedModel = struct {
+        pub const State = PoolState;
+        pub const init = UnreducedModel.init;
+        pub const isTerminal = UnreducedModel.isTerminal;
+        pub const actions = UnreducedModel.actions;
+        pub const step = UnreducedModel.step;
+
+        pub fn canonicalize(state: *State) void {
+            hash_mod.sortCanonicalPool(u8, &state.slots);
+        }
+    };
+
+    var full_res = try BfsModelChecker(UnreducedModel, SlotAction).check(alloc, .{
+        .max_states = 256,
+        .max_depth = 8,
+    });
+    defer full_res.deinit(alloc);
+
+    var reduced_res = try BfsModelChecker(ReducedModel, SlotAction).check(alloc, .{
+        .max_states = 256,
+        .max_depth = 8,
+    });
+    defer reduced_res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.completed, full_res.status);
+    try std.testing.expectEqual(BfsStatus.completed, reduced_res.status);
+    // 3^4 = 81 concrete states collapse to C(4+3-1, 2) = 15 unordered multisets.
+    try std.testing.expectEqual(@as(usize, 81), full_res.explored_states);
+    try std.testing.expectEqual(@as(usize, 15), reduced_res.explored_states);
+
+    // Seed a safety violation that depends on reaching two slots at level 2
+    // starting from a non-zero initial slot index, and verify concrete replay
+    // reproduces the exact violation without any canonicalization in replayTrace.
+    const BuggyReducedModel = struct {
+        pub const State = PoolState;
+        pub const isTerminal = UnreducedModel.isTerminal;
+        pub const actions = UnreducedModel.actions;
+        pub const step = UnreducedModel.step;
+        pub const canonicalize = ReducedModel.canonicalize;
+
+        pub fn init() State {
+            return .{ .slots = .{ 0, 0, 1, 0 } };
+        }
+
+        pub fn inv_at_most_one_high(state: *const State) bool {
+            var count: usize = 0;
+            for (state.slots) |v| {
+                if (v == 2) count += 1;
+            }
+            return count <= 1;
+        }
+    };
+
+    var buggy_res = try BfsModelChecker(BuggyReducedModel, SlotAction).check(alloc, .{
+        .max_states = 256,
+        .max_depth = 8,
+    });
+    defer buggy_res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.safety_violation, buggy_res.status);
+    try std.testing.expectEqualStrings("inv_at_most_one_high", buggy_res.failed_invariant.?);
+    try std.testing.expect(buggy_res.counterexample.len > 0);
+
+    const replay = replayTrace(BuggyReducedModel, SlotAction, buggy_res.counterexample, .{});
+    try std.testing.expectEqual(BfsStatus.safety_violation, replay.status);
+    try std.testing.expectEqualStrings("inv_at_most_one_high", replay.failed_invariant.?);
+    try std.testing.expect(hash_mod.canonicalEql(buggy_res.failing_state.?, replay.final_state));
+}
+
+test "BfsModelChecker SymId canonicalization collapses peer permutations" {
+    const alloc = std.testing.allocator;
+    const PeerId = hash_mod.SymId(.peer);
+
+    const PeerAction = union(enum) {
+        elect: u16,
+        join: u16,
+    };
+
+    const PeerState = struct {
+        leader: ?PeerId = null,
+        follower: ?PeerId = null,
+    };
+
+    const PeerModelBase = struct {
+        pub const State = PeerState;
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.leader != null and state.follower != null;
+        }
+
+        pub fn actions(_: *const State, out: []PeerAction) []const PeerAction {
+            out[0] = .{ .elect = 1 };
+            out[1] = .{ .elect = 2 };
+            out[2] = .{ .elect = 3 };
+            out[3] = .{ .join = 1 };
+            out[4] = .{ .join = 2 };
+            out[5] = .{ .join = 3 };
+            return out[0..6];
+        }
+
+        pub fn step(state: *State, action: PeerAction) bool {
+            switch (action) {
+                .elect => |id| {
+                    if (state.leader != null) return false;
+                    state.leader = PeerId.init(id);
+                    return true;
+                },
+                .join => |id| {
+                    if (state.follower != null) return false;
+                    state.follower = PeerId.init(id);
+                    return true;
+                },
+            }
+        }
+    };
+
+    const PeerModelSym = struct {
+        pub const State = PeerState;
+        pub const init = PeerModelBase.init;
+        pub const isTerminal = PeerModelBase.isTerminal;
+        pub const actions = PeerModelBase.actions;
+        pub const step = PeerModelBase.step;
+
+        pub fn canonicalize(state: *State) void {
+            hash_mod.canonicalizeSymIds(PeerId, 4, state);
+        }
+    };
+
+    var base_res = try BfsModelChecker(PeerModelBase, PeerAction).check(alloc, .{
+        .max_states = 64,
+        .max_depth = 4,
+    });
+    defer base_res.deinit(alloc);
+
+    var sym_res = try BfsModelChecker(PeerModelSym, PeerAction).check(alloc, .{
+        .max_states = 64,
+        .max_depth = 4,
+    });
+    defer sym_res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.completed, base_res.status);
+    try std.testing.expectEqual(BfsStatus.completed, sym_res.status);
+    // Concrete: 1 empty + 3 leader-only + 3 follower-only + 9 pairs = 16 states.
+    // Canonical: 1 empty + 1 leader-only + 1 follower-only + 2 pairs (same vs distinct) = 5 states.
+    try std.testing.expectEqual(@as(usize, 16), base_res.explored_states);
+    try std.testing.expectEqual(@as(usize, 5), sym_res.explored_states);
+}
+
+test "BfsModelChecker detects concretely replayable livelock cycles under Model.canonicalize" {
+    const alloc = std.testing.allocator;
+
+    const SpinAction = union(enum) {
+        spin: u8,
+    };
+
+    const SpinModel = struct {
+        pub const State = struct {
+            slots: [2]u8 = .{ 1, 0 },
+            progress: u64 = 0,
+        };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(_: *const State) bool {
+            return false;
+        }
+
+        pub fn progressMetric(state: *const State) u64 {
+            return state.progress;
+        }
+
+        pub fn canonicalize(state: *State) void {
+            hash_mod.sortCanonicalPool(u8, &state.slots);
+        }
+
+        pub fn actions(_: *const State, out: []SpinAction) []const SpinAction {
+            out[0] = .{ .spin = 0 };
+            return out[0..1];
+        }
+
+        pub fn step(state: *State, action: SpinAction) bool {
+            switch (action) {
+                .spin => |idx| {
+                    if (state.slots[idx] == 0) return false;
+                    // Concrete self-loop with unchanged progress.
+                    return true;
+                },
+            }
+        }
+    };
+
+    var res = try BfsModelChecker(SpinModel, SpinAction).check(alloc, .{
+        .max_states = 32,
+        .max_depth = 8,
+        .max_stutter_steps = 3,
+    });
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.livelock, res.status);
+    try std.testing.expect(res.counterexample.len >= 3);
+
+    const replay = replayTrace(SpinModel, SpinAction, res.counterexample, .{
+        .max_stutter_steps = 3,
+    });
+    try std.testing.expectEqual(BfsStatus.livelock, replay.status);
+}
+
+test "BfsModelChecker detects two-sibling symmetric livelock at max_depth = 1 under Model.canonicalize" {
+    const alloc = std.testing.allocator;
+
+    const SwapAction = enum(u8) { enter_a = 0, enter_b = 1, move_to_1 = 2, move_to_0 = 3 };
+
+    const SiblingSwapModel = struct {
+        pub const State = struct {
+            slots: [2]u8 = .{ 0, 0 },
+        };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn progressMetric(state: *const State) u64 {
+            return if (state.slots[0] == 0 and state.slots[1] == 0) 0 else 1;
+        }
+
+        pub fn canonicalize(state: *State) void {
+            hash_mod.sortCanonicalPool(u8, &state.slots);
+        }
+
+        pub fn actions(state: *const State, out: []SwapAction) []const SwapAction {
+            if (state.slots[0] == 0 and state.slots[1] == 0) {
+                out[0] = .enter_a;
+                out[1] = .enter_b;
+                return out[0..2];
+            }
+            if (state.slots[0] == 1) {
+                out[0] = .move_to_1;
+                return out[0..1];
+            }
+            out[0] = .move_to_0;
+            return out[0..1];
+        }
+
+        pub fn step(state: *State, action: SwapAction) bool {
+            switch (action) {
+                .enter_a => {
+                    if (state.slots[0] != 0 or state.slots[1] != 0) return false;
+                    state.slots = .{ 1, 0 };
+                    return true;
+                },
+                .enter_b => {
+                    if (state.slots[0] != 0 or state.slots[1] != 0) return false;
+                    state.slots = .{ 0, 1 };
+                    return true;
+                },
+                .move_to_1 => {
+                    if (state.slots[0] != 1 or state.slots[1] != 0) return false;
+                    state.slots = .{ 0, 1 };
+                    return true;
+                },
+                .move_to_0 => {
+                    if (state.slots[0] != 0 or state.slots[1] != 1) return false;
+                    state.slots = .{ 1, 0 };
+                    return true;
+                },
+            }
+        }
+    };
+
+    var res = try BfsModelChecker(SiblingSwapModel, SwapAction).check(alloc, .{
+        .max_states = 32,
+        .max_depth = 1,
+        .max_stutter_steps = 3,
+    });
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.livelock, res.status);
+    try std.testing.expectEqual(@as(usize, 4), res.counterexample.len);
+
+    const replay = replayTrace(SiblingSwapModel, SwapAction, res.counterexample, .{
+        .max_stutter_steps = 3,
+    });
+    try std.testing.expectEqual(BfsStatus.livelock, replay.status);
+    try std.testing.expect(hash_mod.canonicalEql(res.failing_state.?, replay.final_state));
+}
+
+test "BfsModelChecker detects multi-step symmetric permutation livelock at max_depth = 2" {
+    const alloc = std.testing.allocator;
+    const NodeId = hash_mod.SymId(.node);
+
+    const PhaseAction = enum(u8) { start_0 = 0, start_1 = 1, to_b = 2, to_a = 3 };
+
+    const TwoStepSymModel = struct {
+        pub const State = struct {
+            phase: enum(u8) { init = 0, a = 1, b = 2 } = .init,
+            holder: ?NodeId = null,
+        };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn progressMetric(state: *const State) u64 {
+            return if (state.phase == .init) 0 else 1;
+        }
+
+        pub fn canonicalize(state: *State) void {
+            hash_mod.canonicalizeSymIds(NodeId, 2, state);
+        }
+
+        pub fn actions(state: *const State, out: []PhaseAction) []const PhaseAction {
+            switch (state.phase) {
+                .init => {
+                    out[0] = .start_0;
+                    out[1] = .start_1;
+                    return out[0..2];
+                },
+                .a => {
+                    out[0] = .to_b;
+                    return out[0..1];
+                },
+                .b => {
+                    out[0] = .to_a;
+                    return out[0..1];
+                },
+            }
+        }
+
+        pub fn step(state: *State, action: PhaseAction) bool {
+            switch (action) {
+                .start_0 => {
+                    if (state.phase != .init) return false;
+                    state.phase = .a;
+                    state.holder = NodeId.init(0);
+                    return true;
+                },
+                .start_1 => {
+                    if (state.phase != .init) return false;
+                    state.phase = .a;
+                    state.holder = NodeId.init(1);
+                    return true;
+                },
+                .to_b => {
+                    if (state.phase != .a) return false;
+                    state.phase = .b;
+                    // Flip holder 0 <-> 1 so concrete cycle has length 4 while canonical cycle has length 2.
+                    state.holder = NodeId.init(1 - state.holder.?.raw);
+                    return true;
+                },
+                .to_a => {
+                    if (state.phase != .b) return false;
+                    state.phase = .a;
+                    return true;
+                },
+            }
+        }
+    };
+
+    var res = try BfsModelChecker(TwoStepSymModel, PhaseAction).check(alloc, .{
+        .max_states = 32,
+        .max_depth = 2,
+        .max_stutter_steps = 4,
+    });
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.livelock, res.status);
+    try std.testing.expectEqual(@as(usize, 5), res.counterexample.len);
+
+    const replay = replayTrace(TwoStepSymModel, PhaseAction, res.counterexample, .{
+        .max_stutter_steps = 4,
+    });
+    try std.testing.expectEqual(BfsStatus.livelock, replay.status);
+    try std.testing.expect(hash_mod.canonicalEql(res.failing_state.?, replay.final_state));
 }
