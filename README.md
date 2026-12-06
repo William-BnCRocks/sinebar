@@ -40,7 +40,7 @@ Add Sinebar to your `build.zig.zon` with `.lazy = true` pinned to a commit or re
 },
 ```
 
-To populate the hash on a cold cache without standalone archive-layout pitfalls, you can either run `zig fetch --save=sinebar git+https://github.com/William-BnCRocks/sinebar#<commit-or-tag>` and add `.lazy = true`, or declare the pinned URL with `.lazy = true` and let your lazy audit build step trigger the fetch. Keep any local `zig-pkg/` unpack directory untracked in `.gitignore`.
+Populate `.hash` once with `zig fetch --save=sinebar git+https://github.com/William-BnCRocks/sinebar#<commit-or-tag>`, then add `.lazy = true` to the generated `build.zig.zon` entry. With a pinned `.hash` and `.lazy = true`, subsequent cold-cache builds defer downloading Sinebar until the audit step is enabled. Keep any local `zig-pkg/` unpack directory untracked in `.gitignore`.
 
 In Zig `0.17.1`, `b.dependencyLazy("sinebar", .{})` returns `error{LazyDependencyNeeded}!*std.Build.Dependency` (convenient with `try` inside `pub fn build(b: *std.Build) !void`), while `b.lazyDependency("sinebar", .{})` is a convenience wrapper returning `?*std.Build.Dependency` (`null` until Zig fetches the lazy package). Either form keeps normal builds completely offline when the audit option is off:
 
@@ -50,7 +50,10 @@ pub fn build(b: *std.Build) !void {
     const enable_audit = b.option(bool, "enable-audit", "Run Sinebar audit matrix") orelse false;
 
     const audit_step = b.step("audit", "Run verification matrix");
-    if (!enable_audit) return;
+    if (!enable_audit) {
+        audit_step.dependOn(&b.addFail("pass -Denable-audit=true to run the lazy Sinebar audit matrix").step);
+        return;
+    }
 
     const sinebar_build = b.lazyImport(@This(), "sinebar") orelse return;
     const sinebar_dep = try b.dependencyLazy("sinebar", .{});
