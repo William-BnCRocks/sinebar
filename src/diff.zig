@@ -565,6 +565,42 @@ pub const CrossBinaryResult = struct {
             },
         };
     }
+
+    /// Returns a behavioral `FailureSignature` for cross-binary shrinking.
+    ///
+    /// For `.digest_mismatch`, distinguishes regressions by the failing step's
+    /// action tag (when `Action` is an enum or tagged union) plus the reference
+    /// and candidate step outcomes, instead of collapsing every digest mismatch
+    /// into the generic `"sbpp_digest_mismatch"` signature. All other statuses
+    /// delegate to `signature()`.
+    pub fn behavioralSignature(
+        self: CrossBinaryResult,
+        comptime Action: type,
+        steps: []const trace.TraceStep(Action),
+    ) ?shrink.FailureSignature {
+        if (self.status != .digest_mismatch) return self.signature();
+        const invariant_id: []const u8 = blk: {
+            const idx = self.failed_step_index orelse break :blk "sbpp_digest_mismatch";
+            if (idx >= steps.len) break :blk "sbpp_digest_mismatch";
+            switch (@typeInfo(Action)) {
+                .@"enum" => break :blk std.enums.tagName(Action, steps[idx].action) orelse "sbpp_digest_mismatch",
+                .@"union" => |u| {
+                    if (u.tag_type) |TagT| {
+                        break :blk std.enums.tagName(TagT, std.meta.activeTag(steps[idx].action)) orelse "sbpp_digest_mismatch";
+                    }
+                    break :blk "sbpp_digest_mismatch";
+                },
+                else => break :blk "sbpp_digest_mismatch",
+            }
+        };
+        return .{
+            .failure_kind = .digest_mismatch,
+            .origin = .sut,
+            .failed_invariant_id = invariant_id,
+            .expected_error_code = if (self.ref_digest) |d| @tagName(d.outcome) else "",
+            .error_code = if (self.cand_digest) |d| @tagName(d.outcome) else "",
+        };
+    }
 };
 
 const ReadExactStatus = enum {
@@ -2561,7 +2597,13 @@ pub fn SbppDriver(comptime Action: type) type {
         }
 
         /// Signature-locked shrinking for cross-binary `SBPP` differential
-        /// failures (`digest_mismatch`, `outcome_mismatch`, or child crashes).
+        /// failures (`digest_mismatch`, `outcome_mismatch`, or child crashes)
+        /// using `CrossBinaryResult.signature()`.
+        ///
+        /// When multiple steps in a trace can trigger `.digest_mismatch` and
+        /// shrinking must stay locked onto a specific regression, use
+        /// `shrinkCrossBinaryFailureWithClassifier` (for example with
+        /// `behavioralClassifier`).
         pub fn shrinkCrossBinaryFailure(
             io: std.Io,
             allocator: std.mem.Allocator,
@@ -2584,6 +2626,105 @@ pub fn SbppDriver(comptime Action: type) type {
                     .cand_cfg = cand_cfg,
                 },
                 crossBinaryOracle,
+            );
+        }
+
+        fn CrossBinaryClassifiedShrinkCtx(comptime ClassifierCtx: type) type {
+            return struct {
+                io: std.Io,
+                allocator: std.mem.Allocator,
+                ref_cfg: ChildConfig,
+                cand_cfg: ChildConfig,
+                classifier_ctx: ClassifierCtx,
+            };
+        }
+
+        /// Ready-to-pass 2-argument behavioral classifier for
+        /// `shrinkCrossBinaryFailureWithClassifier`, delegating directly to
+        /// `CrossBinaryResult.behavioralSignature(Action, steps)`.
+        pub fn behavioralClassifier(
+            steps: []const Step,
+            result: *const CrossBinaryResult,
+        ) ?shrink.FailureSignature {
+            return result.behavioralSignature(Action, steps);
+        }
+
+        fn invokeClassifier(
+            comptime ClassifierCtx: type,
+            comptime classifier: anytype,
+            ctx: ClassifierCtx,
+            steps: []const Step,
+            result: *const CrossBinaryResult,
+        ) anyerror!?shrink.FailureSignature {
+            const fn_info = switch (@typeInfo(@TypeOf(classifier))) {
+                .@"fn" => |f| f,
+                .pointer => |ptr| switch (@typeInfo(ptr.child)) {
+                    .@"fn" => |f| f,
+                    else => @compileError("diff: classifier must be a function or function pointer"),
+                },
+                else => @compileError("diff: classifier must be a function or function pointer"),
+            };
+            const raw = if (fn_info.param_types.len == 2)
+                classifier(steps, result)
+            else if (fn_info.param_types.len == 3)
+                classifier(ctx, steps, result)
+            else
+                @compileError("diff: classifier must accept (steps, result) or (ctx, steps, result)");
+
+            return switch (@typeInfo(@TypeOf(raw))) {
+                .error_union => try raw,
+                else => raw,
+            };
+        }
+
+        /// Signature-locked shrinking for cross-binary `SBPP` differential
+        /// failures with a caller-supplied behavioral classifier.
+        ///
+        /// `classifier` must be a function (or comptime function pointer)
+        /// accepting either `(steps: []const Step, result: *const CrossBinaryResult)`
+        /// or `(classifier_ctx, steps: []const Step, result: *const CrossBinaryResult)`
+        /// and returning `?shrink.FailureSignature` (or an error union of it).
+        /// Any non-static string slices inside the returned `FailureSignature`
+        /// must point into immutable/interned storage behind a pointer or slice
+        /// in `classifier_ctx` that outlives the entire
+        /// `shrinkCrossBinaryFailureWithClassifier` call and is not overwritten
+        /// by subsequent classifier invocations (never return slices into a
+        /// by-value `classifier_ctx` local copy). Returning `null` treats the
+        /// candidate trace as not reproducing the target failure.
+        pub fn shrinkCrossBinaryFailureWithClassifier(
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            original_steps: []const Step,
+            expected_signature: ?shrink.FailureSignature,
+            ref_cfg: ChildConfig,
+            cand_cfg: ChildConfig,
+            shrink_config: shrink.ShrinkConfig,
+            classifier_ctx: anytype,
+            comptime classifier: anytype,
+        ) anyerror!shrink.ShrinkResult(Action) {
+            const ClassifierCtx = @TypeOf(classifier_ctx);
+            const Ctx = CrossBinaryClassifiedShrinkCtx(ClassifierCtx);
+            const Oracle = struct {
+                fn run(ctx: Ctx, steps: []const Step) anyerror!?shrink.FailureSignature {
+                    var res = try compareChildren(ctx.io, ctx.allocator, steps, ctx.ref_cfg, ctx.cand_cfg);
+                    defer res.deinit(ctx.allocator);
+                    return try invokeClassifier(ClassifierCtx, classifier, ctx.classifier_ctx, steps, &res);
+                }
+            };
+            return shrink.shrinkTrace(
+                Action,
+                allocator,
+                original_steps,
+                expected_signature,
+                shrink_config,
+                Ctx{
+                    .io = io,
+                    .allocator = allocator,
+                    .ref_cfg = ref_cfg,
+                    .cand_cfg = cand_cfg,
+                    .classifier_ctx = classifier_ctx,
+                },
+                Oracle.run,
             );
         }
     };
@@ -2998,4 +3139,274 @@ test "diff: runTrace handles std.math.maxInt(u64) startup_timeout_ms without ove
     defer res.deinit(allocator);
     try std.testing.expectEqual(RunStatus.startup_error, res.status);
     try std.testing.expectEqualStrings("spawn_failed", res.error_detail);
+}
+
+test "diff: CrossBinaryResult.behavioralSignature separates digest mismatches by action tag" {
+    const Action = union(enum) {
+        noop: void,
+        bug_a: u8,
+        bug_b: u8,
+    };
+    const Step = trace.TraceStep(Action);
+    const steps = [_]Step{
+        .{ .action = .{ .bug_a = 1 } },
+        .{ .action = .noop },
+        .{ .action = .{ .bug_b = 2 } },
+    };
+
+    const ok_digest: StepDigest = .{ .outcome = .ok, .observable_digest = 1 };
+    const bad_digest: StepDigest = .{ .outcome = .ok, .observable_digest = 2 };
+
+    const mismatch_a: CrossBinaryResult = .{
+        .status = .digest_mismatch,
+        .failed_step_index = 0,
+        .ref_result = .{ .status = .passed },
+        .cand_result = .{ .status = .passed },
+        .ref_digest = ok_digest,
+        .cand_digest = bad_digest,
+    };
+    const mismatch_b: CrossBinaryResult = .{
+        .status = .digest_mismatch,
+        .failed_step_index = 2,
+        .ref_result = .{ .status = .passed },
+        .cand_result = .{ .status = .passed },
+        .ref_digest = ok_digest,
+        .cand_digest = bad_digest,
+    };
+
+    // Generic signature collapses both digest mismatches together.
+    try std.testing.expect(mismatch_a.signature().?.eql(mismatch_b.signature().?));
+
+    // behavioralSignature preserves the failing action tag and prevents collapse.
+    const sig_a = mismatch_a.behavioralSignature(Action, &steps).?;
+    const sig_b = mismatch_b.behavioralSignature(Action, &steps).?;
+    try std.testing.expect(!sig_a.eql(sig_b));
+    try std.testing.expectEqualStrings("bug_a", sig_a.failed_invariant_id);
+    try std.testing.expectEqualStrings("bug_b", sig_b.failed_invariant_id);
+    try std.testing.expectEqualStrings("ok", sig_a.expected_error_code);
+    try std.testing.expectEqualStrings("ok", sig_a.error_code);
+
+    // Out-of-bounds or missing step index falls back safely to sbpp_digest_mismatch.
+    const oob_mismatch: CrossBinaryResult = .{
+        .status = .digest_mismatch,
+        .failed_step_index = 99,
+        .ref_result = .{ .status = .passed },
+        .cand_result = .{ .status = .passed },
+        .ref_digest = ok_digest,
+        .cand_digest = bad_digest,
+    };
+    try std.testing.expectEqualStrings(
+        "sbpp_digest_mismatch",
+        oob_mismatch.behavioralSignature(Action, &steps).?.failed_invariant_id,
+    );
+
+    // Passed results still return null.
+    const passed: CrossBinaryResult = .{
+        .status = .passed,
+        .ref_result = .{ .status = .passed },
+        .cand_result = .{ .status = .passed },
+    };
+    try std.testing.expectEqual(@as(?shrink.FailureSignature, null), passed.behavioralSignature(Action, &steps));
+
+    // Demonstrate signature-locked shrinking using behavioralSignature on a multi-bug trace:
+    // bug_b only fails when preceded by noop, while bug_a fails standalone.
+    // Locking on bug_b's behavioralSignature must not collapse to bug_a.
+    const MockOracle = struct {
+        fn run(_: void, cand_steps: []const Step) ?shrink.FailureSignature {
+            var saw_noop = false;
+            for (cand_steps, 0..) |st, idx| {
+                switch (st.action) {
+                    .noop => saw_noop = true,
+                    .bug_a => {
+                        const res: CrossBinaryResult = .{
+                            .status = .digest_mismatch,
+                            .failed_step_index = idx,
+                            .ref_result = .{ .status = .passed },
+                            .cand_result = .{ .status = .passed },
+                            .ref_digest = .{ .outcome = .ok, .observable_digest = 1 },
+                            .cand_digest = .{ .outcome = .ok, .observable_digest = 2 },
+                        };
+                        return res.behavioralSignature(Action, cand_steps);
+                    },
+                    .bug_b => {
+                        if (saw_noop) {
+                            const res: CrossBinaryResult = .{
+                                .status = .digest_mismatch,
+                                .failed_step_index = idx,
+                                .ref_result = .{ .status = .passed },
+                                .cand_result = .{ .status = .passed },
+                                .ref_digest = .{ .outcome = .ok, .observable_digest = 3 },
+                                .cand_digest = .{ .outcome = .ok, .observable_digest = 4 },
+                            };
+                            return res.behavioralSignature(Action, cand_steps);
+                        }
+                    },
+                }
+            }
+            return null;
+        }
+    };
+
+    const multi_bug_trace = [_]Step{
+        .{ .action = .noop },
+        .{ .action = .{ .bug_b = 7 } },
+        .{ .action = .{ .bug_a = 9 } },
+    };
+    const target_sig: shrink.FailureSignature = .{
+        .failure_kind = .digest_mismatch,
+        .origin = .sut,
+        .failed_invariant_id = "bug_b",
+        .expected_error_code = "ok",
+        .error_code = "ok",
+    };
+    var shrunk = try shrink.shrinkTrace(
+        Action,
+        std.testing.allocator,
+        &multi_bug_trace,
+        target_sig,
+        .{ .max_evals = 256 },
+        {},
+        MockOracle.run,
+    );
+    defer shrunk.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), shrunk.steps.len);
+    try std.testing.expectEqual(std.meta.Tag(Action).noop, std.meta.activeTag(shrunk.steps[0].action));
+    try std.testing.expectEqual(std.meta.Tag(Action).bug_b, std.meta.activeTag(shrunk.steps[1].action));
+    try std.testing.expectEqualStrings("bug_b", shrunk.signature.failed_invariant_id);
+}
+
+test "diff: shrinkCrossBinaryFailureWithClassifier supports 2-arg, 3-arg, null, and signature lock" {
+    const Action = union(enum) { noop: void, ping: u8 };
+    const Driver = SbppDriver(Action);
+    const Step = Driver.Step;
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const bad_cfg: ChildConfig = .{
+        .argv = &.{"sinebar_nonexistent_classifier_test_binary_xyz"},
+        .startup_timeout_ms = 500,
+        .step_timeout_ms = 500,
+    };
+    const steps = [_]Step{
+        .{ .action = .noop },
+        .{ .action = .{ .ping = 5 } },
+    };
+
+    // 1. 2-arg classifier locking onto a custom behavioral signature.
+    const twoArgClassifier = struct {
+        fn classify(_: []const Step, res: *const CrossBinaryResult) ?shrink.FailureSignature {
+            if (res.status == .passed) return null;
+            return .{
+                .failure_kind = .startup_error,
+                .origin = .runner,
+                .failed_invariant_id = "custom_behavioral_sig",
+                .error_code = res.ref_result.error_detail,
+            };
+        }
+    }.classify;
+
+    const expected: shrink.FailureSignature = .{
+        .failure_kind = .startup_error,
+        .origin = .runner,
+        .failed_invariant_id = "custom_behavioral_sig",
+        .error_code = "spawn_failed",
+    };
+    var shrunk = try Driver.shrinkCrossBinaryFailureWithClassifier(
+        io,
+        allocator,
+        &steps,
+        expected,
+        bad_cfg,
+        bad_cfg,
+        .{ .max_evals = 8 },
+        {},
+        twoArgClassifier,
+    );
+    defer shrunk.deinit(allocator);
+    try std.testing.expectEqualStrings("custom_behavioral_sig", shrunk.signature.failed_invariant_id);
+    try std.testing.expectEqual(@as(usize, 0), shrunk.steps.len);
+
+    // 2. Mismatched expected_signature returns error.SignatureMismatch.
+    const wrong_expected: shrink.FailureSignature = .{
+        .failure_kind = .startup_error,
+        .origin = .runner,
+        .failed_invariant_id = "other_sig",
+        .error_code = "spawn_failed",
+    };
+    try std.testing.expectError(
+        error.SignatureMismatch,
+        Driver.shrinkCrossBinaryFailureWithClassifier(
+            io,
+            allocator,
+            &steps,
+            wrong_expected,
+            bad_cfg,
+            bad_cfg,
+            .{ .max_evals = 4 },
+            {},
+            twoArgClassifier,
+        ),
+    );
+
+    // 3. 3-arg classifier with context returning null yields error.FailureNotReproduced.
+    const Ctx = struct { accept: bool };
+    const threeArgClassifier = struct {
+        fn classify(ctx: Ctx, _: []const Step, res: *const CrossBinaryResult) error{OutOfMemory}!?shrink.FailureSignature {
+            if (!ctx.accept) return null;
+            return res.signature();
+        }
+    }.classify;
+
+    try std.testing.expectError(
+        error.FailureNotReproduced,
+        Driver.shrinkCrossBinaryFailureWithClassifier(
+            io,
+            allocator,
+            &steps,
+            null,
+            bad_cfg,
+            bad_cfg,
+            .{ .max_evals = 4 },
+            Ctx{ .accept = false },
+            threeArgClassifier,
+        ),
+    );
+
+    // 4. Generic anytype classifier and comptime function pointer + Driver.behavioralClassifier.
+    const genericClassifier = struct {
+        fn classify(ctx: anytype, _: []const Step, res: *const CrossBinaryResult) ?shrink.FailureSignature {
+            if (!ctx.accept) return null;
+            return res.signature();
+        }
+    }.classify;
+    try std.testing.expectError(
+        error.FailureNotReproduced,
+        Driver.shrinkCrossBinaryFailureWithClassifier(
+            io,
+            allocator,
+            &steps,
+            null,
+            bad_cfg,
+            bad_cfg,
+            .{ .max_evals = 4 },
+            Ctx{ .accept = false },
+            genericClassifier,
+        ),
+    );
+
+    const fn_ptr: *const fn ([]const Step, *const CrossBinaryResult) ?shrink.FailureSignature = &Driver.behavioralClassifier;
+    var shrunk_ptr = try Driver.shrinkCrossBinaryFailureWithClassifier(
+        io,
+        allocator,
+        &steps,
+        null,
+        bad_cfg,
+        bad_cfg,
+        .{ .max_evals = 4 },
+        {},
+        fn_ptr,
+    );
+    defer shrunk_ptr.deinit(allocator);
+    try std.testing.expectEqualStrings("ref_runner_startup_error", shrunk_ptr.signature.failed_invariant_id);
 }
