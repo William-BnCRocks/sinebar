@@ -3055,7 +3055,7 @@ test "FailureInfo.format and RunSummary.format render readable failure details" 
     const info_str = try std.fmt.allocPrint(alloc, "{f}", .{info});
     defer alloc.free(info_str);
     try std.testing.expectEqualStrings(
-        "step=4 initial=false oom_injected=true signature=(kind=invariant_violation origin=sut oom=true invariant='inv_balance_non_negative' error='OutOfMemory')",
+        "step=4 initial=false oom_injected=true signature=(kind=invariant_violation origin=sut oom=true invariant=\"inv_balance_non_negative\" error=\"OutOfMemory\")",
         info_str,
     );
 
@@ -3082,7 +3082,29 @@ test "FailureInfo.format and RunSummary.format render readable failure details" 
     const failing_str = try std.fmt.allocPrint(alloc, "{f}", .{failing});
     defer alloc.free(failing_str);
     try std.testing.expectEqualStrings(
-        "passed=false steps_executed=5 oom_injections=1 expected_rejections=0 failure=(step=4 initial=false oom_injected=true signature=(kind=invariant_violation origin=sut oom=true invariant='inv_balance_non_negative' error='OutOfMemory'))",
+        "passed=false steps_executed=5 oom_injections=1 expected_rejections=0 failure=(step=4 initial=false oom_injected=true signature=(kind=invariant_violation origin=sut oom=true invariant=\"inv_balance_non_negative\" error=\"OutOfMemory\"))",
         failing_str,
+    );
+
+    const missing_run = RunSummary{
+        .passed = false,
+        .steps_executed = 2,
+        .oom_injections = 0,
+        .expected_rejections = 0,
+        .failure = .{
+            .step_index = 1,
+            .signature = .{
+                .failure_kind = .missing_expected_error,
+                .origin = .sut,
+                .error_code = "MustReject",
+                .expected_error_code = "MustReject",
+            },
+        },
+    };
+    const missing_run_str = try std.fmt.allocPrint(alloc, "{f}", .{missing_run});
+    defer alloc.free(missing_run_str);
+    try std.testing.expectEqualStrings(
+        "passed=false steps_executed=2 oom_injections=0 expected_rejections=0 failure=(step=1 initial=false oom_injected=false signature=(kind=missing_expected_error origin=sut oom=false expected_error=\"MustReject\"))",
+        missing_run_str,
     );
 }
