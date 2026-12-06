@@ -1235,8 +1235,11 @@ pub const SimIo = struct {
         vt.clockResolution = clockResolution;
         vt.sleep = sleep;
         vt.checkCancel = checkCancel;
-        // Streaming file/socket operations via `operate`.
+        // Streaming file/socket operations via `operate` and batch helpers.
         vt.operate = operate;
+        vt.batchAwaitAsync = batchAwaitAsync;
+        vt.batchAwaitConcurrent = batchAwaitConcurrent;
+        vt.batchCancel = batchCancel;
         // Policy-enforcing overrides.
         vt.dirCreateDir = dirCreateDir;
         vt.dirCreateDirPath = dirCreateDirPath;
@@ -1278,6 +1281,15 @@ pub const SimIo = struct {
             .userdata = self,
             .vtable = &vtable,
         };
+    }
+
+    fn isPosixModeDisallowed(perms: std.Io.File.Permissions, max_mode_opt: ?u16) bool {
+        const max_mode = max_mode_opt orelse return false;
+        if (comptime @hasDecl(std.Io.File.Permissions, "toMode")) {
+            const raw_mode: u16 = @intCast(perms.toMode() & 0o7777);
+            return (raw_mode & ~max_mode) != 0;
+        }
+        return false;
     }
 
     fn checkPosixMode(self: *SimIo, perms: std.Io.File.Permissions, max_mode_opt: ?u16) error{AccessDenied}!void {
@@ -1329,6 +1341,33 @@ pub const SimIo = struct {
             }
         }
         return std.Io.failing.vtable.operate(std.Io.failing.userdata, operation);
+    }
+
+    fn batchAwaitAsync(userdata: ?*anyopaque, batch: *std.Io.Batch) std.Io.Cancelable!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            return inner.vtable.batchAwaitAsync(inner.userdata, batch);
+        }
+        return error.Canceled;
+    }
+
+    fn batchAwaitConcurrent(
+        userdata: ?*anyopaque,
+        batch: *std.Io.Batch,
+        timeout: std.Io.Timeout,
+    ) std.Io.Batch.AwaitConcurrentError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            return inner.vtable.batchAwaitConcurrent(inner.userdata, batch, timeout);
+        }
+        return error.ConcurrencyUnavailable;
+    }
+
+    fn batchCancel(userdata: ?*anyopaque, batch: *std.Io.Batch) void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            inner.vtable.batchCancel(inner.userdata, batch);
+        }
     }
 
     fn dirCreateDir(
@@ -1437,11 +1476,26 @@ pub const SimIo = struct {
     ) std.Io.Dir.CreateFileAtomicError!std.Io.File.Atomic {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         try self.checkPosixMode(options.permissions, self.policy.max_file_mode);
-        if (options.make_path and std.Io.Dir.path.dirname(sub_path) != null) {
-            try self.checkPosixMode(.default_dir, self.policy.max_dir_mode);
-        }
+        const implicit_dir_disallowed =
+            options.make_path and
+            std.Io.Dir.path.dirname(sub_path) != null and
+            isPosixModeDisallowed(.default_dir, self.policy.max_dir_mode);
         if (self.inner) |inner| {
+            if (implicit_dir_disallowed) {
+                var no_mkpath = options;
+                no_mkpath.make_path = false;
+                return inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, no_mkpath) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        try self.checkPosixMode(.default_dir, self.policy.max_dir_mode);
+                        return error.FileNotFound;
+                    },
+                    else => return err,
+                };
+            }
             return inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, options);
+        }
+        if (implicit_dir_disallowed) {
+            try self.checkPosixMode(.default_dir, self.policy.max_dir_mode);
         }
         return std.Io.failing.vtable.dirCreateFileAtomic(std.Io.failing.userdata, dir, sub_path, options);
     }
@@ -2193,13 +2247,23 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
         try std.testing.expectEqual(@as(u64, 1), sim.host_stats.permissive_mode_attempts);
     }
 
-    // Atomic file creation + replace without make_path works end-to-end through initWrapping.
-    var atomic = try sub.createFileAtomic(io, "atomic.bin", .{
+    // Atomic file creation + replace with make_path succeeds when parent already exists.
+    var atomic = try tmp.dir.createFileAtomic(io, "vault/atomic.bin", .{
         .permissions = priv_file_perms,
+        .make_path = true,
         .replace = true,
     });
     defer atomic.deinit(io);
     try atomic.replace(io);
+
+    // Pure-virtual batchAwaitConcurrent returns ConcurrencyUnavailable instead of trapping.
+    var pv_sim = SimIo.initWithPolicy(&clock, HostPolicy.strict_local);
+    var batch_storage: [1]std.Io.Operation.Storage = undefined;
+    var empty_batch: std.Io.Batch = .init(&batch_storage);
+    try std.testing.expectError(
+        error.ConcurrencyUnavailable,
+        empty_batch.awaitConcurrent(pv_sim.io(), .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }),
+    );
 
     // File lock/unlock and non-empty deleteTree delegate cleanly through forwardSlot.
     var locked = try sub.createFile(io, "locked.bin", .{
