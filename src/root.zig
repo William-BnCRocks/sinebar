@@ -95,14 +95,24 @@ pub const TraceStep = trace.TraceStep;
 pub const actionSchemaHash = trace.actionSchemaHash;
 /// Encodes a slice of `TraceStep(Action)` into the `SBTR` binary format.
 pub const encodeTrace = trace.encodeTrace;
-/// Strictly decodes an `SBTR` binary trace, validating magic, version, and schema hash.
+/// Error set returned by non-budget `SBTR` trace encoders and streaming/fixed-buffer decoders.
+pub const TraceError = trace.TraceError;
+/// Budget-enforcement error returned when a materialized `SBTR` trace exceeds its byte limit.
+pub const DecodeBudgetError = trace.DecodeBudgetError;
+/// Error set returned by allocator-backed, budget-checked `SBTR` decoders.
+pub const TraceDecodeError = trace.TraceDecodeError;
+/// Default decoded-memory budget (64 MiB) enforced by `decodeTrace` and `decodeTraceWithDiag`.
+pub const default_max_decoded_bytes = trace.default_max_decoded_bytes;
+/// Strictly decodes an `SBTR` binary trace under `default_max_decoded_bytes`, validating magic, version, and schema hash.
 pub const decodeTrace = trace.decodeTrace;
 /// Structured diagnostic context populated when `SBTR` decoding fails.
 pub const DecodeDiagnostic = trace.DecodeDiagnostic;
 /// Decodes an `SBTR` binary trace into caller-supplied storage with optional error diagnostics.
 pub const decodeTraceIntoWithDiag = trace.decodeTraceIntoWithDiag;
-/// Allocator-backed `SBTR` binary trace decoder with optional error diagnostics.
+/// Allocator-backed `SBTR` binary trace decoder under `default_max_decoded_bytes` with optional error diagnostics.
 pub const decodeTraceWithDiag = trace.decodeTraceWithDiag;
+/// Allocator-backed `SBTR` binary trace decoder with an explicit decoded-memory budget and optional diagnostics.
+pub const decodeTraceWithBudget = trace.decodeTraceWithBudget;
 /// Zero-allocation streaming iterator over records in a binary `SBTR` buffer.
 pub const TraceIterator = trace.TraceIterator;
 /// Infallibly decodes arbitrary fuzz bytes into a valid slice of `TraceStep(Action)`.
