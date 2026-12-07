@@ -7,6 +7,15 @@ pub const magic: [4]u8 = "SBTR".*;
 pub const current_format_version: u16 = 1;
 pub const header_byte_len: usize = 18;
 pub const fault_plan_byte_len: usize = 32;
+/// Default decoded-memory budget (64 MiB) enforced by `decodeTrace` and
+/// `decodeTraceWithDiag` before allocating `[]TraceStep(Action)`.
+///
+/// Traces whose materialized `step_count * @sizeOf(TraceStep(Action))` exceeds
+/// this budget fail closed with `error.DecodeBudgetExceeded` before any heap
+/// allocation. Callers can supply an explicit budget via `decodeTraceWithBudget`
+/// or validate traces beyond the materialized decode budget with zero heap
+/// allocation via `TraceIterator` or `conformance.checkSbtrBytes`.
+pub const default_max_decoded_bytes: usize = 64 * 1024 * 1024;
 
 pub const TraceError = error{
     TruncatedTrace,
@@ -18,6 +27,7 @@ pub const TraceError = error{
     TrailingTraceBytes,
     BufferTooSmall,
     TooManyTraceSteps,
+    DecodeBudgetExceeded,
     OutOfMemory,
 };
 
@@ -870,12 +880,32 @@ pub fn decodeTraceInto(
     return decodeTraceIntoWithDiag(Action, bytes, out_steps, null);
 }
 
+fn checkedDecodedBytes(
+    comptime Action: type,
+    step_count: usize,
+    max_decoded_bytes: usize,
+) error{DecodeBudgetExceeded}!usize {
+    const required = std.math.mul(usize, step_count, @sizeOf(TraceStep(Action))) catch {
+        return error.DecodeBudgetExceeded;
+    };
+    if (required > max_decoded_bytes) return error.DecodeBudgetExceeded;
+    return required;
+}
+
 /// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`,
-/// optionally populating `diag_out` with the failing record index and byte offset on error.
-pub fn decodeTraceWithDiag(
+/// enforcing a checked decoded-memory budget (`max_decoded_bytes`) before allocation
+/// and optionally populating `diag_out` with error diagnostics.
+///
+/// If `step_count * @sizeOf(TraceStep(Action))` overflows `usize` or exceeds
+/// `max_decoded_bytes`, this function fails closed with `error.DecodeBudgetExceeded`
+/// without calling `allocator`. For traces beyond the materialized decode budget,
+/// validate them with zero heap allocation using `TraceIterator(Action)` or
+/// `conformance.checkSbtrBytes`.
+pub fn decodeTraceWithBudget(
     comptime Action: type,
     allocator: std.mem.Allocator,
     bytes: []const u8,
+    max_decoded_bytes: usize,
     diag_out: ?*DecodeDiagnostic,
 ) TraceError![]TraceStep(Action) {
     const hdr = decodeHeader(Action, bytes) catch |err| {
@@ -923,6 +953,16 @@ pub fn decodeTraceWithDiag(
         return error.TruncatedTrace;
     }
 
+    _ = checkedDecodedBytes(Action, hdr.step_count, max_decoded_bytes) catch |err| {
+        if (diag_out) |d| d.* = .{
+            .err = err,
+            .record_index = null,
+            .byte_offset = header_byte_len,
+            .declared_steps = hdr.step_count,
+        };
+        return err;
+    };
+
     const steps = allocator.alloc(TraceStep(Action), hdr.step_count) catch |err| {
         if (diag_out) |d| d.* = .{
             .err = err,
@@ -938,8 +978,24 @@ pub fn decodeTraceWithDiag(
     return steps;
 }
 
-/// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`.
-/// Fails loudly with `error.ActionSchemaMismatch` if `Action` changed.
+/// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`
+/// under `default_max_decoded_bytes`, optionally populating `diag_out` on error.
+/// Fails closed with `error.DecodeBudgetExceeded` before allocation if the materialized
+/// slice would exceed `default_max_decoded_bytes`; use `decodeTraceWithBudget` for a
+/// custom limit or `TraceIterator(Action)` for zero-allocation streaming validation.
+pub fn decodeTraceWithDiag(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    diag_out: ?*DecodeDiagnostic,
+) TraceError![]TraceStep(Action) {
+    return decodeTraceWithBudget(Action, allocator, bytes, default_max_decoded_bytes, diag_out);
+}
+
+/// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`
+/// under `default_max_decoded_bytes`. Fails loudly with `error.ActionSchemaMismatch`
+/// if `Action` changed, or `error.DecodeBudgetExceeded` if the decoded slice would
+/// exceed `default_max_decoded_bytes`.
 pub fn decodeTrace(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -1944,4 +2000,94 @@ test "trace: decodeTraceWithDiag preflight truncation reports exact failing reco
     try std.testing.expectEqual(into_diag.record_index, alloc_diag.record_index);
     try std.testing.expectEqual(into_diag.byte_offset, alloc_diag.byte_offset);
     try std.testing.expectEqual(into_diag.declared_steps, alloc_diag.declared_steps);
+}
+
+test "trace: decodeTrace enforces checked decoded-memory budget before allocation while TraceIterator streams unbounded" {
+    const WideAction = union(enum) {
+        noop: void,
+        blob: [65536]u8,
+    };
+    const alloc = std.testing.allocator;
+
+    // Construct a compact ~39 KiB SBTR trace of 1,025 `.noop` steps whose
+    // materialized `[]TraceStep(WideAction)` slice exceeds the 64 MiB default budget.
+    const step_count: u32 = @intCast((default_max_decoded_bytes / @sizeOf(TraceStep(WideAction))) + 1);
+    var one_rec_buf: [64]u8 = undefined;
+    const noop_step: TraceStep(WideAction) = TraceStep(WideAction).init(.noop);
+    const one_rec = try encodeStepInto(WideAction, noop_step, &one_rec_buf);
+
+    const total_wire_len = header_byte_len + @as(usize, step_count) * (4 + one_rec.len);
+    const wire = try alloc.alloc(u8, total_wire_len);
+    defer alloc.free(wire);
+
+    @memcpy(wire[0..4], &magic);
+    std.mem.writeInt(u16, wire[4..6], current_format_version, .little);
+    std.mem.writeInt(u64, wire[6..14], actionSchemaHash(WideAction), .little);
+    std.mem.writeInt(u32, wire[14..18], step_count, .little);
+
+    var cursor: usize = header_byte_len;
+    for (0..step_count) |_| {
+        std.mem.writeInt(u32, wire[cursor..][0..4], @intCast(one_rec.len), .little);
+        cursor += 4;
+        @memcpy(wire[cursor .. cursor + one_rec.len], one_rec);
+        cursor += one_rec.len;
+    }
+    try std.testing.expectEqual(total_wire_len, cursor);
+
+    // Passing failing_allocator proves DecodeBudgetExceeded triggers before any allocation.
+    var diag: DecodeDiagnostic = undefined;
+    try std.testing.expectError(
+        error.DecodeBudgetExceeded,
+        decodeTraceWithDiag(WideAction, std.testing.failing_allocator, wire, &diag),
+    );
+    try std.testing.expectEqual(error.DecodeBudgetExceeded, diag.err);
+    try std.testing.expectEqual(@as(?u32, null), diag.record_index);
+    try std.testing.expectEqual(header_byte_len, diag.byte_offset);
+    try std.testing.expectEqual(@as(?u32, step_count), diag.declared_steps);
+
+    // Zero-allocation streaming validation remains available beyond the materialized decode budget.
+    var iter = try TraceIterator(WideAction).init(wire);
+    var streamed: u32 = 0;
+    while (try iter.next()) |step| {
+        try std.testing.expect(step.action == .noop);
+        streamed += 1;
+    }
+    try std.testing.expectEqual(step_count, streamed);
+}
+
+test "trace: decodeTraceWithBudget enforces exact byte boundary, zero-step traces, and multiplication overflow" {
+    const Action = enum(u8) { a = 0, b = 1 };
+    const alloc = std.testing.allocator;
+    const steps = [_]TraceStep(Action){
+        TraceStep(Action).init(.a),
+        TraceStep(Action).init(.b),
+    };
+    const encoded = try encodeTrace(Action, alloc, &steps);
+    defer alloc.free(encoded);
+
+    const exact_bytes = steps.len * @sizeOf(TraceStep(Action));
+    var diag: DecodeDiagnostic = undefined;
+    try std.testing.expectError(
+        error.DecodeBudgetExceeded,
+        decodeTraceWithBudget(Action, std.testing.failing_allocator, encoded, exact_bytes - 1, &diag),
+    );
+    try std.testing.expectEqual(error.DecodeBudgetExceeded, diag.err);
+    try std.testing.expectEqual(@as(?u32, 2), diag.declared_steps);
+
+    const decoded = try decodeTraceWithBudget(Action, alloc, encoded, exact_bytes, &diag);
+    defer alloc.free(decoded);
+    try std.testing.expectEqual(@as(usize, 2), decoded.len);
+
+    // Empty trace succeeds even under a 0-byte budget.
+    const empty_encoded = try encodeTrace(Action, alloc, &.{});
+    defer alloc.free(empty_encoded);
+    const empty_decoded = try decodeTraceWithBudget(Action, alloc, empty_encoded, 0, &diag);
+    defer alloc.free(empty_decoded);
+    try std.testing.expectEqual(@as(usize, 0), empty_decoded.len);
+
+    // Overflowing step_count * @sizeOf(TraceStep(Action)) fails closed with DecodeBudgetExceeded.
+    try std.testing.expectError(
+        error.DecodeBudgetExceeded,
+        checkedDecodedBytes(Action, std.math.maxInt(usize), std.math.maxInt(usize)),
+    );
 }
