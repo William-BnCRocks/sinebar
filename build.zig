@@ -511,6 +511,8 @@ const ModuleTargetSpec = struct {
 
 const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-env", .source_path = "src/env.zig", .description = "Run unit tests for src/env.zig" },
+    .{ .step_name = "test-fault-stream", .source_path = "src/fault_stream.zig", .description = "Run unit tests for src/fault_stream.zig" },
+    .{ .step_name = "test-sim-io", .source_path = "src/sim_io.zig", .description = "Run unit tests for src/sim_io.zig" },
     .{ .step_name = "test-poisons", .source_path = "src/poisons.zig", .description = "Run unit tests for src/poisons.zig" },
     .{ .step_name = "test-hash", .source_path = "src/hash.zig", .description = "Run unit tests for src/hash.zig" },
     .{ .step_name = "test-trace", .source_path = "src/trace.zig", .description = "Run unit tests for src/trace.zig" },
@@ -518,6 +520,7 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-shrink", .source_path = "src/shrink.zig", .description = "Run unit tests for src/shrink.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow.zig", .description = "Run unit tests for src/shadow.zig" },
     .{ .step_name = "test-diff", .source_path = "src/diff.zig", .description = "Run unit tests for src/diff.zig" },
+    .{ .step_name = "test-sbpp", .source_path = "src/sbpp.zig", .description = "Run unit tests for src/sbpp.zig" },
 };
 
 fn makeLeaseReplayImports(

@@ -8,6 +8,8 @@ const ModuleTargetSpec = struct {
 
 const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-env", .source_path = "src/env.zig" },
+    .{ .step_name = "test-fault-stream", .source_path = "src/fault_stream.zig" },
+    .{ .step_name = "test-sim-io", .source_path = "src/sim_io.zig" },
     .{ .step_name = "test-poisons", .source_path = "src/poisons.zig" },
     .{ .step_name = "test-hash", .source_path = "src/hash.zig" },
     .{ .step_name = "test-trace", .source_path = "src/trace.zig" },
@@ -15,11 +17,12 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-shrink", .source_path = "src/shrink.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow.zig" },
     .{ .step_name = "test-diff", .source_path = "src/diff.zig" },
+    .{ .step_name = "test-sbpp", .source_path = "src/sbpp.zig" },
 };
 
 const sealed_os_modules = [_][]const u8{
-    "src/env.zig",
-    "src/diff.zig",
+    "src/sim_io.zig",
+    "src/sbpp.zig",
 };
 
 const CollectedFile = struct {
@@ -498,7 +501,7 @@ fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, f
         if (token_tags[tok] == .builtin and std.mem.eql(u8, tree.tokenSlice(@intCast(tok)), "@cImport")) {
             const loc = tree.tokenLocation(0, @intCast(tok));
             std.log.err(
-                "audit-boundaries: pure module {s}:{d} uses forbidden '@cImport' (keep OS/C primitives sealed in src/env.zig or src/diff.zig)",
+                "audit-boundaries: pure module {s}:{d} uses forbidden '@cImport' (keep OS/C primitives sealed in src/sim_io.zig or src/sbpp.zig)",
                 .{ file.display_path, loc.line + 1 },
             );
             return error.BoundaryViolation;
@@ -540,7 +543,7 @@ fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, f
             if (containsString(&forbidden_std_members, member)) {
                 const loc = tree.tokenLocation(0, @intCast(tok));
                 std.log.err(
-                    "audit-boundaries: pure module {s}:{d} references forbidden OS/C primitive '@import(\"std\").{s}' (keep sealed in src/env.zig or src/diff.zig)",
+                    "audit-boundaries: pure module {s}:{d} references forbidden OS/C primitive '@import(\"std\").{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
                     .{ file.display_path, loc.line + 1, member },
                 );
                 return error.BoundaryViolation;
@@ -554,7 +557,7 @@ fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, f
                 if (containsString(&forbidden_io_members, io_member)) {
                     const loc = tree.tokenLocation(0, @intCast(tok));
                     std.log.err(
-                        "audit-boundaries: pure module {s}:{d} references forbidden OS/clock I/O primitive '@import(\"std\").Io.{s}' (keep sealed in src/env.zig or src/diff.zig)",
+                        "audit-boundaries: pure module {s}:{d} references forbidden OS/clock I/O primitive '@import(\"std\").Io.{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
                         .{ file.display_path, loc.line + 1, io_member },
                     );
                     return error.BoundaryViolation;
@@ -581,7 +584,7 @@ fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, f
                 if (containsString(&forbidden_std_members, member)) {
                     const loc = tree.tokenLocation(0, @intCast(tok));
                     std.log.err(
-                        "audit-boundaries: pure module {s}:{d} references forbidden OS/C primitive '{s}.{s}' (keep sealed in src/env.zig or src/diff.zig)",
+                        "audit-boundaries: pure module {s}:{d} references forbidden OS/C primitive '{s}.{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
                         .{ file.display_path, loc.line + 1, base, member },
                     );
                     return error.BoundaryViolation;
@@ -595,7 +598,7 @@ fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, f
                     if (containsString(&forbidden_io_members, io_member)) {
                         const loc = tree.tokenLocation(0, @intCast(tok));
                         std.log.err(
-                            "audit-boundaries: pure module {s}:{d} references forbidden OS/clock I/O primitive '{s}.Io.{s}' (keep sealed in src/env.zig or src/diff.zig)",
+                            "audit-boundaries: pure module {s}:{d} references forbidden OS/clock I/O primitive '{s}.Io.{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
                             .{ file.display_path, loc.line + 1, base, io_member },
                         );
                         return error.BoundaryViolation;
@@ -606,7 +609,7 @@ fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, f
                 if (containsString(&forbidden_io_members, member)) {
                     const loc = tree.tokenLocation(0, @intCast(tok));
                     std.log.err(
-                        "audit-boundaries: pure module {s}:{d} references forbidden OS/clock I/O primitive '{s}.{s}' (keep sealed in src/env.zig or src/diff.zig)",
+                        "audit-boundaries: pure module {s}:{d} references forbidden OS/clock I/O primitive '{s}.{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
                         .{ file.display_path, loc.line + 1, base, member },
                     );
                     return error.BoundaryViolation;
