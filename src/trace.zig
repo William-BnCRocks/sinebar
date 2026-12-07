@@ -668,6 +668,63 @@ pub fn decodeHeader(comptime Action: type, bytes: []const u8) TraceError!TraceHe
     };
 }
 
+/// Zero-allocation streaming iterator over records in a binary `SBTR` buffer.
+pub fn TraceIterator(comptime Action: type) type {
+    comptime validateActionType(Action);
+    return struct {
+        header: TraceHeader,
+        bytes: []const u8,
+        offset: usize,
+        next_index: u32 = 0,
+
+        pub fn init(bytes: []const u8) TraceError!@This() {
+            const hdr = try decodeHeader(Action, bytes);
+            return .{
+                .header = hdr,
+                .bytes = bytes,
+                .offset = header_byte_len,
+                .next_index = 0,
+            };
+        }
+
+        pub fn currentByteOffset(self: @This()) usize {
+            return self.offset;
+        }
+
+        pub fn remaining(self: @This()) u32 {
+            return self.header.step_count - self.next_index;
+        }
+
+        pub fn next(self: *@This()) TraceError!?TraceStep(Action) {
+            if (self.next_index >= self.header.step_count) {
+                if (self.offset != self.bytes.len) return error.TrailingTraceBytes;
+                return null;
+            }
+            if (self.bytes.len - self.offset < 4) return error.TruncatedTrace;
+            const rec_len = std.mem.readInt(u32, self.bytes[self.offset..][0..4], .little);
+            const payload_offset = self.offset + 4;
+
+            if (rec_len < fault_plan_byte_len) return error.CorruptTraceRecord;
+            if (self.bytes.len - payload_offset < rec_len) return error.TruncatedTrace;
+
+            const rec_bytes = self.bytes[payload_offset..][0..rec_len];
+            const plan_bytes = rec_bytes[0..fault_plan_byte_len].*;
+            if (!isValidStepFaultPlanBytes(plan_bytes)) return error.CorruptTraceRecord;
+            const plan = env.StepFaultPlan.fromBytes(plan_bytes);
+            var action_cursor: usize = fault_plan_byte_len;
+            const action = try decodeValueStrict(Action, rec_bytes, &action_cursor);
+            if (action_cursor != rec_len) return error.CorruptTraceRecord;
+
+            self.offset = payload_offset + rec_len;
+            self.next_index += 1;
+            return .{
+                .fault_plan = plan,
+                .action = action,
+            };
+        }
+    };
+}
+
 /// Decodes a binary `SBTR` trace into caller-supplied storage `out_steps` without heap allocation.
 /// Fails loudly with `error.ActionSchemaMismatch` if the trace was recorded against a different `Action` schema.
 pub fn decodeTraceInto(
@@ -675,37 +732,14 @@ pub fn decodeTraceInto(
     bytes: []const u8,
     out_steps: []TraceStep(Action),
 ) TraceError![]TraceStep(Action) {
-    const hdr = try decodeHeader(Action, bytes);
-    if (hdr.step_count > out_steps.len) return error.BufferTooSmall;
+    var iter = try TraceIterator(Action).init(bytes);
+    if (iter.header.step_count > out_steps.len) return error.BufferTooSmall;
 
-    var offset: usize = header_byte_len;
     var i: usize = 0;
-    while (i < hdr.step_count) : (i += 1) {
-        if (bytes.len - offset < 4) return error.TruncatedTrace;
-        const rec_len = std.mem.readInt(u32, bytes[offset..][0..4], .little);
-        offset += 4;
-
-        if (rec_len < fault_plan_byte_len) return error.CorruptTraceRecord;
-        if (bytes.len - offset < rec_len) return error.TruncatedTrace;
-
-        const rec_bytes = bytes[offset..][0..rec_len];
-        offset += rec_len;
-
-        const plan_bytes = rec_bytes[0..fault_plan_byte_len].*;
-        if (!isValidStepFaultPlanBytes(plan_bytes)) return error.CorruptTraceRecord;
-        const plan = env.StepFaultPlan.fromBytes(plan_bytes);
-        var action_cursor: usize = fault_plan_byte_len;
-        const action = try decodeValueStrict(Action, rec_bytes, &action_cursor);
-        if (action_cursor != rec_len) return error.CorruptTraceRecord;
-
-        out_steps[i] = .{
-            .fault_plan = plan,
-            .action = action,
-        };
+    while (try iter.next()) |step| : (i += 1) {
+        out_steps[i] = step;
     }
-
-    if (offset != bytes.len) return error.TrailingTraceBytes;
-    return out_steps[0..hdr.step_count];
+    return out_steps[0..i];
 }
 
 /// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`.
@@ -1588,4 +1622,30 @@ test "decodeFuzzBytes honors fuzz_bounds on structs, unions, signed ints, option
             .nop => {},
         }
     }
+}
+
+test "TraceIterator streams SBTR steps with zero allocation and preserves failing offsets" {
+    const Action = enum(u8) { alpha, beta };
+    const steps = [_]TraceStep(Action){
+        TraceStep(Action).init(.alpha),
+        TraceStep(Action).withFault(.beta, env.StepFaultPlan.withClock(42, -7)),
+    };
+    var buf: [256]u8 = undefined;
+    const encoded = try encodeTraceInto(Action, &steps, &buf);
+
+    var iter = try TraceIterator(Action).init(encoded);
+    try std.testing.expectEqual(@as(u32, 2), iter.remaining());
+    try std.testing.expectEqual(header_byte_len, iter.currentByteOffset());
+
+    const s0 = (try iter.next()).?;
+    try std.testing.expectEqual(Action.alpha, s0.action);
+    try std.testing.expectEqual(@as(u32, 1), iter.remaining());
+
+    const s1 = (try iter.next()).?;
+    try std.testing.expectEqual(Action.beta, s1.action);
+    try std.testing.expectEqual(@as(u64, 42), s1.monoDeltaNs());
+    try std.testing.expectEqual(@as(i64, -7), s1.wallDeltaNs());
+    try std.testing.expectEqual(@as(u32, 0), iter.remaining());
+
+    try std.testing.expectEqual(@as(?TraceStep(Action), null), try iter.next());
 }
