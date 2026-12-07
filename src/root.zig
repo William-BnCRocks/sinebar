@@ -22,6 +22,8 @@ pub const shadow = @import("shadow.zig");
 pub const diff = @import("diff.zig");
 /// Crash-safe `SBPP` (`sinebar-pipe/1`) out-of-process wire codec and cross-binary driver.
 pub const sbpp = @import("sbpp.zig");
+/// Zero-allocation offline `.sbtr` trace conformance checker (PObserve mode).
+pub const conformance = @import("conformance.zig");
 
 /// Per-run deterministic test environment owning the virtual clock, RNG, odometer, and failing allocator.
 pub const Env = env.Env;
@@ -95,6 +97,8 @@ pub const actionSchemaHash = trace.actionSchemaHash;
 pub const encodeTrace = trace.encodeTrace;
 /// Strictly decodes an `SBTR` binary trace, validating magic, version, and schema hash.
 pub const decodeTrace = trace.decodeTrace;
+/// Zero-allocation streaming iterator over records in a binary `SBTR` buffer.
+pub const TraceIterator = trace.TraceIterator;
 /// Infallibly decodes arbitrary fuzz bytes into a valid slice of `TraceStep(Action)`.
 pub const decodeFuzzBytes = trace.decodeFuzzBytes;
 
@@ -157,6 +161,19 @@ pub const SbppChildConfig = diff.ChildConfig;
 pub const SbppRunStatus = diff.RunStatus;
 /// Terminal comparison status of a cross-binary `SBPP` differential run.
 pub const SbppDiffStatus = diff.DiffStatus;
+
+/// Terminal outcome of an offline trace-conformance check.
+pub const ConformanceStatus = conformance.ConformanceStatus;
+/// Configuration for offline `.sbtr` / step-stream conformance checking.
+pub const ConformanceConfig = conformance.ConformanceConfig;
+/// Diagnostic result returned by offline trace-conformance checks.
+pub const ConformanceResult = conformance.ConformanceResult;
+/// Incremental, zero-allocation offline trace-conformance observer.
+pub const TraceConformanceChecker = conformance.TraceConformanceChecker;
+/// Validates an in-memory slice of `TraceStep(Action)` against `Model`.
+pub const checkSteps = conformance.checkSteps;
+/// Streams a binary `SBTR` buffer record-by-record and validates every transition against `Model`.
+pub const checkSbtrBytes = conformance.checkSbtrBytes;
 
 /// Library semantic version string.
 pub const version = "0.1.0";
@@ -223,4 +240,5 @@ test {
     _ = shadow;
     _ = diff;
     _ = sbpp;
+    _ = conformance;
 }

@@ -18,6 +18,7 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-shadow", .source_path = "src/shadow.zig" },
     .{ .step_name = "test-diff", .source_path = "src/diff.zig" },
     .{ .step_name = "test-sbpp", .source_path = "src/sbpp.zig" },
+    .{ .step_name = "test-conformance", .source_path = "src/conformance.zig" },
 };
 
 const sealed_os_modules = [_][]const u8{
