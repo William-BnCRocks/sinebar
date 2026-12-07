@@ -196,8 +196,8 @@ pub const ShrinkError = error{
     SignatureMismatch,
 };
 
-/// Upper bound on distinct alternate `FailureSignature` hashes tracked per
-/// `shrinkTrace` run without additional heap allocation.
+/// Upper bound on distinct alternate `FailureSignature` values tracked per
+/// `shrinkTrace` run for exact deduplication.
 pub const max_tracked_alternate_signatures: usize = 64;
 
 pub fn ShrinkResult(comptime Action: type) type {
@@ -353,27 +353,37 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
         rejected_other_signature: usize = 0,
         alternate_failures_seen: usize = 0,
         first_alternate_signature: ?FailureSignature = null,
+        seen_alts: [max_tracked_alternate_signatures]FailureSignature = undefined,
         seen_alt_hashes: [max_tracked_alternate_signatures]u64 = undefined,
         seen_alt_len: usize = 0,
         hit_eval_budget: bool = false,
 
+        fn deinitTrackedAlternates(self: *Self, keep_first: bool) void {
+            const start: usize = if (keep_first and self.seen_alt_len > 0) 1 else 0;
+            for (self.seen_alts[start..self.seen_alt_len]) |*alt| {
+                alt.deinitOwned(self.allocator);
+            }
+            if (!keep_first) {
+                self.first_alternate_signature = null;
+                self.seen_alt_len = 0;
+            } else if (self.seen_alt_len > 1) {
+                self.seen_alt_len = 1;
+            }
+        }
+
         fn recordAlternate(self: *Self, sig: FailureSignature) error{OutOfMemory}!void {
             self.rejected_other_signature += 1;
-            if (self.first_alternate_signature) |first_alt| {
-                if (sig.eql(first_alt)) return;
-            } else {
-                self.first_alternate_signature = try sig.dupe(self.allocator);
-                self.seen_alt_hashes[0] = sig.hash64();
-                self.seen_alt_len = 1;
-                self.alternate_failures_seen = 1;
-                return;
-            }
             const h = sig.hash64();
-            for (self.seen_alt_hashes[0..self.seen_alt_len]) |seen| {
-                if (seen == h) return;
+            for (self.seen_alt_hashes[0..self.seen_alt_len], self.seen_alts[0..self.seen_alt_len]) |seen_hash, seen_sig| {
+                if (seen_hash == h and sig.eql(seen_sig)) return;
             }
-            if (self.seen_alt_len < self.seen_alt_hashes.len) {
+            if (self.seen_alt_len < self.seen_alts.len) {
+                const owned_sig = try sig.dupe(self.allocator);
+                self.seen_alts[self.seen_alt_len] = owned_sig;
                 self.seen_alt_hashes[self.seen_alt_len] = h;
+                if (self.seen_alt_len == 0) {
+                    self.first_alternate_signature = owned_sig;
+                }
                 self.seen_alt_len += 1;
                 self.alternate_failures_seen += 1;
             }
@@ -957,7 +967,8 @@ pub fn shrinkTrace(
         .evaluations = 1,
         .hit_eval_budget = false,
     };
-    errdefer if (session.first_alternate_signature) |*alt| alt.deinitOwned(allocator);
+    errdefer session.deinitTrackedAlternates(false);
+    defer session.deinitTrackedAlternates(true);
 
     var best: std.ArrayList(Step) = .empty;
     defer best.deinit(allocator);
@@ -2464,4 +2475,77 @@ test "shrink: zero-alternate shrink leaves first_alternate_signature null in sum
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("alternate_failures_seen").?.integer);
     try std.testing.expect(parsed.value.object.get("first_alternate_signature").? == .null);
+}
+
+test "shrink: alternate-failure deduplication confirms exact equality on hash64 collisions" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { keep_a, keep_b, decoy_one, decoy_two };
+    const Step = trace.TraceStep(Action);
+
+    // Distinct invariant IDs with identical 64-bit Wyhash digests under FailureSignature.hash64().
+    const id_one = "same\xdb\x28\xb4\xa0\xd1\x7e\x03\xe7AAAAAAAA";
+    const id_two = "same\xdb\x28\xb4\xa0\xd1\x7e\x03\xe7BBBBBBBB";
+
+    const sig_one = FailureSignature{
+        .failure_kind = .invariant_violation,
+        .origin = .sut,
+        .failed_invariant_id = id_one,
+    };
+    const sig_two = FailureSignature{
+        .failure_kind = .invariant_violation,
+        .origin = .sut,
+        .failed_invariant_id = id_two,
+    };
+    try std.testing.expectEqual(sig_one.hash64(), sig_two.hash64());
+    try std.testing.expect(!sig_one.eql(sig_two));
+
+    const CollidingOracle = struct {
+        fn eval(_: void, steps: []const Step) ?FailureSignature {
+            var has_a = false;
+            var has_b = false;
+            var has_d1 = false;
+            var has_d2 = false;
+            for (steps) |s| {
+                switch (s.action) {
+                    .keep_a => has_a = true,
+                    .keep_b => has_b = true,
+                    .decoy_one => has_d1 = true,
+                    .decoy_two => has_d2 = true,
+                }
+            }
+            if (has_a and has_b) {
+                return .{
+                    .failure_kind = .invariant_violation,
+                    .origin = .sut,
+                    .failed_invariant_id = "inv_target",
+                };
+            }
+            if (has_d1 and !has_d2) return sig_one;
+            if (has_d2 and !has_d1) return sig_two;
+            return null;
+        }
+    };
+
+    const original = [_]Step{
+        Step.init(.decoy_one),
+        Step.init(.keep_a),
+        Step.init(.decoy_two),
+        Step.init(.keep_b),
+    };
+
+    var res = try shrinkTrace(Action, alloc, &original, null, .{}, {}, CollidingOracle.eval);
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 2), res.shrunk_len);
+    try std.testing.expectEqual(@as(usize, 2), res.alternate_failures_seen);
+    try std.testing.expect(res.first_alternate_signature != null);
+
+    const OomCollisionCase = struct {
+        fn run(a: std.mem.Allocator, steps: []const Step) !void {
+            var r = try shrinkTrace(Action, a, steps, null, .{}, {}, CollidingOracle.eval);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), r.alternate_failures_seen);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, OomCollisionCase.run, .{&original});
 }
