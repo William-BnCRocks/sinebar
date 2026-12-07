@@ -889,12 +889,37 @@ pub fn decodeTraceWithDiag(
     };
     const max_possible_steps = (bytes.len - header_byte_len) / (4 + fault_plan_byte_len);
     if (hdr.step_count > max_possible_steps) {
-        if (diag_out) |d| d.* = .{
-            .err = error.TruncatedTrace,
-            .record_index = null,
-            .byte_offset = header_byte_len,
-            .declared_steps = hdr.step_count,
-        };
+        if (diag_out) |d| {
+            // Walk the valid prefix allocation-free so diag_out reports the exact
+            // failing record index and byte offset without allocating for hdr.step_count.
+            var it = TraceIterator(Action).init(bytes) catch |err| {
+                d.* = .{
+                    .err = err,
+                    .record_index = null,
+                    .byte_offset = 0,
+                    .declared_steps = null,
+                };
+                return err;
+            };
+            while (true) {
+                const maybe_step = it.next() catch |err| {
+                    d.* = .{
+                        .err = err,
+                        .record_index = it.next_index,
+                        .byte_offset = it.offset,
+                        .declared_steps = hdr.step_count,
+                    };
+                    return err;
+                };
+                if (maybe_step == null) break;
+            }
+            d.* = .{
+                .err = error.TruncatedTrace,
+                .record_index = it.next_index,
+                .byte_offset = it.offset,
+                .declared_steps = hdr.step_count,
+            };
+        }
         return error.TruncatedTrace;
     }
 
@@ -1884,4 +1909,39 @@ test "trace: decodeTraceIntoWithDiag and DecodeDiagnostic report record index, b
     const esc_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, ew.buffered(), .{});
     defer esc_parsed.deinit();
     try std.testing.expectEqualStrings("a\"b\\c\n\x01\xc3\xa9\xef\xbf\xbd", esc_parsed.value.string);
+}
+
+test "trace: decodeTraceWithDiag preflight truncation reports exact failing record index and offset" {
+    const Action = enum(u8) { a = 0, b = 1 };
+    const alloc = std.testing.allocator;
+    const steps = [_]TraceStep(Action){
+        TraceStep(Action).init(.a),
+        TraceStep(Action).init(.b),
+    };
+    const encoded = try encodeTrace(Action, alloc, &steps);
+    defer alloc.free(encoded);
+
+    // Truncate right after record 0 (record 0 is complete, record 1 is missing).
+    const trunc_offset = header_byte_len + (encoded.len - header_byte_len) / 2;
+    const truncated = encoded[0..trunc_offset];
+
+    var into_buf: [2]TraceStep(Action) = undefined;
+    var into_diag: DecodeDiagnostic = undefined;
+    try std.testing.expectError(
+        error.TruncatedTrace,
+        decodeTraceIntoWithDiag(Action, truncated, &into_buf, &into_diag),
+    );
+
+    var alloc_diag: DecodeDiagnostic = undefined;
+    try std.testing.expectError(
+        error.TruncatedTrace,
+        decodeTraceWithDiag(Action, alloc, truncated, &alloc_diag),
+    );
+
+    try std.testing.expectEqual(@as(?u32, 1), into_diag.record_index);
+    try std.testing.expectEqual(trunc_offset, into_diag.byte_offset);
+    try std.testing.expectEqual(into_diag.err, alloc_diag.err);
+    try std.testing.expectEqual(into_diag.record_index, alloc_diag.record_index);
+    try std.testing.expectEqual(into_diag.byte_offset, alloc_diag.byte_offset);
+    try std.testing.expectEqual(into_diag.declared_steps, alloc_diag.declared_steps);
 }
