@@ -1612,7 +1612,19 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
     );
     try std.testing.expect(cap_rep.incomplete);
     try std.testing.expect(!cap_rep.all_detected);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, cap_rep.fields[0].status);
     try std.testing.expectError(error.AuditIncomplete, cap_rep.expectAllDetected());
+
+    // Zero deep leaf budget runs no replays and fails closed as AuditIncomplete.
+    const zero_cap_rep = MidRunner.auditSensitivityWithConfig(
+        &.{MidRunner.Step.init(.tick)},
+        .{},
+        .{ .deep_nested = true, .max_deep_leaves_per_field = 0 },
+    );
+    try std.testing.expect(zero_cap_rep.incomplete);
+    try std.testing.expect(!zero_cap_rep.all_detected);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.not_run, zero_cap_rep.fields[0].status);
+    try std.testing.expectError(error.AuditIncomplete, zero_cap_rep.expectAllDetected());
 
     // 2. Canonical @Vector, error_set, and error_union fields are perturbed and detected.
     const VecErr = error{ Alpha, Beta };
@@ -1749,8 +1761,9 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
         pub fn init() @This() {
             return .{};
         }
-        pub fn step(_: *@This(), _: Action) void {
-            _ = InnerRunner.auditSensitivity(&.{InnerRunner.Step.init(.tick)}, .{});
+        pub fn step(_: *@This(), _: Action) error{InnerAuditFailed}!void {
+            const inner_rep = InnerRunner.auditSensitivity(&.{InnerRunner.Step.init(.tick)}, .{});
+            inner_rep.expectAllDetected() catch return error.InnerAuditFailed;
         }
         pub fn projectToModel(self: *const @This()) OuterState {
             return self.state;
@@ -1762,4 +1775,117 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
     try std.testing.expect(!outer_rep.all_detected);
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, outer_rep.fields[0].status);
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, outer_rep.fields[1].status);
+}
+
+test "ShadowRunner.auditSensitivity avoids zero-synthesizing hook-only canonicalView payloads and isolates deep tagged-union variants" {
+    const Action = enum(u8) { switch_to_b };
+
+    // 1. Hook-only canonicalView requiring len >= 1 wrapped in a null optional must NOT synthesize len=0.
+    const NonEmptyView = struct {
+        items: [4]u8 = .{ 7, 8, 9, 10 },
+        len: usize = 1,
+
+        pub fn canonicalView(self: *const @This()) []const u8 {
+            // Panics in Debug/ReleaseSafe if len == 0 or len > items.len.
+            std.debug.assert(self.len >= 1 and self.len <= self.items.len);
+            return self.items[0..self.len];
+        }
+
+        pub fn perturbForSensitivity(self: *@This(), field_index: usize) bool {
+            switch (field_index) {
+                0 => {
+                    self.items[0] ^= 1;
+                    return true;
+                },
+                1 => {
+                    self.len = if (self.len > 1) self.len - 1 else 2;
+                    return true;
+                },
+                else => return false,
+            }
+        }
+    };
+    const WrapState = struct {
+        maybe_view: ?NonEmptyView = null,
+        counter: u32 = 1,
+    };
+    const WrapModel = struct {
+        pub const State = WrapState;
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: Action) void {
+            s.counter += 1;
+        }
+    };
+    const WrapSut = struct {
+        state: WrapState = .{},
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: Action) void {
+            self.state.counter += 1;
+        }
+        pub fn projectToModel(self: *const @This()) WrapState {
+            return self.state;
+        }
+    };
+    const WrapRunner = ShadowRunner(WrapModel, WrapSut, Action);
+    const wrap_rep = WrapRunner.auditSensitivity(&.{WrapRunner.Step.init(.switch_to_b)}, .{});
+    try wrap_rep.expectAllDetected();
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.skipped_unperturbable, wrap_rep.fields[0].status);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, wrap_rep.fields[1].status);
+
+    // 2. Tagged union switching from observed variant `a` to unobserved variant `b` is caught in deep mode.
+    const Variant = union(enum) {
+        a: bool,
+        b: bool,
+    };
+    const UnionState = struct {
+        pub const sensitivity_allow_raw_perturbation = true;
+        v: Variant = .{ .a = false },
+
+        pub const View = union(enum) {
+            a: bool,
+            b_tag_only: void,
+        };
+        pub fn canonicalView(self: *const @This()) View {
+            return switch (self.v) {
+                .a => |val| .{ .a = val },
+                // Deliberately drops the `b` payload while observing the tag.
+                .b => .b_tag_only,
+            };
+        }
+    };
+    const UnionModel = struct {
+        pub const State = UnionState;
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: Action) void {
+            s.v = .{ .b = true };
+        }
+    };
+    const UnionSut = struct {
+        state: UnionState = .{},
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: Action) void {
+            self.state.v = .{ .b = true };
+        }
+        pub fn projectToModel(self: *const @This()) UnionState {
+            return self.state;
+        }
+    };
+    const UnionRunner = ShadowRunner(UnionModel, UnionSut, Action);
+    const union_rep = UnionRunner.auditSensitivityWithConfig(
+        &.{UnionRunner.Step.init(.switch_to_b)},
+        .{},
+        .{ .deep_nested = true },
+    );
+    try std.testing.expect(union_rep.baseline_passed);
+    try std.testing.expect(!union_rep.all_detected);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, union_rep.fields[0].status);
+    try std.testing.expectError(error.UnobservedProjectionField, union_rep.expectAllDetected());
 }
