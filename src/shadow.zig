@@ -42,6 +42,16 @@ pub const ShadowConfig = struct {
     /// buffer valid until the next `ShadowRunner` run on the same thread
     /// (call `FailureSignature.dupe` to retain across runs).
     id_buffer: ?[]u8 = null,
+    /// Optional caller-owned scratch buffer for formatting human-readable
+    /// expected vs. projected field value diffs into `FailureInfo.mismatch_detail`
+    /// on projection mismatches. Must be disjoint from `id_buffer` (if a
+    /// non-empty `detail_buffer` overlaps `id_buffer`, `ShadowRunner` falls
+    /// back to `default_detail_buffer` so `failed_invariant_id` is never
+    /// overwritten). Pass a zero-length slice (`&.{}`) to
+    /// disable detail formatting. When `null`, `ShadowRunner` supplies a
+    /// thread-local `default_detail_buffer_len`-byte buffer valid until the
+    /// next `ShadowRunner` run on the same thread.
+    detail_buffer: ?[]u8 = null,
 };
 
 /// Default byte capacity of the thread-local scratch buffer supplied to
@@ -49,10 +59,33 @@ pub const ShadowConfig = struct {
 /// when `ShadowConfig.id_buffer` is `null`.
 pub const default_id_buffer_len: usize = 256;
 
+/// Default byte capacity of the thread-local scratch buffer used to format
+/// `FailureInfo.mismatch_detail` when `ShadowConfig.detail_buffer` is `null`.
+pub const default_detail_buffer_len: usize = 512;
+
 threadlocal var default_id_buffer: [default_id_buffer_len]u8 = undefined;
+threadlocal var default_detail_buffer: [default_detail_buffer_len]u8 = undefined;
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const a_end = a_start + a.len;
+    const b_start = @intFromPtr(b.ptr);
+    const b_end = b_start + b.len;
+    return a_start < b_end and b_start < a_end;
+}
 
 fn resolveIdBuffer(config: ShadowConfig) []u8 {
     return config.id_buffer orelse &default_id_buffer;
+}
+
+fn resolveDetailBuffer(config: ShadowConfig, id_buf: []const u8) []u8 {
+    const chosen = config.detail_buffer orelse &default_detail_buffer;
+    if (chosen.len == 0) return chosen;
+    if (slicesOverlap(chosen, id_buf)) {
+        return &default_detail_buffer;
+    }
+    return chosen;
 }
 
 pub const FailureInfo = struct {
@@ -60,6 +93,15 @@ pub const FailureInfo = struct {
     initial_state_failure: bool = false,
     signature: FailureSignature,
     oom_injected: bool = false,
+    /// Concise human-readable diff of the first differing field's expected
+    /// (Model) vs. projected (SUT) value on projection mismatches (e.g.,
+    /// `"shots[3].tombstoned: expected=false projected=true"`).
+    ///
+    /// Backed by `ShadowConfig.detail_buffer` or a thread-local scratch buffer
+    /// valid until the next `ShadowRunner` run on the same thread. Excluded
+    /// from `FailureSignature` so signature-locked shrinking remains
+    /// independent of concrete field values and element indices.
+    mismatch_detail: []const u8 = "",
 
     /// Formats a human-readable summary of this failure for `{f}`.
     pub fn format(self: FailureInfo, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -69,6 +111,9 @@ pub const FailureInfo = struct {
             self.oom_injected,
             self.signature,
         });
+        if (self.mismatch_detail.len > 0) {
+            try writer.print(" detail=({s})", .{self.mismatch_detail});
+        }
     }
 };
 
@@ -311,6 +356,365 @@ fn projectionMismatchId(
     }
 
     return findStructMismatchPath(StateT, "", expected.*, actual.*) orelse "";
+}
+
+const DetailBuf = struct {
+    buf: []u8,
+    pos: usize = 0,
+    truncated: bool = false,
+
+    fn appendSlice(self: *DetailBuf, s: []const u8) void {
+        if (self.truncated) return;
+        const rem = self.buf.len - self.pos;
+        if (s.len <= rem) {
+            @memcpy(self.buf[self.pos .. self.pos + s.len], s);
+            self.pos += s.len;
+        } else {
+            if (rem > 0) {
+                @memcpy(self.buf[self.pos .. self.pos + rem], s[0..rem]);
+                self.pos += rem;
+            }
+            self.truncated = true;
+        }
+    }
+
+    fn print(self: *DetailBuf, comptime fmt: []const u8, args: anytype) void {
+        if (self.truncated) return;
+        var w = std.Io.Writer.fixed(self.buf[self.pos..]);
+        w.print(fmt, args) catch {
+            self.pos += w.end;
+            self.truncated = true;
+            return;
+        };
+        self.pos += w.end;
+    }
+
+    fn finish(self: *DetailBuf) []const u8 {
+        if (self.truncated and self.buf.len >= 3) {
+            const end = @min(self.pos, self.buf.len - 3);
+            @memcpy(self.buf[end .. end + 3], "...");
+            return self.buf[0 .. end + 3];
+        }
+        return self.buf[0..self.pos];
+    }
+};
+
+fn formatLeafValue(comptime T: type, out: *DetailBuf, value: T) void {
+    const info = @typeInfo(T);
+    switch (info) {
+        .@"struct", .@"enum", .@"union" => {
+            if (comptime @hasDecl(T, "canonicalView")) {
+                const view = value.canonicalView();
+                formatLeafValue(@TypeOf(view), out, view);
+                return;
+            }
+        },
+        else => {},
+    }
+
+    switch (info) {
+        .void => out.appendSlice("void"),
+        .bool => out.appendSlice(if (value) "true" else "false"),
+        .int => out.print("{d}", .{value}),
+        .float => |fl| {
+            if (std.math.isNan(value)) {
+                const Bits = @Int(.unsigned, fl.bits);
+                out.print("nan(0x{x})", .{@as(Bits, @bitCast(value))});
+            } else if (value == 0 and std.math.signbit(value)) {
+                out.appendSlice("-0.0");
+            } else if (fl.bits > 64) {
+                out.print("{e}", .{value});
+            } else {
+                out.print("{d}", .{value});
+            }
+        },
+        .@"enum" => {
+            if (std.enums.tagName(T, value)) |name| {
+                out.print(".{s}", .{name});
+            } else {
+                out.print("{d}", .{@backingInt(value)});
+            }
+        },
+        .error_set => out.print("error.{s}", .{@errorName(value)}),
+        .optional => |opt| {
+            if (value) |v| {
+                if (@typeInfo(opt.child) == .optional) {
+                    out.appendSlice("some(");
+                    formatLeafValue(opt.child, out, v);
+                    out.appendSlice(")");
+                } else {
+                    formatLeafValue(opt.child, out, v);
+                }
+            } else {
+                out.appendSlice("null");
+            }
+        },
+        .error_union => |eu| {
+            if (value) |v| {
+                formatLeafValue(eu.payload, out, v);
+            } else |err| {
+                out.print("error.{s}", .{@errorName(err)});
+            }
+        },
+        .@"struct" => |st| {
+            out.appendSlice(".{");
+            inline for (st.field_names, st.field_types, 0..) |field_name, FieldT, i| {
+                if (i > 0) out.appendSlice(",");
+                out.appendSlice(" .");
+                out.appendSlice(field_name);
+                out.appendSlice(" = ");
+                formatLeafValue(FieldT, out, @field(value, field_name));
+            }
+            if (st.field_names.len > 0) out.appendSlice(" ");
+            out.appendSlice("}");
+        },
+        .array => |arr| {
+            const max_preview = 8;
+            out.appendSlice("{ ");
+            const limit = @min(arr.len, max_preview);
+            for (0..limit) |i| {
+                if (i > 0) out.appendSlice(", ");
+                formatLeafValue(arr.child, out, value[i]);
+            }
+            if (arr.len > max_preview) out.appendSlice(", ...");
+            out.appendSlice(" }");
+        },
+        .pointer => |ptr| {
+            if (ptr.size == .slice) {
+                const max_preview = 8;
+                out.appendSlice("{ ");
+                const limit = @min(value.len, max_preview);
+                for (0..limit) |i| {
+                    if (i > 0) out.appendSlice(", ");
+                    formatLeafValue(ptr.child, out, value[i]);
+                }
+                if (value.len > max_preview) out.appendSlice(", ...");
+                out.appendSlice(" }");
+            } else {
+                out.appendSlice("<ptr>");
+            }
+        },
+        .vector => |vec| {
+            const max_preview = 8;
+            out.appendSlice("{ ");
+            const limit = @min(vec.len, max_preview);
+            for (0..limit) |i| {
+                if (i > 0) out.appendSlice(", ");
+                formatLeafValue(vec.child, out, value[i]);
+            }
+            if (vec.len > max_preview) out.appendSlice(", ...");
+            out.appendSlice(" }");
+        },
+        .@"union" => |un| {
+            if (un.tag_type != null) {
+                switch (value) {
+                    inline else => |payload, tag| {
+                        if (@TypeOf(payload) == void) {
+                            out.print(".{s}", .{@tagName(tag)});
+                        } else {
+                            out.print(".{{ .{s} = ", .{@tagName(tag)});
+                            formatLeafValue(@TypeOf(payload), out, payload);
+                            out.appendSlice(" }");
+                        }
+                    },
+                }
+            } else {
+                out.appendSlice("<union>");
+            }
+        },
+        else => out.appendSlice("<value>"),
+    }
+}
+
+fn emitLeafDiff(comptime T: type, out: *DetailBuf, path: []const u8, expected: T, actual: T) void {
+    if (path.len > 0) {
+        out.appendSlice(path);
+        out.appendSlice(": ");
+    }
+    out.appendSlice("expected=");
+    formatLeafValue(T, out, expected);
+    out.appendSlice(" projected=");
+    formatLeafValue(T, out, actual);
+}
+
+fn appendFieldPath(buf: *[128]u8, prefix: []const u8, field_name: []const u8) []const u8 {
+    var d: DetailBuf = .{ .buf = buf };
+    if (prefix.len > 0) {
+        d.appendSlice(prefix);
+        d.appendSlice(".");
+    }
+    d.appendSlice(field_name);
+    return d.finish();
+}
+
+fn appendIndexPath(buf: *[128]u8, prefix: []const u8, index: usize) []const u8 {
+    var d: DetailBuf = .{ .buf = buf };
+    d.appendSlice(prefix);
+    d.print("[{d}]", .{index});
+    return d.finish();
+}
+
+fn findAndFormatMismatchDetail(
+    comptime T: type,
+    out: *DetailBuf,
+    path: []const u8,
+    expected: T,
+    actual: T,
+) bool {
+    const info = @typeInfo(T);
+    switch (info) {
+        .@"struct", .@"enum", .@"union" => {
+            if (comptime @hasDecl(T, "canonicalView")) {
+                const exp_view = expected.canonicalView();
+                const act_view = actual.canonicalView();
+                return findAndFormatMismatchDetail(@TypeOf(exp_view), out, path, exp_view, act_view);
+            }
+        },
+        else => {},
+    }
+
+    switch (info) {
+        .@"struct" => |st| {
+            inline for (st.field_names, st.field_types) |field_name, FieldT| {
+                var next_path_buf: [128]u8 = undefined;
+                const next_path = appendFieldPath(&next_path_buf, path, field_name);
+                if (findAndFormatMismatchDetail(
+                    FieldT,
+                    out,
+                    next_path,
+                    @field(expected, field_name),
+                    @field(actual, field_name),
+                )) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        .array => |arr| {
+            if (arr.child == u8) {
+                if (std.mem.indexOfDiff(u8, &expected, &actual)) |idx| {
+                    var next_path_buf: [128]u8 = undefined;
+                    const next_path = appendIndexPath(&next_path_buf, path, idx);
+                    emitLeafDiff(u8, out, next_path, expected[idx], actual[idx]);
+                    return true;
+                }
+                return false;
+            }
+            for (expected, actual, 0..) |exp_elem, act_elem, idx| {
+                var next_path_buf: [128]u8 = undefined;
+                const next_path = appendIndexPath(&next_path_buf, path, idx);
+                if (findAndFormatMismatchDetail(arr.child, out, next_path, exp_elem, act_elem)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        .pointer => |ptr| {
+            if (ptr.size == .slice) {
+                if (expected.len != actual.len) {
+                    var next_path_buf: [128]u8 = undefined;
+                    const next_path = appendFieldPath(&next_path_buf, path, "len");
+                    emitLeafDiff(usize, out, next_path, expected.len, actual.len);
+                    return true;
+                }
+                if (ptr.child == u8) {
+                    if (std.mem.indexOfDiff(u8, expected, actual)) |idx| {
+                        var next_path_buf: [128]u8 = undefined;
+                        const next_path = appendIndexPath(&next_path_buf, path, idx);
+                        emitLeafDiff(u8, out, next_path, expected[idx], actual[idx]);
+                        return true;
+                    }
+                    return false;
+                }
+                for (expected, actual, 0..) |exp_elem, act_elem, idx| {
+                    var next_path_buf: [128]u8 = undefined;
+                    const next_path = appendIndexPath(&next_path_buf, path, idx);
+                    if (findAndFormatMismatchDetail(ptr.child, out, next_path, exp_elem, act_elem)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        },
+        .vector => |vec| {
+            for (0..vec.len) |idx| {
+                var next_path_buf: [128]u8 = undefined;
+                const next_path = appendIndexPath(&next_path_buf, path, idx);
+                if (findAndFormatMismatchDetail(vec.child, out, next_path, expected[idx], actual[idx])) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        .error_union => |eu| {
+            if (expected) |exp_val| {
+                if (actual) |act_val| {
+                    return findAndFormatMismatchDetail(eu.payload, out, path, exp_val, act_val);
+                } else |_| {
+                    emitLeafDiff(T, out, path, expected, actual);
+                    return true;
+                }
+            } else |exp_err| {
+                if (actual) |_| {
+                    emitLeafDiff(T, out, path, expected, actual);
+                    return true;
+                } else |act_err| {
+                    if (exp_err == act_err) return false;
+                    emitLeafDiff(T, out, path, expected, actual);
+                    return true;
+                }
+            }
+        },
+        .optional => |opt| {
+            if (expected == null and actual == null) return false;
+            if (expected != null and actual != null) {
+                return findAndFormatMismatchDetail(opt.child, out, path, expected.?, actual.?);
+            }
+            emitLeafDiff(T, out, path, expected, actual);
+            return true;
+        },
+        .@"union" => |un| {
+            if (un.tag_type) |TagT| {
+                const exp_tag: TagT = expected;
+                const act_tag: TagT = actual;
+                if (exp_tag == act_tag) {
+                    switch (expected) {
+                        inline else => |exp_payload, tag| {
+                            const field_name = @tagName(tag);
+                            const act_payload = @field(actual, field_name);
+                            var next_path_buf: [128]u8 = undefined;
+                            const next_path = appendFieldPath(&next_path_buf, path, field_name);
+                            return findAndFormatMismatchDetail(@TypeOf(exp_payload), out, next_path, exp_payload, act_payload);
+                        },
+                    }
+                }
+                emitLeafDiff(T, out, path, expected, actual);
+                return true;
+            }
+            if (hash.canonicalEql(expected, actual)) return false;
+            emitLeafDiff(T, out, path, expected, actual);
+            return true;
+        },
+        else => {
+            if (hash.canonicalEql(expected, actual)) return false;
+            emitLeafDiff(T, out, path, expected, actual);
+            return true;
+        },
+    }
+}
+
+fn formatProjectionMismatchDetail(
+    comptime StateT: type,
+    expected: *const StateT,
+    actual: *const StateT,
+    detail_buf: []u8,
+) []const u8 {
+    if (detail_buf.len == 0) return "";
+    var out: DetailBuf = .{ .buf = detail_buf };
+    if (!findAndFormatMismatchDetail(StateT, &out, "", expected.*, actual.*)) {
+        emitLeafDiff(StateT, &out, "", expected.*, actual.*);
+    }
+    return out.finish();
 }
 
 fn resolveModelAllocator(config: ShadowConfig) std.mem.Allocator {
@@ -763,6 +1167,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             if (config.check_initial_state) {
                 const init_proj = sut.projectToModel();
                 const id_buf = resolveIdBuffer(config);
+                const detail_buf = resolveDetailBuffer(config, id_buf);
                 if (!hash.canonicalEql(init_proj, model.*)) {
                     return .{
                         .passed = false,
@@ -778,6 +1183,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .oom_injected = false,
                                 .failed_invariant_id = projectionMismatchId(Model, StateT, model, &init_proj, id_buf),
                             },
+                            .mismatch_detail = formatProjectionMismatchDetail(StateT, model, &init_proj, detail_buf),
                         },
                     };
                 }
@@ -831,6 +1237,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             oom_injections: *usize,
             expected_rejections: *usize,
             id_buf: []u8,
+            detail_buf: []u8,
         ) ?RunSummary {
             const pre_live_bytes = env_inst.alloc.liveBytes();
             env_inst.beginStep(step.fault_plan);
@@ -914,6 +1321,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                 .failed_invariant_id = projectionMismatchId(Model, StateT, model, &projected, id_buf),
                                 .error_code = "OutOfMemory",
                             },
+                            .mismatch_detail = formatProjectionMismatchDetail(StateT, model, &projected, detail_buf),
                         },
                     };
                 }
@@ -1046,6 +1454,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             .oom_injected = odo.oom_injected,
                             .failed_invariant_id = projectionMismatchId(Model, StateT, model, &projected, id_buf),
                         },
+                        .mismatch_detail = formatProjectionMismatchDetail(StateT, model, &projected, detail_buf),
                     },
                 };
             }
@@ -1195,6 +1604,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             var oom_injections: usize = 0;
             var expected_rejections: usize = 0;
 
+            const id_buf = resolveIdBuffer(config);
+            const detail_buf = resolveDetailBuffer(config, id_buf);
             for (steps, 0..) |step, idx| {
                 if (executeStep(
                     &env_inst,
@@ -1204,7 +1615,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     idx,
                     &oom_injections,
                     &expected_rejections,
-                    resolveIdBuffer(config),
+                    id_buf,
+                    detail_buf,
                 )) |fail_summary| {
                     return fail_summary;
                 }
@@ -1222,7 +1634,9 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
         /// Oracle adapter suitable for passing directly to `shrink.shrinkTrace`.
         pub fn shrinkOracle(config: ShadowConfig, steps: []const Step) ?FailureSignature {
-            return runTrace(steps, config).signature();
+            var oracle_cfg = config;
+            oracle_cfg.detail_buffer = &.{};
+            return runTrace(steps, oracle_cfg).signature();
         }
 
         /// Convenience wrapper that shrinks a failing trace while locking onto
@@ -1369,6 +1783,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             var oom_injections: usize = 0;
             var expected_rejections: usize = 0;
 
+            const id_buf = resolveIdBuffer(config);
+            const detail_buf = resolveDetailBuffer(config, id_buf);
             for (0..step_count) |idx| {
                 const step = nextStep(gen_ctx, &prng, &model, idx);
                 generated[idx] = step;
@@ -1380,7 +1796,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     idx,
                     &oom_injections,
                     &expected_rejections,
-                    resolveIdBuffer(config),
+                    id_buf,
+                    detail_buf,
                 )) |fail_summary| {
                     deinitSutEarly(&env_inst, &sut, &sut_deinited);
                     deinitModel(Model, StateT, &model, model_alloc, model_used_alloc);
@@ -1438,6 +1855,9 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         summary.steps_executed,
                     },
                 );
+                if (f.mismatch_detail.len > 0) {
+                    try list.print(allocator, "  mismatch: {s}\n", .{f.mismatch_detail});
+                }
             } else {
                 try list.print(
                     allocator,
@@ -1504,8 +1924,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 const failing_prefix = steps[0..prefix_len];
                 // Pre-format the failure report before invoking `ctx.on_failure`
                 // so a re-entrant `runTrace`/`shrinkFailure` inside the callback
-                // cannot overwrite a shared `default_id_buffer` or
-                // `ctx.config.id_buffer` before logging.
+                // cannot overwrite a shared `default_id_buffer` / `default_detail_buffer`
+                // or `ctx.config.id_buffer` / `ctx.config.detail_buffer` before logging.
                 const preformatted_report: ?[]u8 = if (ctx.log_failures)
                     formatFailureAlloc(ctx.allocator, summary, failing_prefix) catch null
                 else
@@ -3562,4 +3982,378 @@ test "fuzzTestOne and shrinkFailure handle re-entrant runTrace sharing default_i
     try std.testing.expect(capture.shrunk_id != null);
     try std.testing.expect(std.mem.startsWith(u8, capture.shrunk_id.?, "reent:"));
     try std.testing.expectEqualStrings("reent:77!=79", capture.overwrite_id.?);
+}
+
+test "ShadowRunner populates mismatch_detail with expected and projected field values across structs, arrays, optionals, unions, canonicalView, and truncation" {
+    const Mode = enum(u8) { idle = 0, active = 1 };
+    const Payload = union(enum) {
+        none: void,
+        count: u16,
+    };
+    const Slot = struct {
+        id: u16 = 0,
+        tombstoned: bool = false,
+    };
+    const DemoState = struct {
+        mode: Mode = .idle,
+        shots: [4]Slot = @splat(.{}),
+        opt_slot: ?Slot = null,
+        payload: Payload = .none,
+    };
+    const Action = enum(u8) {
+        bad_enum,
+        bad_array_field,
+        bad_optional_presence,
+        bad_union_payload,
+        bad_union_tag,
+    };
+
+    const Model = struct {
+        pub const State = DemoState;
+        pub fn init() DemoState {
+            return .{
+                .mode = .idle,
+                .opt_slot = .{ .id = 7, .tombstoned = false },
+                .payload = .{ .count = 10 },
+            };
+        }
+        pub fn step(_: *DemoState, _: Action) void {}
+    };
+
+    const Sut = struct {
+        state: DemoState,
+        pub fn init(_: *env.Env) @This() {
+            return .{ .state = Model.init() };
+        }
+        pub fn step(self: *@This(), _: *env.Env, action: Action) void {
+            switch (action) {
+                .bad_enum => self.state.mode = .active,
+                .bad_array_field => self.state.shots[3].tombstoned = true,
+                .bad_optional_presence => self.state.opt_slot = null,
+                .bad_union_payload => self.state.payload = .{ .count = 42 },
+                .bad_union_tag => self.state.payload = .none,
+            }
+        }
+        pub fn projectToModel(self: *const @This()) DemoState {
+            return self.state;
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+
+    // 1. Enum mismatch detail + formatFailureAlloc + FailureInfo.format.
+    const r_enum = Runner.runTrace(&.{Runner.Step.init(.bad_enum)}, .{});
+    try std.testing.expect(!r_enum.passed);
+    try std.testing.expectEqualStrings("mode", r_enum.failure.?.signature.failed_invariant_id);
+    try std.testing.expectEqualStrings("mode: expected=.idle projected=.active", r_enum.failure.?.mismatch_detail);
+
+    const fmt_info = try std.fmt.allocPrint(std.testing.allocator, "{f}", .{r_enum.failure.?});
+    defer std.testing.allocator.free(fmt_info);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_info, "detail=(mode: expected=.idle projected=.active)") != null);
+
+    const report = try Runner.formatFailureAlloc(std.testing.allocator, r_enum, &.{Runner.Step.init(.bad_enum)});
+    defer std.testing.allocator.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "  mismatch: mode: expected=.idle projected=.active\n") != null);
+
+    // 2. Array element field mismatch: signature stays index-free while detail includes [3].
+    const r_arr = Runner.runTrace(&.{Runner.Step.init(.bad_array_field)}, .{});
+    try std.testing.expect(!r_arr.passed);
+    try std.testing.expectEqualStrings("shots.tombstoned", r_arr.failure.?.signature.failed_invariant_id);
+    try std.testing.expectEqualStrings("shots[3].tombstoned: expected=false projected=true", r_arr.failure.?.mismatch_detail);
+
+    // 3. Optional null vs non-null mismatch.
+    const r_opt = Runner.runTrace(&.{Runner.Step.init(.bad_optional_presence)}, .{});
+    try std.testing.expect(!r_opt.passed);
+    try std.testing.expectEqualStrings("opt_slot", r_opt.failure.?.signature.failed_invariant_id);
+    try std.testing.expect(std.mem.startsWith(u8, r_opt.failure.?.mismatch_detail, "opt_slot: expected="));
+    try std.testing.expect(std.mem.endsWith(u8, r_opt.failure.?.mismatch_detail, " projected=null"));
+
+    // 4. Tagged union same-tag payload mismatch vs tag mismatch.
+    const r_upay = Runner.runTrace(&.{Runner.Step.init(.bad_union_payload)}, .{});
+    try std.testing.expect(!r_upay.passed);
+    try std.testing.expectEqualStrings("payload.count: expected=10 projected=42", r_upay.failure.?.mismatch_detail);
+
+    const r_utag = Runner.runTrace(&.{Runner.Step.init(.bad_union_tag)}, .{});
+    try std.testing.expect(!r_utag.passed);
+    try std.testing.expect(std.mem.startsWith(u8, r_utag.failure.?.mismatch_detail, "payload: expected="));
+
+    // 5. Caller-supplied tight detail_buffer truncates cleanly with "...".
+    var tiny_buf: [20]u8 = undefined;
+    const r_trunc = Runner.runTrace(&.{Runner.Step.init(.bad_array_field)}, .{ .detail_buffer = &tiny_buf });
+    try std.testing.expect(!r_trunc.passed);
+    try std.testing.expectEqual(@as(usize, 20), r_trunc.failure.?.mismatch_detail.len);
+    try std.testing.expect(std.mem.endsWith(u8, r_trunc.failure.?.mismatch_detail, "..."));
+
+    // 6. Zero-length detail_buffer disables detail formatting safely without panicking.
+    var empty_buf: [0]u8 = .{};
+    const r_empty = Runner.runTrace(&.{Runner.Step.init(.bad_enum)}, .{ .detail_buffer = &empty_buf });
+    try std.testing.expect(!r_empty.passed);
+    try std.testing.expectEqualStrings("", r_empty.failure.?.mismatch_detail);
+}
+
+test "ShadowRunner mismatch_detail descends into canonicalView and slice length/element diffs" {
+    const Action = enum(u8) { wrong_len, wrong_elem };
+
+    const ViewState = struct {
+        items: [4]u8 = .{ 1, 2, 3, 4 },
+        len: usize = 2,
+
+        pub const View = struct {
+            data: []const u8,
+        };
+
+        pub fn canonicalView(self: *const @This()) View {
+            return .{ .data = self.items[0..self.len] };
+        }
+    };
+
+    const Model = struct {
+        pub const State = ViewState;
+        pub fn init() ViewState {
+            return .{};
+        }
+        pub fn step(_: *ViewState, _: Action) void {}
+    };
+
+    const Sut = struct {
+        state: ViewState = .{},
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, action: Action) void {
+            switch (action) {
+                .wrong_len => self.state.len = 3,
+                .wrong_elem => self.state.items[1] = 99,
+            }
+        }
+        pub fn projectToModel(self: *const @This()) ViewState {
+            return self.state;
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+
+    const r_len = Runner.runTrace(&.{Runner.Step.init(.wrong_len)}, .{});
+    try std.testing.expect(!r_len.passed);
+    try std.testing.expectEqualStrings("data.len: expected=2 projected=3", r_len.failure.?.mismatch_detail);
+
+    const r_elem = Runner.runTrace(&.{Runner.Step.init(.wrong_elem)}, .{});
+    try std.testing.expect(!r_elem.passed);
+    try std.testing.expectEqualStrings("data[1]: expected=2 projected=99", r_elem.failure.?.mismatch_detail);
+}
+
+test "ShadowRunner mismatch_detail handles print truncation without stale bytes, canonicalView error_union slices, and distinct NaN bit patterns" {
+    // 1. Sentinel-filled detail_buffer ensures print truncation never leaks stale/uninitialized bytes.
+    var sentinel_buf: [24]u8 = @splat(0xAA);
+    var dbuf: DetailBuf = .{ .buf = &sentinel_buf };
+    dbuf.appendSlice("x: ");
+    // Force a single formatted print that overflows remaining 21 bytes.
+    dbuf.print("{s}", .{"012345678901234567890123456789"});
+    const out = dbuf.finish();
+    try std.testing.expect(std.mem.endsWith(u8, out, "..."));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, out, 0xAA));
+
+    // 2. canonicalView returning an error_union over a slice (and error-vs-payload diff).
+    const ErrViewAction = enum(u8) { wrong_elem, become_err };
+    const ErrViewState = struct {
+        buf: [2]u8 = .{ 10, 20 },
+        is_err: bool = false,
+
+        pub const View = error{Bad}![]const u8;
+        pub fn canonicalView(self: *const @This()) View {
+            if (self.is_err) return error.Bad;
+            return &self.buf;
+        }
+    };
+    const ErrModel = struct {
+        pub const State = ErrViewState;
+        pub fn init() ErrViewState {
+            return .{};
+        }
+        pub fn step(_: *ErrViewState, _: ErrViewAction) void {}
+    };
+    const ErrSut = struct {
+        state: ErrViewState = .{},
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, action: ErrViewAction) void {
+            switch (action) {
+                .wrong_elem => self.state.buf[1] = 99,
+                .become_err => self.state.is_err = true,
+            }
+        }
+        pub fn projectToModel(self: *const @This()) ErrViewState {
+            return self.state;
+        }
+    };
+
+    const ErrRunner = ShadowRunner(ErrModel, ErrSut, ErrViewAction);
+    const r_ev_elem = ErrRunner.runTrace(&.{ErrRunner.Step.init(.wrong_elem)}, .{});
+    try std.testing.expect(!r_ev_elem.passed);
+    try std.testing.expectEqualStrings("[1]: expected=20 projected=99", r_ev_elem.failure.?.mismatch_detail);
+
+    const r_ev_err = ErrRunner.runTrace(&.{ErrRunner.Step.init(.become_err)}, .{});
+    try std.testing.expect(!r_ev_err.passed);
+    try std.testing.expect(std.mem.endsWith(u8, r_ev_err.failure.?.mismatch_detail, " projected=error.Bad"));
+
+    // 3. Distinct NaN bit patterns render hex bits so expected != projected is visible.
+    const NanAction = enum(u8) { flip_nan };
+    const NanState = struct {
+        val: f32 = @bitCast(@as(u32, 0x7fc0_0001)),
+    };
+    const NanModel = struct {
+        pub const State = NanState;
+        pub fn init() NanState {
+            return .{};
+        }
+        pub fn step(_: *NanState, _: NanAction) void {}
+    };
+    const NanSut = struct {
+        val: f32 = @bitCast(@as(u32, 0x7fc0_0001)),
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, _: NanAction) void {
+            self.val = @bitCast(@as(u32, 0x7fc0_0002));
+        }
+        pub fn projectToModel(self: *const @This()) NanState {
+            return .{ .val = self.val };
+        }
+    };
+
+    const NanRunner = ShadowRunner(NanModel, NanSut, NanAction);
+    const r_nan = NanRunner.runTrace(&.{NanRunner.Step.init(.flip_nan)}, .{});
+    try std.testing.expect(!r_nan.passed);
+    try std.testing.expectEqualStrings("val: expected=nan(0x7fc00001) projected=nan(0x7fc00002)", r_nan.failure.?.mismatch_detail);
+}
+
+test "ShadowRunner mismatch_detail handles non-formattable canonicalView states, overlapping scratch buffers, and wide f128 floats" {
+    // 1. State with comptime fn () void field excluded by canonicalView compiles and formats canonically.
+    const HiddenPayload = struct {
+        ready: bool = false,
+        internal_id: u32 = 332211,
+        comptime callback: fn () void = struct {
+            fn noop() void {}
+        }.noop,
+
+        pub fn canonicalView(self: @This()) bool {
+            return self.ready;
+        }
+    };
+    const CvState = struct {
+        item: ?HiddenPayload = null,
+    };
+    const CvAction = enum(u8) { drop_item };
+    const CvModel = struct {
+        pub const State = CvState;
+        pub fn init() CvState {
+            return .{ .item = .{ .ready = true, .internal_id = 332211 } };
+        }
+        pub fn step(_: *CvState, _: CvAction) void {}
+    };
+    const CvSut = struct {
+        state: CvState,
+        pub fn init(_: *env.Env) @This() {
+            return .{ .state = CvModel.init() };
+        }
+        pub fn step(self: *@This(), _: *env.Env, _: CvAction) void {
+            self.state.item = null;
+        }
+        pub fn projectToModel(self: *const @This()) CvState {
+            return self.state;
+        }
+    };
+    const CvRunner = ShadowRunner(CvModel, CvSut, CvAction);
+    const r_cv = CvRunner.runTrace(&.{CvRunner.Step.init(.drop_item)}, .{});
+    try std.testing.expect(!r_cv.passed);
+    try std.testing.expectEqualStrings("item: expected=true projected=null", r_cv.failure.?.mismatch_detail);
+
+    // 2. Overlapping id_buffer and detail_buffer never corrupt failed_invariant_id or break shrinkFailure.
+    const AliasAction = union(enum) { noop: void, diverge: u8 };
+    const AliasModel = struct {
+        pub const State = struct { count: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, action: AliasAction) void {
+            switch (action) {
+                .noop => {},
+                .diverge => |v| s.count = v,
+            }
+        }
+        pub fn mismatchId(expected: *const State, actual: *const State, buf: []u8) []const u8 {
+            return std.fmt.bufPrint(buf, "channel:{d}!={d}", .{ expected.count, actual.count }) catch "channel";
+        }
+    };
+    const AliasSut = struct {
+        count: u8 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, action: AliasAction) void {
+            switch (action) {
+                .noop => {},
+                .diverge => |v| self.count = v +% 1,
+            }
+        }
+        pub fn projectToModel(self: *const @This()) AliasModel.State {
+            return .{ .count = self.count };
+        }
+    };
+    const AliasRunner = ShadowRunner(AliasModel, AliasSut, AliasAction);
+    var shared_buf: [128]u8 = undefined;
+    const alias_cfg: ShadowConfig = .{
+        .id_buffer = &shared_buf,
+        .detail_buffer = &shared_buf,
+    };
+    const alias_steps = [_]AliasRunner.Step{
+        AliasRunner.Step.init(.noop),
+        AliasRunner.Step.init(.{ .diverge = 4 }),
+        AliasRunner.Step.init(.noop),
+    };
+    const r_alias = AliasRunner.runTrace(&alias_steps, alias_cfg);
+    try std.testing.expect(!r_alias.passed);
+    try std.testing.expectEqualStrings("channel:4!=5", r_alias.failure.?.signature.failed_invariant_id);
+    try std.testing.expectEqualStrings("count: expected=4 projected=5", r_alias.failure.?.mismatch_detail);
+
+    var shrunk_alias = try AliasRunner.shrinkFailure(
+        std.testing.allocator,
+        &alias_steps,
+        r_alias.signature(),
+        alias_cfg,
+        .{ .max_evals = 256, .shrink_payloads = false },
+    );
+    defer shrunk_alias.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), shrunk_alias.steps.len);
+    try std.testing.expectEqualStrings("channel:4!=5", shrunk_alias.signature.failed_invariant_id);
+
+    // 3. Distinct large-exponent f128 values format distinctly via scientific notation.
+    const F128Action = enum(u8) { diverge };
+    const F128State = struct { n: f128 = 1e1000 };
+    const F128Model = struct {
+        pub const State = F128State;
+        pub fn init() F128State {
+            return .{};
+        }
+        pub fn step(_: *F128State, _: F128Action) void {}
+    };
+    const F128Sut = struct {
+        n: f128 = 1e1000,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, _: F128Action) void {
+            self.n = 2e1000;
+        }
+        pub fn projectToModel(self: *const @This()) F128State {
+            return .{ .n = self.n };
+        }
+    };
+    const F128Runner = ShadowRunner(F128Model, F128Sut, F128Action);
+    const r_f128 = F128Runner.runTrace(&.{F128Runner.Step.init(.diverge)}, .{});
+    try std.testing.expect(!r_f128.passed);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, r_f128.failure.?.mismatch_detail, "(float)"));
+    try std.testing.expect(std.mem.indexOf(u8, r_f128.failure.?.mismatch_detail, "1e1000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_f128.failure.?.mismatch_detail, "2e1000") != null);
 }
