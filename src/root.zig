@@ -95,6 +95,12 @@ pub const TraceStep = trace.TraceStep;
 pub const actionSchemaHash = trace.actionSchemaHash;
 /// Encodes a slice of `TraceStep(Action)` into the `SBTR` binary format.
 pub const encodeTrace = trace.encodeTrace;
+/// Error set returned by non-budget `SBTR` trace encoders and streaming/fixed-buffer decoders.
+pub const TraceError = trace.TraceError;
+/// Budget-enforcement error returned when a materialized `SBTR` trace exceeds its byte limit.
+pub const DecodeBudgetError = trace.DecodeBudgetError;
+/// Error set returned by allocator-backed, budget-checked `SBTR` decoders.
+pub const TraceDecodeError = trace.TraceDecodeError;
 /// Default decoded-memory budget (64 MiB) enforced by `decodeTrace` and `decodeTraceWithDiag`.
 pub const default_max_decoded_bytes = trace.default_max_decoded_bytes;
 /// Strictly decodes an `SBTR` binary trace under `default_max_decoded_bytes`, validating magic, version, and schema hash.

@@ -27,9 +27,18 @@ pub const TraceError = error{
     TrailingTraceBytes,
     BufferTooSmall,
     TooManyTraceSteps,
-    DecodeBudgetExceeded,
     OutOfMemory,
 };
+
+/// Budget-enforcement error returned by allocator-backed `SBTR` decoders when a
+/// trace's materialized `[]TraceStep(Action)` size would exceed the configured limit.
+pub const DecodeBudgetError = error{
+    DecodeBudgetExceeded,
+};
+
+/// Error set returned by allocator-backed, budget-checked `SBTR` decoders
+/// (`decodeTrace`, `decodeTraceWithDiag`, `decodeTraceWithBudget`).
+pub const TraceDecodeError = TraceError || DecodeBudgetError;
 
 pub const TraceHeader = struct {
     format_version: u16,
@@ -778,7 +787,7 @@ pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Erro
 
 /// Structured diagnostic context populated when `SBTR` decoding fails.
 pub const DecodeDiagnostic = struct {
-    err: TraceError,
+    err: TraceDecodeError,
     /// Zero-based index of the failing record (`null` for header errors,
     /// `BufferTooSmall`, or trailing bytes after the declared record count).
     record_index: ?u32 = null,
@@ -907,7 +916,7 @@ pub fn decodeTraceWithBudget(
     bytes: []const u8,
     max_decoded_bytes: usize,
     diag_out: ?*DecodeDiagnostic,
-) TraceError![]TraceStep(Action) {
+) TraceDecodeError![]TraceStep(Action) {
     const hdr = decodeHeader(Action, bytes) catch |err| {
         if (diag_out) |d| d.* = .{
             .err = err,
@@ -988,7 +997,7 @@ pub fn decodeTraceWithDiag(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     diag_out: ?*DecodeDiagnostic,
-) TraceError![]TraceStep(Action) {
+) TraceDecodeError![]TraceStep(Action) {
     return decodeTraceWithBudget(Action, allocator, bytes, default_max_decoded_bytes, diag_out);
 }
 
@@ -1000,7 +1009,7 @@ pub fn decodeTrace(
     comptime Action: type,
     allocator: std.mem.Allocator,
     bytes: []const u8,
-) TraceError![]TraceStep(Action) {
+) TraceDecodeError![]TraceStep(Action) {
     return decodeTraceWithDiag(Action, allocator, bytes, null);
 }
 
@@ -2090,4 +2099,16 @@ test "trace: decodeTraceWithBudget enforces exact byte boundary, zero-step trace
         error.DecodeBudgetExceeded,
         checkedDecodedBytes(Action, std.math.maxInt(usize), std.math.maxInt(usize)),
     );
+}
+
+test "trace: TraceError remains narrow for non-budget APIs while budget decoders return TraceDecodeError" {
+    const Action = enum(u8) { a = 0 };
+    try std.testing.expect(@typeInfo(TraceError).error_set.error_names.?.len == 10);
+    try std.testing.expectEqual(TraceError, @typeInfo(@TypeOf(encodeTrace(Action, std.testing.allocator, &.{}))).error_union.error_set);
+    try std.testing.expectEqual(TraceError, @typeInfo(@TypeOf(decodeHeader(Action, &.{}))).error_union.error_set);
+    try std.testing.expectEqual(TraceError, @typeInfo(@TypeOf(TraceIterator(Action).init(&.{}))).error_union.error_set);
+    try std.testing.expectEqual(TraceError, @typeInfo(@TypeOf(decodeTraceInto(Action, &.{}, &.{}))).error_union.error_set);
+    try std.testing.expectEqual(TraceDecodeError, @typeInfo(@TypeOf(decodeTrace(Action, std.testing.allocator, &.{}))).error_union.error_set);
+    try std.testing.expectEqual(TraceDecodeError, @typeInfo(@TypeOf(decodeTraceWithDiag(Action, std.testing.allocator, &.{}, null))).error_union.error_set);
+    try std.testing.expectEqual(TraceDecodeError, @typeInfo(@TypeOf(decodeTraceWithBudget(Action, std.testing.allocator, &.{}, 0, null))).error_union.error_set);
 }
