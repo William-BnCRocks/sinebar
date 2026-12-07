@@ -1097,18 +1097,48 @@ test "shadow: RunSummary and SeededRunResult surface action_seed, shadow_seed, w
     try seeded.writeJson(&jw);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, jw.buffered(), .{});
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(i64, 0x1111), parsed.value.object.get("action_seed").?.integer);
-    try std.testing.expectEqual(@as(i64, 0x2222), parsed.value.object.get("shadow_seed").?.integer);
+    try std.testing.expectEqual(@as(u64, 0x1111), try std.fmt.parseInt(u64, parsed.value.object.get("action_seed").?.string, 10));
+    try std.testing.expectEqual(@as(u64, 0x2222), try std.fmt.parseInt(u64, parsed.value.object.get("shadow_seed").?.string, 10));
     try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("trace_len").?.integer);
     const sum_obj = parsed.value.object.get("summary").?.object;
     try std.testing.expect(sum_obj.get("passed").?.bool);
-    try std.testing.expectEqual(@as(i64, 0x1111), sum_obj.get("action_seed").?.integer);
-    try std.testing.expectEqual(@as(i64, 0x2222), sum_obj.get("shadow_seed").?.integer);
+    try std.testing.expectEqual(@as(u64, 0x1111), try std.fmt.parseInt(u64, sum_obj.get("action_seed").?.string, 10));
+    try std.testing.expectEqual(@as(u64, 0x2222), try std.fmt.parseInt(u64, sum_obj.get("shadow_seed").?.string, 10));
 
-    // Direct runTrace sets shadow_seed and leaves action_seed null.
-    const tr = Runner.runTrace(&.{trace.TraceStep(Action).init(.inc)}, .{ .seed = 0x5555 });
+    // Reconstructing a two-field SeededRunResult literal keeps top-level and summary JSON seeds in sync.
+    const rebuilt: shadow.SeededRunResult(Action) = .{ .summary = seeded.summary, .steps = seeded.steps };
+    var rebuilt_buf: [1024]u8 = undefined;
+    var rw = std.Io.Writer.fixed(&rebuilt_buf);
+    try rebuilt.writeJson(&rw);
+    const rebuilt_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, rw.buffered(), .{});
+    defer rebuilt_parsed.deinit();
+    try std.testing.expectEqual(@as(u64, 0x1111), try std.fmt.parseInt(u64, rebuilt_parsed.value.object.get("action_seed").?.string, 10));
+    try std.testing.expectEqual(@as(u64, 0x2222), try std.fmt.parseInt(u64, rebuilt_parsed.value.object.get("shadow_seed").?.string, 10));
+    const rebuilt_sum = rebuilt_parsed.value.object.get("summary").?.object;
+    try std.testing.expectEqualStrings(
+        rebuilt_parsed.value.object.get("action_seed").?.string,
+        rebuilt_sum.get("action_seed").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        rebuilt_parsed.value.object.get("shadow_seed").?.string,
+        rebuilt_sum.get("shadow_seed").?.string,
+    );
+
+    // Direct runTrace sets shadow_seed (including default >2^53 seed) and leaves action_seed null.
+    const default_cfg: ShadowConfig = .{};
+    const tr = Runner.runTrace(&.{trace.TraceStep(Action).init(.inc)}, default_cfg);
     try std.testing.expectEqual(@as(?u64, null), tr.action_seed);
-    try std.testing.expectEqual(@as(?u64, 0x5555), tr.shadow_seed);
+    try std.testing.expectEqual(@as(?u64, default_cfg.seed), tr.shadow_seed);
+    var tr_buf: [512]u8 = undefined;
+    var trw = std.Io.Writer.fixed(&tr_buf);
+    try tr.writeJson(&trw);
+    const tr_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, trw.buffered(), .{});
+    defer tr_parsed.deinit();
+    try std.testing.expect(tr_parsed.value.object.get("action_seed").? == .null);
+    try std.testing.expectEqual(
+        default_cfg.seed,
+        try std.fmt.parseInt(u64, tr_parsed.value.object.get("shadow_seed").?.string, 10),
+    );
 }
 
 test "shadow: FailureInfo and failing RunSummary writeSummary and writeJson handle escapes and high-bit seeds" {
@@ -1163,8 +1193,24 @@ test "shadow: FailureInfo and failing RunSummary writeSummary and writeJson hand
     try res.writeJson(&jw);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, jw.buffered(), .{});
     defer parsed.deinit();
+    try std.testing.expectEqual(
+        high_action_seed,
+        try std.fmt.parseInt(u64, parsed.value.object.get("action_seed").?.string, 10),
+    );
+    try std.testing.expectEqual(
+        high_shadow_seed,
+        try std.fmt.parseInt(u64, parsed.value.object.get("shadow_seed").?.string, 10),
+    );
     const sum_obj = parsed.value.object.get("summary").?.object;
     try std.testing.expect(!sum_obj.get("passed").?.bool);
+    try std.testing.expectEqual(
+        high_action_seed,
+        try std.fmt.parseInt(u64, sum_obj.get("action_seed").?.string, 10),
+    );
+    try std.testing.expectEqual(
+        high_shadow_seed,
+        try std.fmt.parseInt(u64, sum_obj.get("shadow_seed").?.string, 10),
+    );
     const fail_obj = sum_obj.get("failure").?.object;
     try std.testing.expect(fail_obj.get("initial_state_failure").?.bool);
     try std.testing.expect(fail_obj.get("mismatch_detail").?.string.len > 0);

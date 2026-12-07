@@ -240,7 +240,17 @@ pub const RunSummary = struct {
         return self.writeSummary(writer);
     }
 
+    fn writeJsonOptSeed(writer: *std.Io.Writer, seed: ?u64) std.Io.Writer.Error!void {
+        if (seed) |s| {
+            try writer.print("\"{d}\"", .{s});
+        } else {
+            try writer.writeAll("null");
+        }
+    }
+
     /// Writes this run summary as a compact JSON object with zero allocation.
+    /// Present `u64` seeds are emitted as quoted decimal strings to preserve
+    /// full 64-bit precision across IEEE-754 JSON parsers.
     pub fn writeJson(self: RunSummary, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print(
             "{{\"passed\":{any},\"steps_executed\":{d},\"oom_injections\":{d},\"expected_rejections\":{d},\"action_seed\":",
@@ -251,17 +261,9 @@ pub const RunSummary = struct {
                 self.expected_rejections,
             },
         );
-        if (self.action_seed) |s| {
-            try writer.print("{d}", .{s});
-        } else {
-            try writer.writeAll("null");
-        }
+        try writeJsonOptSeed(writer, self.action_seed);
         try writer.writeAll(",\"shadow_seed\":");
-        if (self.shadow_seed) |s| {
-            try writer.print("{d}", .{s});
-        } else {
-            try writer.writeAll("null");
-        }
+        try writeJsonOptSeed(writer, self.shadow_seed);
         try writer.writeAll(",\"faults\":");
         try self.faults.writeJson(writer);
         try writer.writeAll(",\"failure\":");
@@ -299,12 +301,16 @@ pub fn SeededRunResult(comptime Action: type) type {
             return self.writeSummary(writer);
         }
 
+        /// Writes this seeded run result as a compact JSON object with zero allocation.
+        /// Top-level `action_seed` and `shadow_seed` are derived from `self.summary`
+        /// and emitted as quoted decimal strings (or `null`) so both levels always
+        /// agree and preserve full 64-bit seed precision.
         pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-            try writer.print("{{\"action_seed\":{d},\"shadow_seed\":{d},\"trace_len\":{d},\"summary\":", .{
-                self.action_seed,
-                self.shadow_seed,
-                self.steps.len,
-            });
+            try writer.writeAll("{\"action_seed\":");
+            try RunSummary.writeJsonOptSeed(writer, self.summary.action_seed);
+            try writer.writeAll(",\"shadow_seed\":");
+            try RunSummary.writeJsonOptSeed(writer, self.summary.shadow_seed);
+            try writer.print(",\"trace_len\":{d},\"summary\":", .{self.steps.len});
             try self.summary.writeJson(writer);
             try writer.writeByte('}');
         }
