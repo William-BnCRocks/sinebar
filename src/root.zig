@@ -97,6 +97,12 @@ pub const actionSchemaHash = trace.actionSchemaHash;
 pub const encodeTrace = trace.encodeTrace;
 /// Strictly decodes an `SBTR` binary trace, validating magic, version, and schema hash.
 pub const decodeTrace = trace.decodeTrace;
+/// Structured diagnostic context populated when `SBTR` decoding fails.
+pub const DecodeDiagnostic = trace.DecodeDiagnostic;
+/// Decodes an `SBTR` binary trace into caller-supplied storage with optional error diagnostics.
+pub const decodeTraceIntoWithDiag = trace.decodeTraceIntoWithDiag;
+/// Allocator-backed `SBTR` binary trace decoder with optional error diagnostics.
+pub const decodeTraceWithDiag = trace.decodeTraceWithDiag;
 /// Zero-allocation streaming iterator over records in a binary `SBTR` buffer.
 pub const TraceIterator = trace.TraceIterator;
 /// Infallibly decodes arbitrary fuzz bytes into a valid slice of `TraceStep(Action)`.
@@ -104,14 +110,20 @@ pub const decodeFuzzBytes = trace.decodeFuzzBytes;
 
 /// Bounded breadth-first model checker with explicit state/depth budgets.
 pub const BfsModelChecker = bfs.BfsModelChecker;
+/// Convenience wrapper around `BfsModelChecker(Model, Model.Action)`.
+pub const BfsModelCheckerFor = bfs.BfsModelCheckerFor;
 /// Terminal outcome of a `BfsModelChecker` run (`.completed`, `.budget_exhausted`, `.safety_violation`, `.deadlock`, `.livelock`, `.rejected_step`).
 pub const BfsStatus = bfs.BfsStatus;
 /// Exploration limits for `BfsModelChecker`.
 pub const BfsConfig = bfs.BfsConfig;
+/// Fixed-capacity per-action transition coverage counters for `BfsResult`.
+pub const ActionCoverage = bfs.ActionCoverage;
 /// Result of a `BfsModelChecker` exploration including any counterexample trace.
 pub const BfsResult = bfs.BfsResult;
 /// Replays a `TraceStep` sequence against a pure reference model.
 pub const replayTrace = bfs.replayTrace;
+/// Convenience wrapper around `replayTrace(Model, Model.Action, ...)`.
+pub const replayTraceFor = bfs.replayTraceFor;
 
 /// High-level failure classification used for signature-locked shrinking.
 pub const FailureKind = shrink.FailureKind;

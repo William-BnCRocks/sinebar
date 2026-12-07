@@ -725,6 +725,141 @@ pub fn TraceIterator(comptime Action: type) type {
     };
 }
 
+/// Writes `s` as a JSON-escaped double-quoted string with zero heap allocation.
+/// Valid UTF-8 sequences are preserved; invalid UTF-8 bytes are emitted as `\ufffd`
+/// so output is always valid RFC 8259 JSON.
+pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    try writer.writeByte('"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0c => try writer.writeAll("\\f"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x00...0x07, 0x0b, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{c}),
+                else => try writer.writeByte(c),
+            }
+            i += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+                try writer.writeAll("\\ufffd");
+                i += 1;
+                continue;
+            };
+            if (i + seq_len <= s.len) {
+                if (std.unicode.utf8Decode(s[i .. i + seq_len])) |_| {
+                    try writer.writeAll(s[i .. i + seq_len]);
+                    i += seq_len;
+                    continue;
+                } else |_| {}
+            }
+            try writer.writeAll("\\ufffd");
+            i += 1;
+        }
+    }
+    try writer.writeByte('"');
+}
+
+/// Structured diagnostic context populated when `SBTR` decoding fails.
+pub const DecodeDiagnostic = struct {
+    err: TraceError,
+    /// Zero-based index of the failing record (`null` for header errors,
+    /// `BufferTooSmall`, or trailing bytes after the declared record count).
+    record_index: ?u32 = null,
+    /// Byte offset in the input buffer where the failing header or record began.
+    byte_offset: usize = 0,
+    /// Declared step count from the `SBTR` header (`null` when header decoding failed).
+    declared_steps: ?u32 = null,
+
+    pub fn writeSummary(self: DecodeDiagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("sbtr_decode_error error={s} byte_offset={d}", .{
+            @errorName(self.err),
+            self.byte_offset,
+        });
+        if (self.record_index) |idx| {
+            try writer.print(" record_index={d}", .{idx});
+        }
+        if (self.declared_steps) |n| {
+            try writer.print(" declared_steps={d}", .{n});
+        }
+    }
+
+    pub fn format(self: DecodeDiagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.writeSummary(writer);
+    }
+
+    pub fn writeJson(self: DecodeDiagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll("{\"error\":");
+        try writeJsonString(writer, @errorName(self.err));
+        try writer.writeAll(",\"record_index\":");
+        if (self.record_index) |idx| {
+            try writer.print("{d}", .{idx});
+        } else {
+            try writer.writeAll("null");
+        }
+        try writer.print(",\"byte_offset\":{d},\"declared_steps\":", .{self.byte_offset});
+        if (self.declared_steps) |n| {
+            try writer.print("{d}", .{n});
+        } else {
+            try writer.writeAll("null");
+        }
+        try writer.writeByte('}');
+    }
+};
+
+/// Decodes a binary `SBTR` trace into caller-supplied storage `out_steps` without heap allocation,
+/// optionally populating `diag_out` with the failing record index and byte offset on error.
+pub fn decodeTraceIntoWithDiag(
+    comptime Action: type,
+    bytes: []const u8,
+    out_steps: []TraceStep(Action),
+    diag_out: ?*DecodeDiagnostic,
+) TraceError![]TraceStep(Action) {
+    var iter = TraceIterator(Action).init(bytes) catch |err| {
+        if (diag_out) |d| d.* = .{
+            .err = err,
+            .record_index = null,
+            .byte_offset = 0,
+            .declared_steps = null,
+        };
+        return err;
+    };
+    if (iter.header.step_count > out_steps.len) {
+        if (diag_out) |d| d.* = .{
+            .err = error.BufferTooSmall,
+            .record_index = null,
+            .byte_offset = header_byte_len,
+            .declared_steps = iter.header.step_count,
+        };
+        return error.BufferTooSmall;
+    }
+
+    var i: usize = 0;
+    while (true) {
+        const rec_offset = iter.currentByteOffset();
+        const rec_idx = iter.next_index;
+        const maybe_step = iter.next() catch |err| {
+            if (diag_out) |d| d.* = .{
+                .err = err,
+                .record_index = if (err == error.TrailingTraceBytes) null else rec_idx,
+                .byte_offset = rec_offset,
+                .declared_steps = iter.header.step_count,
+            };
+            return err;
+        };
+        const step = maybe_step orelse break;
+        out_steps[i] = step;
+        i += 1;
+    }
+    return out_steps[0..i];
+}
+
 /// Decodes a binary `SBTR` trace into caller-supplied storage `out_steps` without heap allocation.
 /// Fails loudly with `error.ActionSchemaMismatch` if the trace was recorded against a different `Action` schema.
 pub fn decodeTraceInto(
@@ -732,14 +867,75 @@ pub fn decodeTraceInto(
     bytes: []const u8,
     out_steps: []TraceStep(Action),
 ) TraceError![]TraceStep(Action) {
-    var iter = try TraceIterator(Action).init(bytes);
-    if (iter.header.step_count > out_steps.len) return error.BufferTooSmall;
+    return decodeTraceIntoWithDiag(Action, bytes, out_steps, null);
+}
 
-    var i: usize = 0;
-    while (try iter.next()) |step| : (i += 1) {
-        out_steps[i] = step;
+/// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`,
+/// optionally populating `diag_out` with the failing record index and byte offset on error.
+pub fn decodeTraceWithDiag(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    diag_out: ?*DecodeDiagnostic,
+) TraceError![]TraceStep(Action) {
+    const hdr = decodeHeader(Action, bytes) catch |err| {
+        if (diag_out) |d| d.* = .{
+            .err = err,
+            .record_index = null,
+            .byte_offset = 0,
+            .declared_steps = null,
+        };
+        return err;
+    };
+    const max_possible_steps = (bytes.len - header_byte_len) / (4 + fault_plan_byte_len);
+    if (hdr.step_count > max_possible_steps) {
+        if (diag_out) |d| {
+            // Walk the valid prefix allocation-free so diag_out reports the exact
+            // failing record index and byte offset without allocating for hdr.step_count.
+            var it = TraceIterator(Action).init(bytes) catch |err| {
+                d.* = .{
+                    .err = err,
+                    .record_index = null,
+                    .byte_offset = 0,
+                    .declared_steps = null,
+                };
+                return err;
+            };
+            while (true) {
+                const maybe_step = it.next() catch |err| {
+                    d.* = .{
+                        .err = err,
+                        .record_index = it.next_index,
+                        .byte_offset = it.offset,
+                        .declared_steps = hdr.step_count,
+                    };
+                    return err;
+                };
+                if (maybe_step == null) break;
+            }
+            d.* = .{
+                .err = error.TruncatedTrace,
+                .record_index = it.next_index,
+                .byte_offset = it.offset,
+                .declared_steps = hdr.step_count,
+            };
+        }
+        return error.TruncatedTrace;
     }
-    return out_steps[0..i];
+
+    const steps = allocator.alloc(TraceStep(Action), hdr.step_count) catch |err| {
+        if (diag_out) |d| d.* = .{
+            .err = err,
+            .record_index = null,
+            .byte_offset = header_byte_len,
+            .declared_steps = hdr.step_count,
+        };
+        return err;
+    };
+    errdefer allocator.free(steps);
+
+    _ = try decodeTraceIntoWithDiag(Action, bytes, steps, diag_out);
+    return steps;
 }
 
 /// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`.
@@ -749,15 +945,7 @@ pub fn decodeTrace(
     allocator: std.mem.Allocator,
     bytes: []const u8,
 ) TraceError![]TraceStep(Action) {
-    const hdr = try decodeHeader(Action, bytes);
-    const max_possible_steps = (bytes.len - header_byte_len) / (4 + fault_plan_byte_len);
-    if (hdr.step_count > max_possible_steps) return error.TruncatedTrace;
-
-    const steps = try allocator.alloc(TraceStep(Action), hdr.step_count);
-    errdefer allocator.free(steps);
-
-    _ = try decodeTraceInto(Action, bytes, steps);
-    return steps;
+    return decodeTraceWithDiag(Action, allocator, bytes, null);
 }
 
 fn decodeFuzzFaultPlan(cursor: *poisons.ByteCursor) env.StepFaultPlan {
@@ -1648,4 +1836,112 @@ test "TraceIterator streams SBTR steps with zero allocation and preserves failin
     try std.testing.expectEqual(@as(u32, 0), iter.remaining());
 
     try std.testing.expectEqual(@as(?TraceStep(Action), null), try iter.next());
+}
+
+test "trace: decodeTraceIntoWithDiag and DecodeDiagnostic report record index, byte offset, and JSON" {
+    const Action = enum(u8) { alpha, beta };
+    const Step = TraceStep(Action);
+    const steps = [_]Step{ Step.init(.alpha), Step.init(.beta) };
+    var buf: [256]u8 = undefined;
+    const encoded = try encodeTraceInto(Action, &steps, &buf);
+
+    // 1. Corrupt record 1 reserved fault_plan byte
+    var corrupt: [256]u8 = undefined;
+    @memcpy(corrupt[0..encoded.len], encoded);
+    const rec1_offset: usize = header_byte_len + 4 + fault_plan_byte_len + 2;
+    corrupt[rec1_offset + 4 + 31] = 0xff;
+
+    var out: [4]Step = undefined;
+    var diag: DecodeDiagnostic = undefined;
+    try std.testing.expectError(
+        error.CorruptTraceRecord,
+        decodeTraceIntoWithDiag(Action, corrupt[0..encoded.len], &out, &diag),
+    );
+    try std.testing.expectEqual(error.CorruptTraceRecord, diag.err);
+    try std.testing.expectEqual(@as(?u32, 1), diag.record_index);
+    try std.testing.expectEqual(rec1_offset, diag.byte_offset);
+    try std.testing.expectEqual(@as(?u32, 2), diag.declared_steps);
+
+    var summary_buf: [192]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&summary_buf);
+    try diag.writeSummary(&sw);
+    try std.testing.expectEqualStrings(
+        "sbtr_decode_error error=CorruptTraceRecord byte_offset=56 record_index=1 declared_steps=2",
+        sw.buffered(),
+    );
+
+    var json_buf: [192]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try diag.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("CorruptTraceRecord", parsed.value.object.get("error").?.string);
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("record_index").?.integer);
+    try std.testing.expectEqual(@as(i64, @intCast(rec1_offset)), parsed.value.object.get("byte_offset").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("declared_steps").?.integer);
+
+    // 2. Trailing bytes via decodeTraceWithDiag
+    var trailing: [260]u8 = undefined;
+    @memcpy(trailing[0..encoded.len], encoded);
+    trailing[encoded.len] = 0x77;
+    try std.testing.expectError(
+        error.TrailingTraceBytes,
+        decodeTraceWithDiag(Action, std.testing.allocator, trailing[0 .. encoded.len + 1], &diag),
+    );
+    try std.testing.expectEqual(@as(?u32, null), diag.record_index);
+    try std.testing.expectEqual(encoded.len, diag.byte_offset);
+
+    // 3. decodeTraceWithDiag populates diag_out on OutOfMemory
+    try std.testing.expectError(
+        error.OutOfMemory,
+        decodeTraceWithDiag(Action, std.testing.failing_allocator, encoded, &diag),
+    );
+    try std.testing.expectEqual(error.OutOfMemory, diag.err);
+    try std.testing.expectEqual(@as(?u32, null), diag.record_index);
+    try std.testing.expectEqual(header_byte_len, diag.byte_offset);
+    try std.testing.expectEqual(@as(?u32, 2), diag.declared_steps);
+
+    // 4. writeJsonString escapes quotes, backslashes, control chars, and invalid UTF-8 bytes
+    var esc_buf: [96]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&esc_buf);
+    try writeJsonString(&ew, "a\"b\\c\n\x01\xc3\xa9\xff");
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\n\\u0001\xc3\xa9\\ufffd\"", ew.buffered());
+    const esc_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, ew.buffered(), .{});
+    defer esc_parsed.deinit();
+    try std.testing.expectEqualStrings("a\"b\\c\n\x01\xc3\xa9\xef\xbf\xbd", esc_parsed.value.string);
+}
+
+test "trace: decodeTraceWithDiag preflight truncation reports exact failing record index and offset" {
+    const Action = enum(u8) { a = 0, b = 1 };
+    const alloc = std.testing.allocator;
+    const steps = [_]TraceStep(Action){
+        TraceStep(Action).init(.a),
+        TraceStep(Action).init(.b),
+    };
+    const encoded = try encodeTrace(Action, alloc, &steps);
+    defer alloc.free(encoded);
+
+    // Truncate right after record 0 (record 0 is complete, record 1 is missing).
+    const trunc_offset = header_byte_len + (encoded.len - header_byte_len) / 2;
+    const truncated = encoded[0..trunc_offset];
+
+    var into_buf: [2]TraceStep(Action) = undefined;
+    var into_diag: DecodeDiagnostic = undefined;
+    try std.testing.expectError(
+        error.TruncatedTrace,
+        decodeTraceIntoWithDiag(Action, truncated, &into_buf, &into_diag),
+    );
+
+    var alloc_diag: DecodeDiagnostic = undefined;
+    try std.testing.expectError(
+        error.TruncatedTrace,
+        decodeTraceWithDiag(Action, alloc, truncated, &alloc_diag),
+    );
+
+    try std.testing.expectEqual(@as(?u32, 1), into_diag.record_index);
+    try std.testing.expectEqual(trunc_offset, into_diag.byte_offset);
+    try std.testing.expectEqual(into_diag.err, alloc_diag.err);
+    try std.testing.expectEqual(into_diag.record_index, alloc_diag.record_index);
+    try std.testing.expectEqual(into_diag.byte_offset, alloc_diag.byte_offset);
+    try std.testing.expectEqual(into_diag.declared_steps, alloc_diag.declared_steps);
 }
