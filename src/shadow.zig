@@ -117,11 +117,44 @@ pub const FailureInfo = struct {
     }
 };
 
+/// Cumulative scheduled vs. reached fault counts across a `ShadowRunner` run.
+///
+/// Counts steps whose `StepFaultPlan` armed an OOM, stream, or disk fault
+/// alongside how many of those scheduled faults were actually reached by the
+/// SUT and (when `Model.step` accepts `*env.StepFaultReader`) by the Model.
+pub const FaultCoverage = struct {
+    oom_scheduled: usize = 0,
+    oom_reached: usize = 0,
+    stream_scheduled: usize = 0,
+    sut_stream_reached: usize = 0,
+    model_stream_reached: usize = 0,
+    disk_scheduled: usize = 0,
+    sut_disk_reached: usize = 0,
+    model_disk_reached: usize = 0,
+
+    /// Formats a human-readable summary of scheduled vs. reached faults for `{f}`.
+    pub fn format(self: FaultCoverage, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("oom={d}/{d} stream=(sut={d}/{d} model={d}/{d}) disk=(sut={d}/{d} model={d}/{d})", .{
+            self.oom_reached,
+            self.oom_scheduled,
+            self.sut_stream_reached,
+            self.stream_scheduled,
+            self.model_stream_reached,
+            self.stream_scheduled,
+            self.sut_disk_reached,
+            self.disk_scheduled,
+            self.model_disk_reached,
+            self.disk_scheduled,
+        });
+    }
+};
+
 pub const RunSummary = struct {
     passed: bool,
     steps_executed: usize,
     oom_injections: usize,
     expected_rejections: usize,
+    faults: FaultCoverage = .{},
     failure: ?FailureInfo = null,
 
     pub fn signature(self: RunSummary) ?FailureSignature {
@@ -969,7 +1002,7 @@ fn callModelStep(
     comptime Action: type,
     state_ptr: *StateT,
     clock_ptr: *const env.VirtualClock,
-    faults_ptr: *env.StepFaultCursor,
+    fault_reader_ptr: *env.StepFaultReader,
     action: Action,
 ) ?[]const u8 {
     const fn_info = @typeInfo(@TypeOf(Model.step)).@"fn";
@@ -992,20 +1025,36 @@ fn callModelStep(
                 Model.step(state_ptr, clock_ptr, action);
             }
             return null;
+        } else if (MidParam == *env.StepFaultReader) {
+            if (is_err) {
+                Model.step(state_ptr, fault_reader_ptr, action) catch |err| return @errorName(err);
+            } else {
+                Model.step(state_ptr, fault_reader_ptr, action);
+            }
+            return null;
         } else if (MidParam == *env.StepFaultCursor or MidParam == *const env.StepFaultCursor) {
             if (is_err) {
-                Model.step(state_ptr, faults_ptr, action) catch |err| return @errorName(err);
+                Model.step(state_ptr, &fault_reader_ptr.cursor, action) catch |err| return @errorName(err);
             } else {
-                Model.step(state_ptr, faults_ptr, action);
+                Model.step(state_ptr, &fault_reader_ptr.cursor, action);
             }
             return null;
         }
-        @compileError("shadow: 3-arg Model.step middle parameter must be *const VirtualClock or *StepFaultCursor");
+        @compileError("shadow: 3-arg Model.step middle parameter must be *const VirtualClock, *StepFaultReader, or *StepFaultCursor");
     } else if (fn_info.param_types.len == 4) {
+        const ThirdParam = fn_info.param_types[2] orelse *env.StepFaultCursor;
+        if (ThirdParam == *env.StepFaultReader) {
+            if (is_err) {
+                Model.step(state_ptr, clock_ptr, fault_reader_ptr, action) catch |err| return @errorName(err);
+            } else {
+                Model.step(state_ptr, clock_ptr, fault_reader_ptr, action);
+            }
+            return null;
+        }
         if (is_err) {
-            Model.step(state_ptr, clock_ptr, faults_ptr, action) catch |err| return @errorName(err);
+            Model.step(state_ptr, clock_ptr, &fault_reader_ptr.cursor, action) catch |err| return @errorName(err);
         } else {
-            Model.step(state_ptr, clock_ptr, faults_ptr, action);
+            Model.step(state_ptr, clock_ptr, &fault_reader_ptr.cursor, action);
         }
         return null;
     }
@@ -1236,9 +1285,20 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             idx: usize,
             oom_injections: *usize,
             expected_rejections: *usize,
+            faults: *FaultCoverage,
             id_buf: []u8,
             detail_buf: []u8,
         ) ?RunSummary {
+            if (step.fault_plan.oomIndex() != null) {
+                faults.oom_scheduled += 1;
+            }
+            if (step.fault_plan.streamKind() != .none) {
+                faults.stream_scheduled += 1;
+            }
+            if (step.fault_plan.diskKind() != .none) {
+                faults.disk_scheduled += 1;
+            }
+
             const pre_live_bytes = env_inst.alloc.liveBytes();
             env_inst.beginStep(step.fault_plan);
             // Snapshot the planned clock after beginStep and before the SUT
@@ -1252,6 +1312,13 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             if (odo.oom_injected) {
                 oom_injections.* += 1;
+                faults.oom_reached += 1;
+            }
+            if (odo.reachedPlannedStreamFault(step.fault_plan)) {
+                faults.sut_stream_reached += 1;
+            }
+            if (odo.reachedPlannedDiskFault(step.fault_plan)) {
+                faults.sut_disk_reached += 1;
             }
 
             if (clock_mutated) {
@@ -1260,6 +1327,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .steps_executed = idx + 1,
                     .oom_injections = oom_injections.*,
                     .expected_rejections = expected_rejections.*,
+                    .faults = faults.*,
                     .failure = .{
                         .step_index = idx,
                         .oom_injected = odo.oom_injected,
@@ -1288,6 +1356,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .steps_executed = idx + 1,
                         .oom_injections = oom_injections.*,
                         .expected_rejections = expected_rejections.*,
+                        .faults = faults.*,
                         .failure = .{
                             .step_index = idx,
                             .oom_injected = true,
@@ -1311,6 +1380,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .steps_executed = idx + 1,
                         .oom_injections = oom_injections.*,
                         .expected_rejections = expected_rejections.*,
+                        .faults = faults.*,
                         .failure = .{
                             .step_index = idx,
                             .oom_injected = true,
@@ -1331,6 +1401,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .steps_executed = idx + 1,
                         .oom_injections = oom_injections.*,
                         .expected_rejections = expected_rejections.*,
+                        .faults = faults.*,
                         .failure = .{
                             .step_index = idx,
                             .oom_injected = true,
@@ -1350,6 +1421,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .steps_executed = idx + 1,
                         .oom_injections = oom_injections.*,
                         .expected_rejections = expected_rejections.*,
+                        .faults = faults.*,
                         .failure = .{
                             .step_index = idx,
                             .oom_injected = true,
@@ -1366,8 +1438,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 return null;
             }
 
-            var model_faults: env.StepFaultCursor = .{};
-            model_faults.reset(step.fault_plan);
+            var model_faults = env.StepFaultReader.init(step.fault_plan);
             const model_err = callModelStep(
                 Model,
                 StateT,
@@ -1377,6 +1448,12 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 &model_faults,
                 step.action,
             );
+            if (model_faults.reachedInitialPlannedStreamFault()) {
+                faults.model_stream_reached += 1;
+            }
+            if (model_faults.reachedInitialPlannedDiskFault()) {
+                faults.model_disk_reached += 1;
+            }
 
             if (model_err == null and sut_err != null) {
                 return .{
@@ -1384,6 +1461,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .steps_executed = idx + 1,
                     .oom_injections = oom_injections.*,
                     .expected_rejections = expected_rejections.*,
+                    .faults = faults.*,
                     .failure = .{
                         .step_index = idx,
                         .oom_injected = odo.oom_injected,
@@ -1402,6 +1480,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .steps_executed = idx + 1,
                     .oom_injections = oom_injections.*,
                     .expected_rejections = expected_rejections.*,
+                    .faults = faults.*,
                     .failure = .{
                         .step_index = idx,
                         .oom_injected = odo.oom_injected,
@@ -1422,6 +1501,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .steps_executed = idx + 1,
                         .oom_injections = oom_injections.*,
                         .expected_rejections = expected_rejections.*,
+                        .faults = faults.*,
                         .failure = .{
                             .step_index = idx,
                             .oom_injected = odo.oom_injected,
@@ -1445,6 +1525,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .steps_executed = idx + 1,
                     .oom_injections = oom_injections.*,
                     .expected_rejections = expected_rejections.*,
+                    .faults = faults.*,
                     .failure = .{
                         .step_index = idx,
                         .oom_injected = odo.oom_injected,
@@ -1465,6 +1546,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .steps_executed = idx + 1,
                     .oom_injections = oom_injections.*,
                     .expected_rejections = expected_rejections.*,
+                    .faults = faults.*,
                     .failure = .{
                         .step_index = idx,
                         .oom_injected = odo.oom_injected,
@@ -1483,6 +1565,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .steps_executed = idx + 1,
                     .oom_injections = oom_injections.*,
                     .expected_rejections = expected_rejections.*,
+                    .faults = faults.*,
                     .failure = .{
                         .step_index = idx,
                         .oom_injected = odo.oom_injected,
@@ -1506,6 +1589,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             steps_executed: usize,
             oom_injections: usize,
             expected_rejections: usize,
+            faults: FaultCoverage,
         ) RunSummary {
             env_inst.alloc.disarm();
             env_inst.alloc.clearOdometer();
@@ -1518,6 +1602,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .steps_executed = steps_executed,
                     .oom_injections = oom_injections,
                     .expected_rejections = expected_rejections,
+                    .faults = faults,
                     .failure = .{
                         .step_index = if (steps_executed > 0) steps_executed - 1 else 0,
                         .oom_injected = false,
@@ -1536,6 +1621,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 .steps_executed = steps_executed,
                 .oom_injections = oom_injections,
                 .expected_rejections = expected_rejections,
+                .faults = faults,
             };
         }
 
@@ -1603,6 +1689,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             var oom_injections: usize = 0;
             var expected_rejections: usize = 0;
+            var faults: FaultCoverage = .{};
 
             const id_buf = resolveIdBuffer(config);
             const detail_buf = resolveDetailBuffer(config, id_buf);
@@ -1615,6 +1702,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     idx,
                     &oom_injections,
                     &expected_rejections,
+                    &faults,
                     id_buf,
                     detail_buf,
                 )) |fail_summary| {
@@ -1629,6 +1717,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 steps.len,
                 oom_injections,
                 expected_rejections,
+                faults,
             );
         }
 
@@ -1782,6 +1871,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             var oom_injections: usize = 0;
             var expected_rejections: usize = 0;
+            var faults: FaultCoverage = .{};
 
             const id_buf = resolveIdBuffer(config);
             const detail_buf = resolveDetailBuffer(config, id_buf);
@@ -1796,6 +1886,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     idx,
                     &oom_injections,
                     &expected_rejections,
+                    &faults,
                     id_buf,
                     detail_buf,
                 )) |fail_summary| {
@@ -1817,6 +1908,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 step_count,
                 oom_injections,
                 expected_rejections,
+                faults,
             );
             return .{
                 .summary = summary,
@@ -4356,4 +4448,390 @@ test "ShadowRunner mismatch_detail handles non-formattable canonicalView states,
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, r_f128.failure.?.mismatch_detail, "(float)"));
     try std.testing.expect(std.mem.indexOf(u8, r_f128.failure.?.mismatch_detail, "1e1000") != null);
     try std.testing.expect(std.mem.indexOf(u8, r_f128.failure.?.mismatch_detail, "2e1000") != null);
+}
+
+test "ShadowRunner passes StepFaultReader to 3-arg and 4-arg Model.step and tracks scheduled vs reached faults for both tiers" {
+    const Action = enum(u8) {
+        toggle_gate,
+        send_stream,
+        sync_disk,
+        alloc_and_stream,
+        corrupt_now,
+    };
+
+    const GatedState = struct {
+        gate_open: bool = false,
+        stream_ok: u32 = 0,
+        stream_resets: u32 = 0,
+        disk_syncs: u32 = 0,
+        disk_errors: u32 = 0,
+        last_ts: u64 = 0,
+        oom_rollbacks: u32 = 0,
+    };
+
+    // 4-arg Model.step(*State, *const VirtualClock, *StepFaultReader, Action)
+    const Model4 = struct {
+        pub const State = GatedState;
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(
+            s: *State,
+            clock: *const env.VirtualClock,
+            faults: *env.StepFaultReader,
+            action: Action,
+        ) error{ GateClosed, StreamReset, DiskError }!void {
+            switch (action) {
+                .toggle_gate => s.gate_open = !s.gate_open,
+                .send_stream, .alloc_and_stream => {
+                    if (!s.gate_open) return error.GateClosed;
+                    s.last_ts = clock.nowMonoNs();
+                    switch (faults.nextStreamOpOn(.write)) {
+                        .allow => s.stream_ok += 1,
+                        .rst, .peer_eof, .would_block => {
+                            s.stream_resets += 1;
+                            return error.StreamReset;
+                        },
+                    }
+                },
+                .sync_disk => {
+                    switch (faults.nextDiskOp()) {
+                        .allow => s.disk_syncs += 1,
+                        .torn_write, .fsync_err, .dir_fsync_err, .crash_now => {
+                            s.disk_errors += 1;
+                            return error.DiskError;
+                        },
+                    }
+                },
+                .corrupt_now => {},
+            }
+        }
+        pub fn onOom(s: *State, _: Action) void {
+            s.oom_rollbacks += 1;
+        }
+    };
+
+    const GatedSut = struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        state: GatedState = .{},
+
+        pub fn init(allocator: std.mem.Allocator) Self {
+            return .{ .allocator = allocator };
+        }
+        pub fn step(
+            self: *Self,
+            env_inst: *env.Env,
+            action: Action,
+        ) error{ GateClosed, StreamReset, DiskError, OutOfMemory }!void {
+            switch (action) {
+                .toggle_gate => self.state.gate_open = !self.state.gate_open,
+                .send_stream => {
+                    if (!self.state.gate_open) return error.GateClosed;
+                    self.state.last_ts = env_inst.clock.nowMonoNs();
+                    switch (env_inst.nextStreamOpOn(.write)) {
+                        .allow => self.state.stream_ok += 1,
+                        .rst, .peer_eof, .would_block => {
+                            self.state.stream_resets += 1;
+                            return error.StreamReset;
+                        },
+                    }
+                },
+                .alloc_and_stream => {
+                    if (!self.state.gate_open) return error.GateClosed;
+                    const tmp = self.allocator.create(u64) catch |err| {
+                        self.state.oom_rollbacks += 1;
+                        return err;
+                    };
+                    self.allocator.destroy(tmp);
+                    self.state.last_ts = env_inst.clock.nowMonoNs();
+                    switch (env_inst.nextStreamOpOn(.write)) {
+                        .allow => self.state.stream_ok += 1,
+                        .rst, .peer_eof, .would_block => {
+                            self.state.stream_resets += 1;
+                            return error.StreamReset;
+                        },
+                    }
+                },
+                .sync_disk => {
+                    switch (env_inst.nextDiskOp()) {
+                        .allow => self.state.disk_syncs += 1,
+                        .torn_write, .fsync_err, .dir_fsync_err, .crash_now => {
+                            self.state.disk_errors += 1;
+                            return error.DiskError;
+                        },
+                    }
+                },
+                .corrupt_now => self.state.stream_ok += 99,
+            }
+        }
+        pub fn projectToModel(self: *const Self) GatedState {
+            return self.state;
+        }
+    };
+
+    const Runner4 = ShadowRunner(Model4, GatedSut, Action);
+    const steps = [_]Runner4.Step{
+        // Step 0: gate closed -> scheduled write stream fault is NOT reached on either tier.
+        Runner4.Step.withFault(.send_stream, env.StepFaultPlan.withChannelStreamFault(.write, .rst, 0, 0)),
+        // Step 1: open gate.
+        Runner4.Step.init(.toggle_gate),
+        // Step 2: gate open -> scheduled write stream fault IS reached on both tiers.
+        Runner4.Step.withFault(
+            .send_stream,
+            env.StepFaultPlan.withChannelStreamFault(.write, .rst, 0, 0).andMonoDelta(50),
+        ),
+        // Step 3: scheduled read-channel stream fault does NOT match write op -> unreached on both tiers.
+        Runner4.Step.withFault(.send_stream, env.StepFaultPlan.withChannelStreamFault(.read, .rst, 0, 0)),
+        // Step 4: scheduled disk fault IS reached on both tiers.
+        Runner4.Step.withFault(.sync_disk, env.StepFaultPlan.withDiskFault(.fsync_err, 0, 0)),
+        // Step 5: co-scheduled OOM + stream fault: OOM fires before stream op, so OOM reached=1, stream reached=0.
+        Runner4.Step.withFault(
+            .alloc_and_stream,
+            env.StepFaultPlan.withOom(0).andChannelStreamFault(.write, .rst, 0, 0),
+        ),
+        // Step 6: scheduled OOM on step that does no allocation -> oom_scheduled += 1, oom_reached unchanged.
+        Runner4.Step.withFault(.toggle_gate, env.StepFaultPlan.withOom(0)),
+    };
+
+    const res = Runner4.runTrace(&steps, .{});
+    try std.testing.expect(res.passed);
+    try std.testing.expectEqual(@as(usize, 2), res.faults.oom_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.oom_reached);
+    try std.testing.expectEqual(@as(usize, 4), res.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.model_stream_reached);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.disk_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.sut_disk_reached);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.model_disk_reached);
+
+    const fmt_cov = try std.fmt.allocPrint(std.testing.allocator, "{f}", .{res.faults});
+    defer std.testing.allocator.free(fmt_cov);
+    try std.testing.expectEqualStrings(
+        "oom=1/2 stream=(sut=1/4 model=1/4) disk=(sut=1/1 model=1/1)",
+        fmt_cov,
+    );
+
+    // Partial failure preserves FaultCoverage accumulated up through the failing step.
+    const fail_steps = [_]Runner4.Step{
+        Runner4.Step.init(.toggle_gate),
+        Runner4.Step.withFault(.send_stream, env.StepFaultPlan.withChannelStreamFault(.write, .rst, 0, 0)),
+        Runner4.Step.init(.corrupt_now),
+        Runner4.Step.withFault(.sync_disk, env.StepFaultPlan.withDiskFault(.fsync_err, 0, 0)),
+    };
+    const fail_res = Runner4.runTrace(&fail_steps, .{});
+    try std.testing.expect(!fail_res.passed);
+    try std.testing.expectEqual(@as(usize, 1), fail_res.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), fail_res.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 1), fail_res.faults.model_stream_reached);
+    try std.testing.expectEqual(@as(usize, 0), fail_res.faults.disk_scheduled);
+
+    // 3-arg Model.step(*State, *StepFaultReader, Action) and legacy *StepFaultCursor both compile and work.
+    const Model3Reader = struct {
+        pub const State = struct { resets: u32 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, faults: *env.StepFaultReader, _: u8) void {
+            if (faults.nextStreamOp() == .rst) s.resets += 1;
+        }
+    };
+    const Sut3 = struct {
+        resets: u32 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), env_inst: *env.Env, _: u8) void {
+            if (env_inst.nextStreamOp() == .rst) self.resets += 1;
+        }
+        pub fn projectToModel(self: *const @This()) Model3Reader.State {
+            return .{ .resets = self.resets };
+        }
+    };
+    const Runner3 = ShadowRunner(Model3Reader, Sut3, u8);
+    const r3 = Runner3.runTrace(&.{
+        Runner3.Step.withFault(1, env.StepFaultPlan.withStreamFault(.rst, 0, 0)),
+    }, .{});
+    try std.testing.expect(r3.passed);
+    try std.testing.expectEqual(@as(usize, 1), r3.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), r3.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 1), r3.faults.model_stream_reached);
+
+    const Model3Cursor = struct {
+        pub const State = struct { resets: u32 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, faults: *const env.StepFaultCursor, _: u8) void {
+            var local_odo: env.StepOdometer = .{};
+            if (faults.nextStreamOp(&local_odo) == .rst) s.resets += 1;
+        }
+    };
+    const Sut3Cursor = struct {
+        resets: u32 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), env_inst: *env.Env, _: u8) void {
+            if (env_inst.nextStreamOp() == .rst) self.resets += 1;
+        }
+        pub fn projectToModel(self: *const @This()) Model3Cursor.State {
+            return .{ .resets = self.resets };
+        }
+    };
+    const Runner3Cursor = ShadowRunner(Model3Cursor, Sut3Cursor, u8);
+    const r3c = Runner3Cursor.runTrace(&.{
+        Runner3Cursor.Step.withFault(1, env.StepFaultPlan.withStreamFault(.rst, 0, 0)),
+    }, .{});
+    try std.testing.expect(r3c.passed);
+    try std.testing.expectEqual(@as(usize, 1), r3c.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), r3c.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 0), r3c.faults.model_stream_reached);
+
+    // 4-arg generic `faults: anytype` preserves pre-StepFaultReader *StepFaultCursor dispatch.
+    const Model4Generic = struct {
+        pub const State = Model3Cursor.State;
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: *const env.VirtualClock, faults: anytype, _: u8) void {
+            var local_odo: env.StepOdometer = .{};
+            if (faults.nextStreamOp(&local_odo) == .rst) s.resets += 1;
+        }
+    };
+    const Runner4Generic = ShadowRunner(Model4Generic, Sut3Cursor, u8);
+    const r4g = Runner4Generic.runTrace(&.{
+        Runner4Generic.Step.withFault(1, env.StepFaultPlan.withStreamFault(.rst, 0, 0)),
+    }, .{});
+    try std.testing.expect(r4g.passed);
+    try std.testing.expectEqual(@as(usize, 1), r4g.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), r4g.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 0), r4g.faults.model_stream_reached);
+}
+
+test "shadow: 4-arg Model.step preserves cursor pointer coercions" {
+    const ModelOpt = struct {
+        pub const State = struct { resets: u32 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: *const env.VirtualClock, faults: ?*const env.StepFaultCursor, _: u8) void {
+            if (faults) |cursor| {
+                var local_odo: env.StepOdometer = .{};
+                if (cursor.nextStreamOp(&local_odo) == .rst) s.resets += 1;
+            }
+        }
+    };
+    const ModelOpaque = struct {
+        pub const State = ModelOpt.State;
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: *const env.VirtualClock, raw: *anyopaque, _: u8) void {
+            const cursor: *const env.StepFaultCursor = @ptrCast(@alignCast(raw));
+            var local_odo: env.StepOdometer = .{};
+            if (cursor.nextStreamOp(&local_odo) == .rst) s.resets += 1;
+        }
+    };
+    const Sut = struct {
+        resets: u32 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), env_inst: *env.Env, _: u8) void {
+            if (env_inst.nextStreamOp() == .rst) self.resets += 1;
+        }
+        pub fn projectToModel(self: *const @This()) ModelOpt.State {
+            return .{ .resets = self.resets };
+        }
+    };
+
+    const RunnerOpt = ShadowRunner(ModelOpt, Sut, u8);
+    const ro = RunnerOpt.runTrace(&.{
+        RunnerOpt.Step.withFault(1, env.StepFaultPlan.withStreamFault(.rst, 0, 0)),
+    }, .{});
+    try std.testing.expect(ro.passed);
+    try std.testing.expectEqual(@as(usize, 1), ro.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), ro.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 0), ro.faults.model_stream_reached);
+
+    const RunnerOpaque = ShadowRunner(ModelOpaque, Sut, u8);
+    const rp = RunnerOpaque.runTrace(&.{
+        RunnerOpaque.Step.withFault(1, env.StepFaultPlan.withStreamFault(.rst, 0, 0)),
+    }, .{});
+    try std.testing.expect(rp.passed);
+    try std.testing.expectEqual(@as(usize, 1), rp.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), rp.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 0), rp.faults.model_stream_reached);
+}
+
+test "shadow: FaultCoverage ignores in-step StepFaultReader.reset skew" {
+    const Action = enum(u8) {
+        reset_to_fault_on_clean_step,
+        hit_then_reset_to_none,
+        hit_disk_then_reset_to_none,
+    };
+    const Model = struct {
+        pub const State = struct { ops: u32 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, faults: *env.StepFaultReader, action: Action) void {
+            switch (action) {
+                .reset_to_fault_on_clean_step => {
+                    faults.reset(env.StepFaultPlan.withStreamFault(.rst, 0, 0));
+                    _ = faults.nextStreamOp();
+                    s.ops += 1;
+                },
+                .hit_then_reset_to_none => {
+                    _ = faults.nextStreamOp();
+                    faults.reset(.none);
+                    s.ops += 1;
+                },
+                .hit_disk_then_reset_to_none => {
+                    _ = faults.nextDiskOp();
+                    faults.reset(.none);
+                    s.ops += 1;
+                },
+            }
+        }
+    };
+    const Sut = struct {
+        ops: u32 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), env_inst: *env.Env, action: Action) void {
+            switch (action) {
+                .reset_to_fault_on_clean_step => {
+                    self.ops += 1;
+                },
+                .hit_then_reset_to_none => {
+                    _ = env_inst.nextStreamOp();
+                    self.ops += 1;
+                },
+                .hit_disk_then_reset_to_none => {
+                    _ = env_inst.nextDiskOp();
+                    self.ops += 1;
+                },
+            }
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .ops = self.ops };
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+    const res = Runner.runTrace(&.{
+        Runner.Step.init(.reset_to_fault_on_clean_step),
+        Runner.Step.withFault(.hit_then_reset_to_none, env.StepFaultPlan.withStreamFault(.rst, 0, 0)),
+        Runner.Step.withFault(.hit_disk_then_reset_to_none, env.StepFaultPlan.withDiskFault(.fsync_err, 0, 0)),
+    }, .{});
+    try std.testing.expect(res.passed);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.model_stream_reached);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.disk_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.sut_disk_reached);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.model_disk_reached);
 }

@@ -27,6 +27,8 @@ pub const VirtualClock = env.VirtualClock;
 pub const StepFaultPlan = env.StepFaultPlan;
 /// Per-step cursor evaluating armed stream and disk faults against `StepOdometer`.
 pub const StepFaultCursor = env.StepFaultCursor;
+/// Per-step fault reader pairing a `StepFaultCursor` with its own `StepOdometer` for pure models.
+pub const StepFaultReader = env.StepFaultReader;
 /// Step-local counter and reached-index bitmask for alloc, stream, and disk operations.
 pub const StepOdometer = env.StepOdometer;
 /// Step-scoped OOM fault-injecting allocator wrapper.
@@ -122,6 +124,8 @@ pub const ShadowRunner = shadow.ShadowRunner;
 pub const ShadowConfig = shadow.ShadowConfig;
 /// Detailed failure report returned when a `ShadowRunner` run fails.
 pub const FailureInfo = shadow.FailureInfo;
+/// Cumulative scheduled vs. reached fault counts across Model and SUT tiers.
+pub const FaultCoverage = shadow.FaultCoverage;
 /// Aggregate outcome of a single `ShadowRunner` trace execution.
 pub const RunSummary = shadow.RunSummary;
 /// Outcome of a seeded/guided `ShadowRunner` fuzzing run.

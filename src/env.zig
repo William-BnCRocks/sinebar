@@ -165,6 +165,20 @@ pub const StepOdometer = struct {
         }
         return @as(u32, idx) < self.disk_ops;
     }
+
+    /// Returns `true` iff `plan` armed a stream fault and this odometer reached
+    /// its target operation index on its configured channel.
+    pub fn reachedPlannedStreamFault(self: StepOdometer, plan: StepFaultPlan) bool {
+        if (plan.streamKind() == .none) return false;
+        return self.reachedStreamOn(plan.streamChannel(), plan.stream_target_op);
+    }
+
+    /// Returns `true` iff `plan` armed a disk fault and this odometer reached
+    /// its target operation index.
+    pub fn reachedPlannedDiskFault(self: StepOdometer, plan: StepFaultPlan) bool {
+        if (plan.diskKind() == .none) return false;
+        return self.reachedDisk(plan.disk_target_op);
+    }
 };
 
 pub const StreamFaultKind = enum(u8) {
@@ -540,6 +554,73 @@ pub const StepFaultCursor = struct {
             .dir_fsync_err => .dir_fsync_err,
             .crash_now => .crash_now,
         };
+    }
+};
+
+/// Step-local fault reader pairing a `StepFaultCursor` with its own
+/// `StepOdometer`. Pure `Model.step` implementations can accept
+/// `*StepFaultReader` to evaluate stream and disk faults without manually
+/// managing an odometer, while runners can inspect `odometer` after the step
+/// to track model-tier fault reachability.
+pub const StepFaultReader = struct {
+    cursor: StepFaultCursor = .{},
+    odometer: StepOdometer = .{},
+    initial_plan: StepFaultPlan = .none,
+    was_reset: bool = false,
+    initial_stream_reached: bool = false,
+    initial_disk_reached: bool = false,
+
+    pub fn init(plan: StepFaultPlan) StepFaultReader {
+        var reader: StepFaultReader = .{
+            .initial_plan = plan,
+        };
+        reader.cursor.reset(plan);
+        reader.odometer.reset();
+        return reader;
+    }
+
+    pub fn reset(self: *StepFaultReader, plan: StepFaultPlan) void {
+        if (!self.was_reset) {
+            self.initial_stream_reached = self.odometer.reachedPlannedStreamFault(self.initial_plan);
+            self.initial_disk_reached = self.odometer.reachedPlannedDiskFault(self.initial_plan);
+            self.was_reset = true;
+        }
+        self.cursor.reset(plan);
+        self.odometer.reset();
+    }
+
+    pub fn addStreamFaultRule(self: *StepFaultReader, rule: StreamFaultRule) error{RuleCapacityExceeded}!void {
+        return self.cursor.addStreamFaultRule(rule);
+    }
+
+    pub fn nextStreamOp(self: *StepFaultReader) StreamOpOutcome {
+        return self.cursor.nextStreamOp(&self.odometer);
+    }
+
+    pub fn nextStreamOpOn(self: *StepFaultReader, channel: StreamChannel) StreamOpOutcome {
+        return self.cursor.nextStreamOpOn(channel, &self.odometer);
+    }
+
+    pub fn nextDiskOp(self: *StepFaultReader) DiskOpOutcome {
+        return self.cursor.nextDiskOp(&self.odometer);
+    }
+
+    pub fn reachedPlannedStreamFault(self: *const StepFaultReader) bool {
+        return self.odometer.reachedPlannedStreamFault(self.cursor.plan);
+    }
+
+    pub fn reachedPlannedDiskFault(self: *const StepFaultReader) bool {
+        return self.odometer.reachedPlannedDiskFault(self.cursor.plan);
+    }
+
+    pub fn reachedInitialPlannedStreamFault(self: *const StepFaultReader) bool {
+        if (self.was_reset) return self.initial_stream_reached;
+        return self.odometer.reachedPlannedStreamFault(self.initial_plan);
+    }
+
+    pub fn reachedInitialPlannedDiskFault(self: *const StepFaultReader) bool {
+        if (self.was_reset) return self.initial_disk_reached;
+        return self.odometer.reachedPlannedDiskFault(self.initial_plan);
     }
 };
 
@@ -2282,4 +2363,37 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
     child_dir.close(io);
     tree_dir.close(io);
     try sub.deleteTree(io, "tree");
+}
+
+test "StepFaultReader owns per-step odometer and tracks planned stream/disk fault reachability" {
+    const plan = StepFaultPlan.withChannelStreamFault(.read, .rst, 1, 0)
+        .andDiskFault(.fsync_err, 0, 0);
+    var reader = StepFaultReader.init(plan);
+
+    try std.testing.expect(!reader.reachedPlannedStreamFault());
+    try std.testing.expect(!reader.reachedPlannedDiskFault());
+
+    // Write-channel op does not advance read-channel target or reach the read fault.
+    try std.testing.expectEqual(StreamOpOutcome{ .allow = std.math.maxInt(usize) }, reader.nextStreamOpOn(.write));
+    try std.testing.expect(!reader.reachedPlannedStreamFault());
+
+    // Read op 0 allowed; read op 1 hits .rst and marks the planned stream fault reached.
+    try std.testing.expectEqual(StreamOpOutcome{ .allow = std.math.maxInt(usize) }, reader.nextStreamOpOn(.read));
+    try std.testing.expect(!reader.reachedPlannedStreamFault());
+    try std.testing.expectEqual(StreamOpOutcome.rst, reader.nextStreamOpOn(.read));
+    try std.testing.expect(reader.reachedPlannedStreamFault());
+    try std.testing.expectEqual(@as(u32, 3), reader.odometer.stream_ops);
+    try std.testing.expectEqual(@as(u32, 2), reader.odometer.stream_read_ops);
+    try std.testing.expectEqual(@as(u32, 1), reader.odometer.stream_write_ops);
+
+    // Disk op 0 hits .fsync_err and marks planned disk fault reached.
+    try std.testing.expectEqual(DiskOpOutcome.fsync_err, reader.nextDiskOp());
+    try std.testing.expect(reader.reachedPlannedDiskFault());
+
+    // Reset clears both cursor and odometer state.
+    reader.reset(.none);
+    try std.testing.expectEqual(@as(u32, 0), reader.odometer.stream_ops);
+    try std.testing.expectEqual(@as(u32, 0), reader.odometer.disk_ops);
+    try std.testing.expect(!reader.reachedPlannedStreamFault());
+    try std.testing.expect(!reader.reachedPlannedDiskFault());
 }
