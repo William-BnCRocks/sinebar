@@ -1215,3 +1215,268 @@ test "shadow: FailureInfo and failing RunSummary writeSummary and writeJson hand
     try std.testing.expect(fail_obj.get("initial_state_failure").?.bool);
     try std.testing.expect(fail_obj.get("mismatch_detail").?.string.len > 0);
 }
+
+test "ShadowRunner.auditSensitivity detects every top-level field across rich canonical types" {
+    const Mode = enum(u8) { idle = 0, active = 1 };
+    const Nested = struct {
+        epoch: u32 = 1,
+        ready: bool = true,
+    };
+    const Tagged = union(enum) {
+        none,
+        code: u16,
+    };
+    const RichState = struct {
+        flag: bool = false,
+        count: u32 = 5,
+        bit: i1 = 0,
+        ratio: f64 = 0.0,
+        mode: Mode = .idle,
+        opt: ?u16 = null,
+        buf: [3]u8 = .{ 1, 2, 3 },
+        nested: Nested = .{},
+        tagged: Tagged = .none,
+        unit: void = {},
+        zero_bits: u0 = 0,
+    };
+    const Action = enum(u8) { step_ok };
+
+    const Model = struct {
+        pub const State = RichState;
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: Action) void {
+            s.count += 1;
+            s.flag = !s.flag;
+        }
+    };
+    const Sut = struct {
+        state: RichState = .{},
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, _: Action) void {
+            self.state.count += 1;
+            self.state.flag = !self.state.flag;
+        }
+        pub fn projectToModel(self: *const @This()) RichState {
+            return self.state;
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+    const steps = [_]Runner.Step{Runner.Step.init(.step_ok)};
+    const report = Runner.auditSensitivity(&steps, .{});
+
+    try report.expectAllDetected();
+    try std.testing.expect(report.baseline_passed);
+    try std.testing.expect(report.all_detected);
+    try std.testing.expectEqual(@as(usize, 11), report.total_fields);
+    try std.testing.expectEqual(@as(usize, 9), report.checked_fields);
+    try std.testing.expectEqual(@as(usize, 9), report.detected_fields);
+    try std.testing.expectEqual(@as(usize, 0), report.undetected_fields);
+    try std.testing.expectEqual(@as(usize, 2), report.skipped_fields);
+
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, report.fields[0].status);
+    try std.testing.expectEqualStrings("flag", report.fields[0].detectedId());
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, report.fields[1].status);
+    try std.testing.expectEqualStrings("count", report.fields[1].detectedId());
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.skipped_unperturbable, report.fields[9].status);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.skipped_unperturbable, report.fields[10].status);
+
+    // Verify writeSummary and writeJson produce valid output.
+    var sum_buf: [512]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&sum_buf);
+    try report.writeSummary(&sw);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "all_detected=true") != null);
+
+    var json_buf: [2048]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try report.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("all_detected").?.bool);
+    try std.testing.expectEqual(@as(i64, 9), parsed.value.object.get("detected_fields").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("skipped_fields").?.integer);
+}
+
+test "ShadowRunner.auditSensitivity flags dead top-level and deep nested projection fields" {
+    const Meta = struct {
+        observed: u32 = 10,
+        dead_nested: u32 = 20,
+    };
+    const LeakyState = struct {
+        visible: u32 = 1,
+        ignored_epoch: u64 = 7,
+        meta: Meta = .{},
+
+        pub const View = struct {
+            visible: u32,
+            meta_observed: u32,
+        };
+        pub fn canonicalView(self: *const @This()) View {
+            // Deliberately omits `ignored_epoch` and `meta.dead_nested`.
+            return .{
+                .visible = self.visible,
+                .meta_observed = self.meta.observed,
+            };
+        }
+    };
+    const Action = enum(u8) { tick };
+    const Model = struct {
+        pub const State = LeakyState;
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: Action) void {
+            s.visible += 1;
+        }
+    };
+    const Sut = struct {
+        state: LeakyState = .{},
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, _: Action) void {
+            self.state.visible += 1;
+        }
+        pub fn projectToModel(self: *const @This()) LeakyState {
+            return self.state;
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+    const steps = [_]Runner.Step{Runner.Step.init(.tick)};
+
+    // Smoke sweep catches the dead top-level `ignored_epoch` field.
+    const smoke_rep = Runner.auditSensitivityWithConfig(&steps, .{}, .{ .deep_nested = false });
+    try std.testing.expect(smoke_rep.baseline_passed);
+    try std.testing.expect(!smoke_rep.all_detected);
+    try std.testing.expectError(error.UnobservedProjectionField, smoke_rep.expectAllDetected());
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, smoke_rep.fields[0].status);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, smoke_rep.fields[1].status);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, smoke_rep.fields[2].status);
+
+    // Deep sweep also catches the dead nested `meta.dead_nested` leaf!
+    const deep_rep = Runner.auditSensitivityWithConfig(&steps, .{}, .{ .deep_nested = true });
+    try std.testing.expect(deep_rep.baseline_passed);
+    try std.testing.expect(!deep_rep.all_detected);
+    try std.testing.expectEqual(@as(usize, 2), deep_rep.undetected_fields);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, deep_rep.fields[1].status);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, deep_rep.fields[2].status);
+
+    var sum_buf: [512]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&sum_buf);
+    try deep_rep.writeSummary(&sw);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "undetected_fields=[ignored_epoch, meta]") != null);
+}
+
+test "ShadowRunner.auditSensitivity flags vacuous zero-check harnesses, failing baselines, and non-struct states" {
+    const Action = enum(u8) { inc };
+    const ScalarModel = struct {
+        pub const State = u32;
+        pub fn init() u32 {
+            return 0;
+        }
+        pub fn step(s: *u32, _: Action) void {
+            s.* += 1;
+        }
+    };
+    const GoodSut = struct {
+        v: u32 = 0,
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: Action) void {
+            self.v += 1;
+        }
+        pub fn projectToModel(self: *const @This()) u32 {
+            return self.v;
+        }
+    };
+    const BadSut = struct {
+        v: u32 = 0,
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: Action) void {
+            self.v += 2;
+        }
+        pub fn projectToModel(self: *const @This()) u32 {
+            return self.v;
+        }
+    };
+
+    const GoodRunner = ShadowRunner(ScalarModel, GoodSut, Action);
+    const steps = [_]GoodRunner.Step{GoodRunner.Step.init(.inc)};
+
+    // Non-struct root state passes when checked.
+    const ok_rep = GoodRunner.auditSensitivity(&steps, .{});
+    try ok_rep.expectAllDetected();
+    try std.testing.expectEqualStrings("<root>", ok_rep.fields[0].name);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, ok_rep.fields[0].status);
+
+    // Vacuous harness (empty steps + check_initial_state = false) flags root as undetected.
+    const vacuous_rep = GoodRunner.auditSensitivity(&.{}, .{ .check_initial_state = false });
+    try std.testing.expect(vacuous_rep.baseline_passed);
+    try std.testing.expect(!vacuous_rep.all_detected);
+    try std.testing.expectError(error.UnobservedProjectionField, vacuous_rep.expectAllDetected());
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, vacuous_rep.fields[0].status);
+
+    // Failing baseline reports BaselineFailed without running misleading perturbations.
+    const BadRunner = ShadowRunner(ScalarModel, BadSut, Action);
+    const bad_rep = BadRunner.auditSensitivity(&steps, .{});
+    try std.testing.expect(!bad_rep.baseline_passed);
+    try std.testing.expect(bad_rep.baseline_failure != null);
+    try std.testing.expectError(error.BaselineFailed, bad_rep.expectAllDetected());
+}
+
+test "ShadowRunner.auditSensitivity keeps sibling leaf indices stable across null optionals and handles sentinel arrays" {
+    const OptSibling = struct {
+        opt_a: ?u32 = null,
+        dead_b: u32 = 42,
+    };
+    const EdgeState = struct {
+        pair: OptSibling = .{},
+        label: [3:0]u8 = .{ 'a', 'b', 'c' },
+
+        pub const View = struct {
+            opt_a: ?u32,
+            label: [3:0]u8,
+        };
+        pub fn canonicalView(self: *const @This()) View {
+            // Deliberately omits `pair.dead_b` after a `null` optional sibling.
+            return .{
+                .opt_a = self.pair.opt_a,
+                .label = self.label,
+            };
+        }
+    };
+    const Action = enum(u8) { noop };
+    const Model = struct {
+        pub const State = EdgeState;
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(_: *State, _: Action) void {}
+    };
+    const Sut = struct {
+        state: EdgeState = .{},
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(_: *@This(), _: Action) void {}
+        pub fn projectToModel(self: *const @This()) EdgeState {
+            return self.state;
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+    const steps = [_]Runner.Step{Runner.Step.init(.noop)};
+    const rep = Runner.auditSensitivityWithConfig(&steps, .{}, .{ .deep_nested = true });
+    try std.testing.expect(rep.baseline_passed);
+    try std.testing.expect(!rep.all_detected);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, rep.fields[0].status);
+    try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, rep.fields[1].status);
+}
