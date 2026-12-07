@@ -565,14 +565,26 @@ pub const StepFaultCursor = struct {
 pub const StepFaultReader = struct {
     cursor: StepFaultCursor = .{},
     odometer: StepOdometer = .{},
+    initial_plan: StepFaultPlan = .none,
+    was_reset: bool = false,
+    initial_stream_reached: bool = false,
+    initial_disk_reached: bool = false,
 
     pub fn init(plan: StepFaultPlan) StepFaultReader {
-        var reader: StepFaultReader = .{};
-        reader.reset(plan);
+        var reader: StepFaultReader = .{
+            .initial_plan = plan,
+        };
+        reader.cursor.reset(plan);
+        reader.odometer.reset();
         return reader;
     }
 
     pub fn reset(self: *StepFaultReader, plan: StepFaultPlan) void {
+        if (!self.was_reset) {
+            self.initial_stream_reached = self.odometer.reachedPlannedStreamFault(self.initial_plan);
+            self.initial_disk_reached = self.odometer.reachedPlannedDiskFault(self.initial_plan);
+            self.was_reset = true;
+        }
         self.cursor.reset(plan);
         self.odometer.reset();
     }
@@ -599,6 +611,16 @@ pub const StepFaultReader = struct {
 
     pub fn reachedPlannedDiskFault(self: *const StepFaultReader) bool {
         return self.odometer.reachedPlannedDiskFault(self.cursor.plan);
+    }
+
+    pub fn reachedInitialPlannedStreamFault(self: *const StepFaultReader) bool {
+        if (self.was_reset) return self.initial_stream_reached;
+        return self.odometer.reachedPlannedStreamFault(self.initial_plan);
+    }
+
+    pub fn reachedInitialPlannedDiskFault(self: *const StepFaultReader) bool {
+        if (self.was_reset) return self.initial_disk_reached;
+        return self.odometer.reachedPlannedDiskFault(self.initial_plan);
     }
 };
 
