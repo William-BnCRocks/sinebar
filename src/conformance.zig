@@ -65,7 +65,7 @@ pub fn ConformanceResult(comptime State: type, comptime Action: type) type {
             return self.status == .passed;
         }
 
-        pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        pub fn writeSummary(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.print("conformance {s}", .{@tagName(self.status)});
             if (self.status == .passed) {
                 try writer.print(" (steps={d}", .{self.steps_validated});
@@ -88,6 +88,49 @@ pub fn ConformanceResult(comptime State: type, comptime Action: type) type {
             } else if (self.decode_error) |derr| {
                 try writer.print(" (decode_error={s})", .{@errorName(derr)});
             }
+        }
+
+        pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            return self.writeSummary(writer);
+        }
+
+        pub fn writeJson(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.writeAll("{\"status\":");
+            try trace.writeJsonString(writer, @tagName(self.status));
+            try writer.print(",\"steps_validated\":{d},\"total_steps\":{d},\"failed_step_index\":", .{
+                self.steps_validated,
+                self.total_steps,
+            });
+            if (self.failed_step_index) |idx| {
+                try writer.print("{d}", .{idx});
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"failed_byte_offset\":");
+            if (self.failed_byte_offset) |off| {
+                try writer.print("{d}", .{off});
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"decode_error\":");
+            if (self.decode_error) |derr| {
+                try trace.writeJsonString(writer, @errorName(derr));
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"failed_invariant\":");
+            if (self.failed_invariant) |inv| {
+                try trace.writeJsonString(writer, inv);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"error_name\":");
+            if (self.error_name) |ename| {
+                try trace.writeJsonString(writer, ename);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeByte('}');
         }
     };
 }
@@ -1043,4 +1086,30 @@ test "conformance: supports generic anytype parameters, overlapping action types
     try std.testing.expect(plan_res.passed());
     try std.testing.expectEqual(@as(u64, 77), plan_res.final_state.?.action_mono_delta);
     try std.testing.expectEqual(@as(u64, 11), plan_res.final_state.?.plan_mono_delta);
+}
+
+test "conformance: ConformanceResult writeSummary and writeJson produce valid JSON" {
+    const Action = enum(u8) { ok, bad };
+    const Model = struct {
+        pub const State = struct { failed: bool = false };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(state: *State, a: Action) void {
+            if (a == .bad) state.failed = true;
+        }
+        pub fn inv_ok(state: *const State) bool {
+            return !state.failed;
+        }
+    };
+    const Step = trace.TraceStep(Action);
+    const res = checkSteps(Model, Action, &.{ Step.init(.ok), Step.init(.bad) }, .{});
+    var json_buf: [256]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try res.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("invariant_violation", parsed.value.object.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("failed_step_index").?.integer);
+    try std.testing.expectEqualStrings("inv_ok", parsed.value.object.get("failed_invariant").?.string);
 }
