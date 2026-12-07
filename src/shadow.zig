@@ -317,6 +317,462 @@ pub fn SeededRunResult(comptime Action: type) type {
     };
 }
 
+/// Outcome of perturbing a single top-level `Model.State` field during
+/// `ShadowRunner.auditSensitivity`.
+pub const FieldSensitivityStatus = enum(u8) {
+    /// Perturbing the projected field caused `ShadowRunner.runTrace` to fail as expected.
+    detected = 0,
+    /// Perturbing the projected field went unnoticed (dead/unobserved projection field
+    /// or `projectToModel` was never checked during the trace).
+    undetected = 1,
+    /// The field type or runtime value had no distinct perturbable value (e.g. `void`,
+    /// `u0`, empty array, single-variant enum, `comptime` field, or opaque slice/pointer).
+    skipped_unperturbable = 2,
+};
+
+/// Per-field result recorded by `ShadowRunner.auditSensitivity`.
+pub const FieldSensitivity = struct {
+    pub const max_detected_id_len: usize = 64;
+
+    name: []const u8,
+    status: FieldSensitivityStatus,
+    failure_kind: ?FailureKind = null,
+    detected_id_buf: [max_detected_id_len]u8 = @splat(0),
+    detected_id_len: usize = 0,
+
+    /// Returns the `failed_invariant_id` captured when the perturbation was detected
+    /// (copied into inline storage so subsequent runs never alias or overwrite it).
+    pub fn detectedId(self: *const FieldSensitivity) []const u8 {
+        return self.detected_id_buf[0..self.detected_id_len];
+    }
+
+    fn setDetectedId(self: *FieldSensitivity, id: []const u8) void {
+        const n = @min(id.len, max_detected_id_len);
+        @memcpy(self.detected_id_buf[0..n], id[0..n]);
+        self.detected_id_len = n;
+    }
+
+    pub fn writeSummary(self: FieldSensitivity, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{s}={s}", .{ self.name, @tagName(self.status) });
+        if (self.failure_kind) |kind| {
+            try writer.print("({s}", .{@tagName(kind)});
+            if (self.detected_id_len > 0) {
+                try writer.print(":{q}", .{self.detected_id_buf[0..self.detected_id_len]});
+            }
+            try writer.writeByte(')');
+        }
+    }
+
+    pub fn format(self: FieldSensitivity, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.writeSummary(writer);
+    }
+
+    pub fn writeJson(self: FieldSensitivity, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll("{\"name\":");
+        try trace.writeJsonString(writer, self.name);
+        try writer.writeAll(",\"status\":");
+        try trace.writeJsonString(writer, @tagName(self.status));
+        try writer.writeAll(",\"failure_kind\":");
+        if (self.failure_kind) |kind| {
+            try trace.writeJsonString(writer, @tagName(kind));
+        } else {
+            try writer.writeAll("null");
+        }
+        try writer.writeAll(",\"detected_id\":");
+        try trace.writeJsonString(writer, self.detected_id_buf[0..self.detected_id_len]);
+        try writer.writeByte('}');
+    }
+};
+
+/// Configuration for `ShadowRunner.auditSensitivityWithConfig`.
+pub const SensitivityConfig = struct {
+    /// When `true`, sweeps every perturbable leaf inside each top-level nested struct/array
+    /// field (up to `max_deep_leaves_per_field`) and marks the top-level field `.undetected`
+    /// if any nested leaf goes unnoticed. Defaults to `true` under `AuditProfile.deep` and
+    /// `false` under `AuditProfile.smoke`.
+    deep_nested: bool = @import("sinebar_audit_options").audit_profile == .deep,
+    /// Upper bound on nested leaf perturbations tested per top-level field when `deep_nested`
+    /// is enabled.
+    max_deep_leaves_per_field: usize = 16,
+};
+
+fn sensitivityFieldCount(comptime StateT: type) usize {
+    return switch (@typeInfo(StateT)) {
+        .@"struct" => |st| st.field_names.len,
+        else => 1,
+    };
+}
+
+/// Zero-allocation report returned by `ShadowRunner.auditSensitivity`.
+pub fn SensitivityReport(comptime StateT: type) type {
+    const field_count = comptime sensitivityFieldCount(StateT);
+    return struct {
+        const Self = @This();
+
+        baseline_passed: bool,
+        baseline_failure: ?FailureInfo = null,
+        total_fields: usize = field_count,
+        checked_fields: usize = 0,
+        detected_fields: usize = 0,
+        undetected_fields: usize = 0,
+        skipped_fields: usize = 0,
+        all_detected: bool = false,
+        fields: [field_count]FieldSensitivity = undefined,
+
+        pub fn expectAllDetected(self: Self) error{ BaselineFailed, UnobservedProjectionField }!void {
+            if (!self.baseline_passed) return error.BaselineFailed;
+            if (self.undetected_fields > 0) return error.UnobservedProjectionField;
+        }
+
+        pub fn writeSummary(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print(
+                "baseline_passed={any} all_detected={any} total_fields={d} checked={d} detected={d} undetected={d} skipped={d}",
+                .{
+                    self.baseline_passed,
+                    self.all_detected,
+                    self.total_fields,
+                    self.checked_fields,
+                    self.detected_fields,
+                    self.undetected_fields,
+                    self.skipped_fields,
+                },
+            );
+            if (self.baseline_failure) |f| {
+                try writer.print(" baseline_failure=({f})", .{f});
+            }
+            if (self.undetected_fields > 0) {
+                try writer.writeAll(" undetected_fields=[");
+                var first = true;
+                for (self.fields) |field| {
+                    if (field.status != .undetected) continue;
+                    if (!first) try writer.writeAll(", ");
+                    first = false;
+                    try writer.writeAll(field.name);
+                }
+                try writer.writeByte(']');
+            }
+        }
+
+        pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            return self.writeSummary(writer);
+        }
+
+        pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print(
+                "{{\"baseline_passed\":{any},\"all_detected\":{any},\"total_fields\":{d},\"checked_fields\":{d},\"detected_fields\":{d},\"undetected_fields\":{d},\"skipped_fields\":{d},\"baseline_failure\":",
+                .{
+                    self.baseline_passed,
+                    self.all_detected,
+                    self.total_fields,
+                    self.checked_fields,
+                    self.detected_fields,
+                    self.undetected_fields,
+                    self.skipped_fields,
+                },
+            );
+            if (self.baseline_failure) |f| {
+                try f.writeJson(writer);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"fields\":[");
+            for (self.fields, 0..) |field, i| {
+                if (i > 0) try writer.writeByte(',');
+                try field.writeJson(writer);
+            }
+            try writer.writeAll("]}");
+        }
+    };
+}
+
+threadlocal var sensitivity_field_target: usize = 0;
+threadlocal var sensitivity_proj_calls: usize = 0;
+threadlocal var sensitivity_perturbed_calls: usize = 0;
+threadlocal var sensitivity_leaf_target: usize = 0;
+threadlocal var sensitivity_deep_array_tail: bool = false;
+
+fn sensitivityDefaultValue(comptime T: type) ?T {
+    return switch (@typeInfo(T)) {
+        .void => {},
+        .bool => false,
+        .int => 0,
+        .float => 0.0,
+        .optional => @as(T, null),
+        .@"enum" => |e| blk: {
+            if (e.field_names.len == 0) break :blk null;
+            break :blk @field(T, e.field_names[0]);
+        },
+        .array => |arr| blk: {
+            if (arr.sentinel_ptr != null) break :blk null;
+            if (arr.len == 0) break :blk .{};
+            const elem = sensitivityDefaultValue(arr.child) orelse break :blk null;
+            break :blk @as(T, @splat(elem));
+        },
+        .@"struct" => |st| blk: {
+            var out: T = undefined;
+            inline for (st.field_names, st.field_types, st.field_attrs) |fname, FieldT, fattr| {
+                if (fattr.@"comptime") continue;
+                @field(out, fname) = sensitivityDefaultValue(FieldT) orelse break :blk null;
+            }
+            break :blk out;
+        },
+        .@"union" => |u| blk: {
+            if (u.tag_type == null or u.field_names.len == 0) break :blk null;
+            inline for (u.field_names, u.field_types) |fname, FieldT| {
+                if (sensitivityDefaultValue(FieldT)) |v| {
+                    break :blk @unionInit(T, fname, v);
+                }
+            }
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+/// Comptime-stable leaf slot count for `T` so sibling fields never shift leaf
+/// indices across steps when an optional toggles or a tagged union changes variant.
+fn comptimeLeafCount(comptime T: type, deep_array_tail: bool) usize {
+    return switch (@typeInfo(T)) {
+        .bool, .float => 1,
+        .int => |info| if (info.bits == 0) 0 else 1,
+        .@"enum" => |e| blk: {
+            if (e.field_names.len >= 2) break :blk 1;
+            if (e.mode != .exhaustive and @typeInfo(e.tag_type).int.bits > 0) break :blk 1;
+            break :blk 0;
+        },
+        .optional => |opt| 1 + comptimeLeafCount(opt.child, deep_array_tail),
+        .array => |arr| blk: {
+            if (arr.len == 0) break :blk 0;
+            const elem_leaves = comptimeLeafCount(arr.child, deep_array_tail);
+            if (deep_array_tail and arr.len > 1) break :blk elem_leaves * 2;
+            break :blk elem_leaves;
+        },
+        .@"struct" => |st| blk: {
+            var total: usize = 0;
+            inline for (st.field_types, st.field_attrs) |FieldT, fattr| {
+                if (fattr.@"comptime") continue;
+                total += comptimeLeafCount(FieldT, deep_array_tail);
+            }
+            break :blk total;
+        },
+        .@"union" => |u| blk: {
+            if (u.tag_type == null) break :blk 0;
+            const tag_slots: usize = if (u.field_names.len >= 2) 1 else 0;
+            var max_payload: usize = 0;
+            inline for (u.field_types) |SubT| {
+                const sub_leaves = comptimeLeafCount(SubT, deep_array_tail);
+                if (sub_leaves > max_payload) max_payload = sub_leaves;
+            }
+            break :blk tag_slots + max_payload;
+        },
+        else => 0,
+    };
+}
+
+fn topLevelFieldLeafCount(comptime StateT: type, comptime field_index: usize, deep_array_tail: bool) usize {
+    return switch (@typeInfo(StateT)) {
+        .@"struct" => |st| if (st.field_attrs[field_index].@"comptime")
+            0
+        else
+            comptimeLeafCount(st.field_types[field_index], deep_array_tail),
+        else => comptimeLeafCount(StateT, deep_array_tail),
+    };
+}
+
+fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize, deep_array_tail: bool) bool {
+    switch (@typeInfo(T)) {
+        .bool => {
+            const idx = cursor.*;
+            cursor.* += 1;
+            if (idx == target_leaf) {
+                ptr.* = !ptr.*;
+                return true;
+            }
+            return false;
+        },
+        .int => |info| {
+            if (info.bits == 0) return false;
+            const idx = cursor.*;
+            cursor.* += 1;
+            if (idx == target_leaf) {
+                if (comptime info.signedness == .signed and info.bits == 1) {
+                    ptr.* = if (ptr.* == 0) -1 else 0;
+                } else {
+                    ptr.* ^= 1;
+                }
+                return true;
+            }
+            return false;
+        },
+        .float => {
+            const idx = cursor.*;
+            cursor.* += 1;
+            if (idx == target_leaf) {
+                if (std.math.isNan(ptr.*)) {
+                    ptr.* = 0.0;
+                } else if (ptr.* == 0.0) {
+                    ptr.* = 1.0;
+                } else {
+                    ptr.* = -ptr.*;
+                }
+                return true;
+            }
+            return false;
+        },
+        .@"enum" => |e| {
+            if (e.field_names.len >= 2) {
+                const idx = cursor.*;
+                cursor.* += 1;
+                if (idx == target_leaf) {
+                    inline for (e.field_names) |fname| {
+                        const cand: T = @field(T, fname);
+                        if (cand != ptr.*) {
+                            ptr.* = cand;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (e.mode != .exhaustive) {
+                const TagT = e.tag_type;
+                const tag_info = @typeInfo(TagT).int;
+                if (tag_info.bits == 0) return false;
+                const idx = cursor.*;
+                cursor.* += 1;
+                if (idx == target_leaf) {
+                    var raw: TagT = @backingInt(ptr.*);
+                    if (comptime tag_info.signedness == .signed and tag_info.bits == 1) {
+                        raw = if (raw == 0) -1 else 0;
+                    } else {
+                        raw ^= 1;
+                    }
+                    ptr.* = @fromBackingInt(@intCast(raw));
+                    return true;
+                }
+            }
+            return false;
+        },
+        .optional => |opt| {
+            const base = cursor.*;
+            const end = base + 1 + comptimeLeafCount(opt.child, deep_array_tail);
+            if (target_leaf == base) {
+                cursor.* = end;
+                if (ptr.* != null) {
+                    ptr.* = null;
+                    return true;
+                } else if (comptime sensitivityDefaultValue(opt.child)) |v| {
+                    ptr.* = v;
+                    return true;
+                }
+                return false;
+            }
+            if (target_leaf > base and target_leaf < end) {
+                if (ptr.*) |*inner| {
+                    var inner_cursor = base + 1;
+                    const hit = perturbNthLeaf(opt.child, inner, target_leaf, &inner_cursor, deep_array_tail);
+                    cursor.* = end;
+                    return hit;
+                }
+            }
+            cursor.* = end;
+            return false;
+        },
+        .array => |arr| {
+            if (arr.len == 0) return false;
+            if (perturbNthLeaf(arr.child, &ptr.*[0], target_leaf, cursor, deep_array_tail)) {
+                return true;
+            }
+            if (deep_array_tail and arr.len > 1) {
+                if (perturbNthLeaf(arr.child, &ptr.*[arr.len - 1], target_leaf, cursor, deep_array_tail)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        .@"struct" => |st| {
+            inline for (st.field_names, st.field_types, st.field_attrs) |fname, FieldT, fattr| {
+                if (fattr.@"comptime") continue;
+                var val: FieldT = @field(ptr.*, fname);
+                if (perturbNthLeaf(FieldT, &val, target_leaf, cursor, deep_array_tail)) {
+                    @field(ptr.*, fname) = val;
+                    return true;
+                }
+            }
+            return false;
+        },
+        .@"union" => |u| {
+            if (u.tag_type == null) return false;
+            const tag_slots: usize = if (u.field_names.len >= 2) 1 else 0;
+            const base = cursor.*;
+            const end = base + comptimeLeafCount(T, deep_array_tail);
+            if (tag_slots == 1 and target_leaf == base) {
+                cursor.* = end;
+                const orig_tag = std.meta.activeTag(ptr.*);
+                inline for (u.field_names, u.field_types) |fname, SubT| {
+                    const cand_tag = @field(u.tag_type.?, fname);
+                    if (cand_tag != orig_tag) {
+                        if (comptime sensitivityDefaultValue(SubT)) |min_payload| {
+                            ptr.* = @unionInit(T, fname, min_payload);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (target_leaf >= base + tag_slots and target_leaf < end) {
+                switch (ptr.*) {
+                    inline else => |payload, tag| {
+                        const PayloadT = @TypeOf(payload);
+                        if (PayloadT != void) {
+                            var val: PayloadT = payload;
+                            var inner_cursor = base + tag_slots;
+                            if (perturbNthLeaf(PayloadT, &val, target_leaf, &inner_cursor, deep_array_tail)) {
+                                ptr.* = @unionInit(T, @tagName(tag), val);
+                                cursor.* = end;
+                                return true;
+                            }
+                        }
+                    },
+                }
+            }
+            cursor.* = end;
+            return false;
+        },
+        else => return false,
+    }
+}
+
+fn perturbTopLevelField(
+    comptime StateT: type,
+    state: *StateT,
+    field_index: usize,
+    target_leaf: usize,
+    deep_array_tail: bool,
+) bool {
+    var cursor: usize = 0;
+    return switch (@typeInfo(StateT)) {
+        .@"struct" => |st| blk: {
+            inline for (st.field_names, st.field_types, st.field_attrs, 0..) |fname, FieldT, fattr, fi| {
+                if (field_index == fi) {
+                    if (fattr.@"comptime") break :blk false;
+                    var val: FieldT = @field(state.*, fname);
+                    if (perturbNthLeaf(FieldT, &val, target_leaf, &cursor, deep_array_tail)) {
+                        @field(state.*, fname) = val;
+                        break :blk true;
+                    }
+                    break :blk false;
+                }
+            }
+            break :blk false;
+        },
+        else => if (field_index == 0)
+            perturbNthLeaf(StateT, state, target_leaf, &cursor, deep_array_tail)
+        else
+            false,
+    };
+}
+
 fn ModelStateType(comptime Model: type) type {
     if (@hasDecl(Model, "State")) return Model.State;
     return Model;
@@ -2182,6 +2638,170 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 }
                 return error.ShadowVerificationFailed;
             }
+        }
+
+        const PerturbingSutProxy = struct {
+            inner: Sut,
+
+            pub fn init(e: *env.Env) anyerror!@This() {
+                return .{ .inner = try initSut(Sut, e, null) };
+            }
+
+            pub fn initNearLimit(e: *env.Env, cfg: env.NearLimitConfig) anyerror!@This() {
+                return .{ .inner = try initSut(Sut, e, cfg) };
+            }
+
+            pub fn deinit(self: *@This()) void {
+                deinitSut(Sut, &self.inner);
+            }
+
+            pub fn step(self: *@This(), e: *env.Env, action: Action) @typeInfo(@TypeOf(Sut.step)).@"fn".return_type.? {
+                const fn_info = @typeInfo(@TypeOf(Sut.step)).@"fn";
+                if (comptime fn_info.param_types.len == 3) {
+                    return self.inner.step(e, action);
+                } else {
+                    return self.inner.step(action);
+                }
+            }
+
+            pub fn projectToModel(self: *const @This()) StateT {
+                sensitivity_proj_calls += 1;
+                var projected = self.inner.projectToModel();
+                if (perturbTopLevelField(
+                    StateT,
+                    &projected,
+                    sensitivity_field_target,
+                    sensitivity_leaf_target,
+                    sensitivity_deep_array_tail,
+                )) {
+                    sensitivity_perturbed_calls += 1;
+                }
+                return projected;
+            }
+        };
+
+        /// Audits projection sensitivity by perturbing each top-level `Model.State` field
+        /// via a comptime SUT proxy and asserting `runTrace` detects every perturbable field.
+        ///
+        /// Flags dead or unobserved projection fields (for example fields accidentally omitted
+        /// by a custom `State.canonicalView()`, or vacuous harnesses where `projectToModel` is
+        /// never checked). Deeper nested-leaf sweeps are automatically enabled when
+        /// `AuditProfile.deep` is active.
+        pub fn auditSensitivity(
+            steps: []const Step,
+            config: ShadowConfig,
+        ) SensitivityReport(StateT) {
+            return auditSensitivityWithConfig(steps, config, .{});
+        }
+
+        /// Configurable variant of `auditSensitivity`, allowing explicit control over
+        /// `SensitivityConfig.deep_nested` and `max_deep_leaves_per_field`.
+        pub fn auditSensitivityWithConfig(
+            steps: []const Step,
+            config: ShadowConfig,
+            sensitivity_config: SensitivityConfig,
+        ) SensitivityReport(StateT) {
+            const Report = SensitivityReport(StateT);
+            const field_count = comptime sensitivityFieldCount(StateT);
+
+            var report: Report = .{
+                .baseline_passed = false,
+                .total_fields = field_count,
+            };
+            inline for (0..field_count) |fi| {
+                const fname: []const u8 = switch (@typeInfo(StateT)) {
+                    .@"struct" => |st| st.field_names[fi],
+                    else => "<root>",
+                };
+                report.fields[fi] = .{
+                    .name = fname,
+                    .status = .skipped_unperturbable,
+                };
+            }
+
+            const baseline = runTrace(steps, config);
+            if (!baseline.passed) {
+                report.baseline_passed = false;
+                report.baseline_failure = baseline.failure;
+                report.all_detected = false;
+                return report;
+            }
+            report.baseline_passed = true;
+
+            const max_leaves: usize = @max(sensitivity_config.max_deep_leaves_per_field, 1);
+
+            const ProxyRunner = ShadowRunner(Model, PerturbingSutProxy, Action);
+
+            inline for (0..field_count) |fi| {
+                var any_leaf_perturbed = false;
+                var any_leaf_undetected = false;
+                var any_proj_calls = false;
+                var first_detected_kind: ?FailureKind = null;
+                var first_detected_id: [FieldSensitivity.max_detected_id_len]u8 = @splat(0);
+                var first_detected_id_len: usize = 0;
+
+                const total_leaves = topLevelFieldLeafCount(StateT, fi, sensitivity_config.deep_nested);
+                const leaf_limit: usize = @min(total_leaves, max_leaves);
+
+                var leaf_idx: usize = 0;
+                while (leaf_idx < leaf_limit) : (leaf_idx += 1) {
+                    sensitivity_field_target = fi;
+                    sensitivity_proj_calls = 0;
+                    sensitivity_perturbed_calls = 0;
+                    sensitivity_leaf_target = leaf_idx;
+                    sensitivity_deep_array_tail = sensitivity_config.deep_nested;
+
+                    const proxy_summary = ProxyRunner.runTrace(steps, config);
+                    if (sensitivity_proj_calls > 0) any_proj_calls = true;
+
+                    if (sensitivity_perturbed_calls == 0) {
+                        // This structural leaf was inactive (e.g. null optional or void union
+                        // variant); continue so sibling leaves with fixed indices are still tested.
+                        continue;
+                    }
+                    any_leaf_perturbed = true;
+
+                    if (proxy_summary.passed) {
+                        any_leaf_undetected = true;
+                        break;
+                    } else if (first_detected_kind == null) {
+                        if (proxy_summary.failure) |f| {
+                            first_detected_kind = f.signature.failure_kind;
+                            const id = f.signature.failed_invariant_id;
+                            const n = @min(id.len, FieldSensitivity.max_detected_id_len);
+                            @memcpy(first_detected_id[0..n], id[0..n]);
+                            first_detected_id_len = n;
+                        }
+                    }
+                    if (!sensitivity_config.deep_nested) break;
+                }
+
+                if (total_leaves == 0) {
+                    report.fields[fi].status = .skipped_unperturbable;
+                    report.skipped_fields += 1;
+                } else if (!any_proj_calls) {
+                    // projectToModel was never checked during the trace.
+                    report.fields[fi].status = .undetected;
+                    report.checked_fields += 1;
+                    report.undetected_fields += 1;
+                } else if (!any_leaf_perturbed) {
+                    report.fields[fi].status = .skipped_unperturbable;
+                    report.skipped_fields += 1;
+                } else if (any_leaf_undetected) {
+                    report.fields[fi].status = .undetected;
+                    report.checked_fields += 1;
+                    report.undetected_fields += 1;
+                } else {
+                    report.fields[fi].status = .detected;
+                    report.fields[fi].failure_kind = first_detected_kind;
+                    report.fields[fi].setDetectedId(first_detected_id[0..first_detected_id_len]);
+                    report.checked_fields += 1;
+                    report.detected_fields += 1;
+                }
+            }
+
+            report.all_detected = report.baseline_passed and report.undetected_fields == 0;
+            return report;
         }
     };
 }
