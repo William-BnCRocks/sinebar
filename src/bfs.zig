@@ -110,11 +110,22 @@ pub fn ActionCoverage(comptime Action: type) type {
                 return self.counts[tagIndex(tag)];
             }
 
+            const all_names_valid_utf8: bool = blk: {
+                for (names) |name| {
+                    if (!std.unicode.utf8ValidateSlice(name)) break :blk false;
+                }
+                break :blk true;
+            };
+
             pub fn writeJson(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
                 try writer.writeByte('{');
                 inline for (names, 0..) |name, idx| {
                     if (idx > 0) try writer.writeByte(',');
-                    try trace.writeJsonString(writer, name);
+                    if (comptime all_names_valid_utf8) {
+                        try trace.writeJsonString(writer, name);
+                    } else {
+                        try writer.print("\"tag_{d}\"", .{@backingInt(@field(TagT, name))});
+                    }
                     try writer.print(":{d}", .{self.counts[idx]});
                 }
                 try writer.writeByte('}');
@@ -337,6 +348,35 @@ pub fn checkStateInvariants(comptime Model: type, state_ptr: *const Model.State)
     return null;
 }
 
+fn hasStateInvariants(comptime Model: type) bool {
+    const model_info = @typeInfo(Model);
+    if (model_info != .@"struct") return false;
+    inline for (model_info.@"struct".decl_names) |decl_name| {
+        if (comptime std.mem.startsWith(u8, decl_name, "inv_")) return true;
+    }
+    return @hasDecl(Model, "checkInvariants");
+}
+
+fn hasTransitionInvariant(comptime Model: type) bool {
+    return @hasDecl(Model, "checkTransition");
+}
+
+fn validateActionsSlice(comptime Action: type, actions: []const Action, buf: []const Action) void {
+    if (@sizeOf(Action) == 0 or actions.len == 0 or buf.len == 0) return;
+    const buf_start = @intFromPtr(buf.ptr);
+    const buf_end = buf_start + buf.len * @sizeOf(Action);
+    const ptr = @intFromPtr(actions.ptr);
+    if (ptr >= buf_start and ptr < buf_end) {
+        const rem_elems = (buf_end - ptr) / @sizeOf(Action);
+        if (actions.len > rem_elems) {
+            std.debug.panic(
+                "bfs: Model.actions returned {d} actions from scratch buffer with {d} remaining slots (Model.max_actions = {d}); increase `pub const max_actions` on Model",
+                .{ actions.len, rem_elems, buf.len },
+            );
+        }
+    }
+}
+
 pub fn isStateTerminal(comptime Model: type, state_ptr: *const Model.State) bool {
     if (@hasDecl(Model, "isTerminal")) {
         return callModelStateFn(bool, Model, "isTerminal", state_ptr);
@@ -535,11 +575,6 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     const has_canonicalize = hasCanonicalize(Model);
     const StateContext = BfsStateContext(Model);
     const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
-    comptime {
-        if (max_actions_per_state == 0) {
-            @compileError("bfs: Model.max_actions must be >= 1");
-        }
-    }
     const no_parent: u32 = std.math.maxInt(u32);
     const no_edge: u32 = std.math.maxInt(u32);
 
@@ -809,6 +844,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 if (comptime has_canonicalize) {
                     var actions_buf: [max_actions_per_state]Action = undefined;
                     const candidates = Model.actions(&before_state, &actions_buf);
+                    validateActionsSlice(Action, candidates, &actions_buf);
                     var lifted = false;
                     for (candidates) |cand_act| {
                         const cand_plan = faultPlanForAction(Model, cand_act);
@@ -850,7 +886,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             }
 
             const init_state: State = config.initial_state orelse Model.init();
-            var invariants_checked: usize = 1;
+            var invariants_checked: usize = if (comptime hasStateInvariants(Model)) 1 else 0;
             if (checkStateInvariants(Model, &init_state)) |inv_name| {
                 return .{
                     .status = .safety_violation,
@@ -930,12 +966,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
                 var actions_buf: [max_actions_per_state]Action = undefined;
                 const candidate_actions = Model.actions(&curr_state, &actions_buf);
-                if (candidate_actions.len > max_actions_per_state) {
-                    std.debug.panic(
-                        "bfs: Model.actions returned {d} actions, exceeding Model.max_actions ({d}); increase `pub const max_actions` on Model",
-                        .{ candidate_actions.len, max_actions_per_state },
-                    );
-                }
+                validateActionsSlice(Action, candidate_actions, &actions_buf);
 
                 var accepted_for_state: usize = 0;
                 for (candidate_actions) |action| {
@@ -947,7 +978,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     accepted_for_state += 1;
                     explored_transitions += 1;
                     action_coverage.record(action);
-                    invariants_checked += 1;
+                    if (comptime hasStateInvariants(Model) or hasTransitionInvariant(Model)) invariants_checked += 1;
 
                     const violated_inv = checkStateInvariants(Model, &next_state) orelse
                         checkStateTransition(Model, &curr_state, &next_state, action);
@@ -1162,11 +1193,6 @@ pub fn replayTrace(
 ) ReplayResult(Model.State) {
     const State = Model.State;
     const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
-    comptime {
-        if (max_actions_per_state == 0) {
-            @compileError("bfs: Model.max_actions must be >= 1");
-        }
-    }
 
     var state: State = config.initial_state orelse Model.init();
     if (checkStateInvariants(Model, &state)) |inv_name| {
@@ -1232,12 +1258,7 @@ pub fn replayTrace(
     if (!isStateTerminal(Model, &state)) {
         var actions_buf: [max_actions_per_state]Action = undefined;
         const candidate_actions = Model.actions(&state, &actions_buf);
-        if (candidate_actions.len > max_actions_per_state) {
-            std.debug.panic(
-                "bfs: Model.actions returned {d} actions, exceeding Model.max_actions ({d}); increase `pub const max_actions` on Model",
-                .{ candidate_actions.len, max_actions_per_state },
-            );
-        }
+        validateActionsSlice(Action, candidate_actions, &actions_buf);
         var enabled_count: usize = 0;
         for (candidate_actions) |act| {
             var probe = state;
@@ -2366,4 +2387,84 @@ test "bfs: BfsResult and ReplayResult writeSummary, writeJson, action coverage, 
     const rparsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, rjw.buffered(), .{});
     defer rparsed.deinit();
     try std.testing.expectEqualStrings("completed", rparsed.value.object.get("status").?.string);
+}
+
+test "bfs: static action slices > max_actions, max_actions=0 deadlock, zero invariants_checked, and non-UTF-8 enum coverage JSON" {
+    const alloc = std.testing.allocator;
+
+    // 1. Static action slice larger than default max_actions (64) succeeds in BFS and replayTrace.
+    const StaticSliceModel = struct {
+        pub const State = struct { v: u8 = 0 };
+        pub const Action = u8;
+        const static_actions = blk: {
+            var arr: [65]u8 = undefined;
+            for (&arr, 0..) |*slot, i| slot.* = @intCast(i);
+            break :blk arr;
+        };
+
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, _: []Action) []const Action {
+            return &static_actions;
+        }
+        pub fn step(s: *State, a: Action) bool {
+            if (a == 64 and s.v == 0) {
+                s.v = 1;
+                return true;
+            }
+            return false;
+        }
+        pub fn isTerminal(s: *const State) bool {
+            return s.v == 1;
+        }
+    };
+
+    var static_res = try BfsModelCheckerFor(StaticSliceModel).check(alloc, .{});
+    defer static_res.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.completed, static_res.status);
+    try std.testing.expectEqual(@as(usize, 2), static_res.explored_states);
+    try std.testing.expectEqual(@as(usize, 1), static_res.explored_transitions);
+    // Model declares no invariants, so invariants_checked must remain 0.
+    try std.testing.expectEqual(@as(usize, 0), static_res.invariants_checked);
+
+    const replay_static = replayTraceFor(StaticSliceModel, &.{}, .{});
+    try std.testing.expectEqual(BfsStatus.completed, replay_static.status);
+
+    // 2. Model with max_actions = 0 compiles and reports .deadlock cleanly.
+    const ZeroActionModel = struct {
+        pub const State = struct { v: u8 = 0 };
+        pub const Action = enum(u8) { a };
+        pub const max_actions: usize = 0;
+
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            return out[0..0];
+        }
+        pub fn step(_: *State, _: Action) bool {
+            return false;
+        }
+    };
+
+    var zero_res = try BfsModelCheckerFor(ZeroActionModel).check(alloc, .{});
+    defer zero_res.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.deadlock, zero_res.status);
+    try std.testing.expectEqual(@as(usize, 0), zero_res.invariants_checked);
+
+    const zero_replay = replayTraceFor(ZeroActionModel, &.{}, .{});
+    try std.testing.expectEqual(BfsStatus.deadlock, zero_replay.status);
+
+    // 3. ActionCoverage.writeJson with non-UTF-8 enum names emits unique, parseable JSON keys.
+    const RawEnum = enum(u8) { @"\xff" = 1, @"\xfe" = 2 };
+    var cov: ActionCoverage(RawEnum) = .{};
+    cov.record(.@"\xff");
+    var json_buf: [128]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try cov.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("tag_1").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("tag_2").?.integer);
 }
