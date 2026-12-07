@@ -320,14 +320,19 @@ pub fn SeededRunResult(comptime Action: type) type {
 /// Outcome of perturbing a single top-level `Model.State` field during
 /// `ShadowRunner.auditSensitivity`.
 pub const FieldSensitivityStatus = enum(u8) {
-    /// Perturbing the projected field caused `ShadowRunner.runTrace` to fail as expected.
+    /// Perturbing the projected field caused `ShadowRunner.runTrace` to fail with a
+    /// projection mismatch as expected.
     detected = 0,
     /// Perturbing the projected field went unnoticed (dead/unobserved projection field
     /// or `projectToModel` was never checked during the trace).
     undetected = 1,
-    /// The field type or runtime value had no distinct perturbable value (e.g. `void`,
-    /// `u0`, empty array, single-variant enum, `comptime` field, or opaque slice/pointer).
+    /// The field type or runtime value had no safe perturbable value (e.g. `void`,
+    /// `u0`, empty array, single-variant enum, `comptime` field, opaque pointer/slice,
+    /// or a custom `canonicalView()` type without `perturbForSensitivity` / opt-in).
     skipped_unperturbable = 2,
+    /// Field perturbation was not completed (baseline failed or an unrelated rerun
+    /// error occurred before a projection check could confirm sensitivity).
+    not_run = 3,
 };
 
 /// Per-field result recorded by `ShadowRunner.auditSensitivity`.
@@ -411,6 +416,14 @@ pub fn SensitivityReport(comptime StateT: type) type {
 
         baseline_passed: bool,
         baseline_failure: ?FailureInfo = null,
+        /// Set when an audit could not exhaustively verify all fields (e.g. a
+        /// `canonicalView()` type without `perturbForSensitivity` / opt-in, a deep
+        /// leaf sweep truncated by `max_deep_leaves_per_field`, an unrelated rerun
+        /// error, or zero perturbable fields).
+        incomplete: bool = false,
+        /// First non-projection failure encountered during a perturbation rerun
+        /// (for example `OutOfMemory` when reusing an exhausted allocator).
+        rerun_error: ?FailureInfo = null,
         total_fields: usize = field_count,
         checked_fields: usize = 0,
         detected_fields: usize = 0,
@@ -419,17 +432,19 @@ pub fn SensitivityReport(comptime StateT: type) type {
         all_detected: bool = false,
         fields: [field_count]FieldSensitivity = undefined,
 
-        pub fn expectAllDetected(self: Self) error{ BaselineFailed, UnobservedProjectionField }!void {
+        pub fn expectAllDetected(self: Self) error{ BaselineFailed, UnobservedProjectionField, AuditIncomplete }!void {
             if (!self.baseline_passed) return error.BaselineFailed;
             if (self.undetected_fields > 0) return error.UnobservedProjectionField;
+            if (self.incomplete or self.rerun_error != null or self.checked_fields == 0) return error.AuditIncomplete;
         }
 
         pub fn writeSummary(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.print(
-                "baseline_passed={any} all_detected={any} total_fields={d} checked={d} detected={d} undetected={d} skipped={d}",
+                "baseline_passed={any} all_detected={any} incomplete={any} total_fields={d} checked={d} detected={d} undetected={d} skipped={d}",
                 .{
                     self.baseline_passed,
                     self.all_detected,
+                    self.incomplete,
                     self.total_fields,
                     self.checked_fields,
                     self.detected_fields,
@@ -439,6 +454,9 @@ pub fn SensitivityReport(comptime StateT: type) type {
             );
             if (self.baseline_failure) |f| {
                 try writer.print(" baseline_failure=({f})", .{f});
+            }
+            if (self.rerun_error) |f| {
+                try writer.print(" rerun_error=({f})", .{f});
             }
             if (self.undetected_fields > 0) {
                 try writer.writeAll(" undetected_fields=[");
@@ -459,10 +477,11 @@ pub fn SensitivityReport(comptime StateT: type) type {
 
         pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.print(
-                "{{\"baseline_passed\":{any},\"all_detected\":{any},\"total_fields\":{d},\"checked_fields\":{d},\"detected_fields\":{d},\"undetected_fields\":{d},\"skipped_fields\":{d},\"baseline_failure\":",
+                "{{\"baseline_passed\":{any},\"all_detected\":{any},\"incomplete\":{any},\"total_fields\":{d},\"checked_fields\":{d},\"detected_fields\":{d},\"undetected_fields\":{d},\"skipped_fields\":{d},\"baseline_failure\":",
                 .{
                     self.baseline_passed,
                     self.all_detected,
+                    self.incomplete,
                     self.total_fields,
                     self.checked_fields,
                     self.detected_fields,
@@ -471,6 +490,12 @@ pub fn SensitivityReport(comptime StateT: type) type {
                 },
             );
             if (self.baseline_failure) |f| {
+                try f.writeJson(writer);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"rerun_error\":");
+            if (self.rerun_error) |f| {
                 try f.writeJson(writer);
             } else {
                 try writer.writeAll("null");
@@ -485,11 +510,79 @@ pub fn SensitivityReport(comptime StateT: type) type {
     };
 }
 
-threadlocal var sensitivity_field_target: usize = 0;
-threadlocal var sensitivity_proj_calls: usize = 0;
-threadlocal var sensitivity_perturbed_calls: usize = 0;
-threadlocal var sensitivity_leaf_target: usize = 0;
-threadlocal var sensitivity_deep_array_tail: bool = false;
+const SensitivityTlsState = struct {
+    field_target: usize = 0,
+    proj_calls: usize = 0,
+    perturbed_calls: usize = 0,
+    leaf_target: usize = 0,
+    deep_all_elements: bool = false,
+};
+
+threadlocal var sensitivity_tls: SensitivityTlsState = .{};
+
+fn typeHasCustomView(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"enum", .@"union" => @hasDecl(T, "canonicalView"),
+        else => false,
+    };
+}
+
+fn typeHasCustomPerturbHook(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"enum", .@"union" => @hasDecl(T, "perturbForSensitivity"),
+        else => false,
+    };
+}
+
+fn typeAllowsRawSensitivityPerturbation(comptime T: type) bool {
+    if (!typeHasCustomView(T)) return true;
+    return @hasDecl(T, "sensitivity_allow_raw_perturbation") and T.sensitivity_allow_raw_perturbation;
+}
+
+fn typeIsUnauditedCustomView(comptime T: type) bool {
+    return typeHasCustomView(T) and !typeHasCustomPerturbHook(T) and !typeAllowsRawSensitivityPerturbation(T);
+}
+
+fn customPerturbLeafCount(comptime T: type) usize {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |st| blk: {
+            if (@hasDecl(T, "sensitivity_leaf_count")) break :blk T.sensitivity_leaf_count;
+            var count: usize = 0;
+            inline for (st.field_attrs) |fattr| {
+                if (!fattr.@"comptime") count += 1;
+            }
+            break :blk count;
+        },
+        .@"enum", .@"union" => if (@hasDecl(T, "sensitivity_leaf_count")) T.sensitivity_leaf_count else 1,
+        else => 1,
+    };
+}
+
+fn typeContainsUnauditedCustomView(comptime T: type) bool {
+    if (typeIsUnauditedCustomView(T)) return true;
+    if (typeHasCustomPerturbHook(T)) return false;
+    return switch (@typeInfo(T)) {
+        .optional => |opt| typeContainsUnauditedCustomView(opt.child),
+        .error_union => |eu| typeContainsUnauditedCustomView(eu.payload),
+        .array => |arr| arr.len > 0 and typeContainsUnauditedCustomView(arr.child),
+        .vector => |vec| vec.len > 0 and typeContainsUnauditedCustomView(vec.child),
+        .@"struct" => |st| blk: {
+            inline for (st.field_types, st.field_attrs) |FieldT, fattr| {
+                if (fattr.@"comptime") continue;
+                if (typeContainsUnauditedCustomView(FieldT)) break :blk true;
+            }
+            break :blk false;
+        },
+        .@"union" => |u| blk: {
+            if (u.tag_type == null) break :blk false;
+            inline for (u.field_types) |SubT| {
+                if (typeContainsUnauditedCustomView(SubT)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
 
 fn sensitivityDefaultValue(comptime T: type) ?T {
     return switch (@typeInfo(T)) {
@@ -498,6 +591,18 @@ fn sensitivityDefaultValue(comptime T: type) ?T {
         .int => 0,
         .float => 0.0,
         .optional => @as(T, null),
+        .error_set => |es| blk: {
+            if (es.error_names) |names| {
+                if (names.len == 0) break :blk null;
+                break :blk @field(T, names[0]);
+            }
+            break :blk error.SinebarSensitivityProbeA;
+        },
+        .error_union => |eu| blk: {
+            if (sensitivityDefaultValue(eu.payload)) |v| break :blk v;
+            if (sensitivityDefaultValue(eu.error_set)) |e| break :blk e;
+            break :blk null;
+        },
         .@"enum" => |e| blk: {
             if (e.field_names.len == 0) break :blk null;
             break :blk @field(T, e.field_names[0]);
@@ -508,7 +613,13 @@ fn sensitivityDefaultValue(comptime T: type) ?T {
             const elem = sensitivityDefaultValue(arr.child) orelse break :blk null;
             break :blk @as(T, @splat(elem));
         },
+        .vector => |vec| blk: {
+            if (vec.len == 0) break :blk null;
+            const elem = sensitivityDefaultValue(vec.child) orelse break :blk null;
+            break :blk @as(T, @splat(elem));
+        },
         .@"struct" => |st| blk: {
+            if (typeIsUnauditedCustomView(T)) break :blk null;
             var out: T = undefined;
             inline for (st.field_names, st.field_types, st.field_attrs) |fname, FieldT, fattr| {
                 if (fattr.@"comptime") continue;
@@ -517,6 +628,7 @@ fn sensitivityDefaultValue(comptime T: type) ?T {
             break :blk out;
         },
         .@"union" => |u| blk: {
+            if (typeIsUnauditedCustomView(T)) break :blk null;
             if (u.tag_type == null or u.field_names.len == 0) break :blk null;
             inline for (u.field_names, u.field_types) |fname, FieldT| {
                 if (sensitivityDefaultValue(FieldT)) |v| {
@@ -531,27 +643,47 @@ fn sensitivityDefaultValue(comptime T: type) ?T {
 
 /// Comptime-stable leaf slot count for `T` so sibling fields never shift leaf
 /// indices across steps when an optional toggles or a tagged union changes variant.
-fn comptimeLeafCount(comptime T: type, deep_array_tail: bool) usize {
+fn comptimeLeafCount(comptime T: type, deep_all_elements: bool) usize {
+    if (comptime typeIsUnauditedCustomView(T)) return 0;
+    if (comptime typeHasCustomPerturbHook(T)) return customPerturbLeafCount(T);
     return switch (@typeInfo(T)) {
         .bool, .float => 1,
         .int => |info| if (info.bits == 0) 0 else 1,
+        .error_set => |es| if (es.error_names) |names| (if (names.len >= 2) 1 else 0) else 1,
+        .error_union => |eu| blk: {
+            const has_err_slot: usize = if (@typeInfo(eu.error_set).error_set.error_names) |names|
+                (if (names.len >= 1) 1 else 0)
+            else
+                1;
+            break :blk has_err_slot +| comptimeLeafCount(eu.payload, deep_all_elements);
+        },
         .@"enum" => |e| blk: {
             if (e.field_names.len >= 2) break :blk 1;
             if (e.mode != .exhaustive and @typeInfo(e.tag_type).int.bits > 0) break :blk 1;
             break :blk 0;
         },
-        .optional => |opt| 1 + comptimeLeafCount(opt.child, deep_array_tail),
+        .optional => |opt| 1 +| comptimeLeafCount(opt.child, deep_all_elements),
         .array => |arr| blk: {
             if (arr.len == 0) break :blk 0;
-            const elem_leaves = comptimeLeafCount(arr.child, deep_array_tail);
-            if (deep_array_tail and arr.len > 1) break :blk elem_leaves * 2;
+            const elem_leaves = comptimeLeafCount(arr.child, deep_all_elements);
+            if (deep_all_elements) {
+                break :blk std.math.mul(usize, arr.len, elem_leaves) catch std.math.maxInt(usize);
+            }
+            break :blk elem_leaves;
+        },
+        .vector => |vec| blk: {
+            if (vec.len == 0) break :blk 0;
+            const elem_leaves = comptimeLeafCount(vec.child, deep_all_elements);
+            if (deep_all_elements) {
+                break :blk std.math.mul(usize, vec.len, elem_leaves) catch std.math.maxInt(usize);
+            }
             break :blk elem_leaves;
         },
         .@"struct" => |st| blk: {
             var total: usize = 0;
             inline for (st.field_types, st.field_attrs) |FieldT, fattr| {
                 if (fattr.@"comptime") continue;
-                total += comptimeLeafCount(FieldT, deep_array_tail);
+                total +|= comptimeLeafCount(FieldT, deep_all_elements);
             }
             break :blk total;
         },
@@ -560,26 +692,52 @@ fn comptimeLeafCount(comptime T: type, deep_array_tail: bool) usize {
             const tag_slots: usize = if (u.field_names.len >= 2) 1 else 0;
             var max_payload: usize = 0;
             inline for (u.field_types) |SubT| {
-                const sub_leaves = comptimeLeafCount(SubT, deep_array_tail);
+                const sub_leaves = comptimeLeafCount(SubT, deep_all_elements);
                 if (sub_leaves > max_payload) max_payload = sub_leaves;
             }
-            break :blk tag_slots + max_payload;
+            break :blk tag_slots +| max_payload;
         },
         else => 0,
     };
 }
 
-fn topLevelFieldLeafCount(comptime StateT: type, comptime field_index: usize, deep_array_tail: bool) usize {
+fn topLevelFieldLeafCount(comptime StateT: type, comptime field_index: usize, deep_all_elements: bool) usize {
+    if (comptime typeIsUnauditedCustomView(StateT)) return 0;
+    if (comptime typeHasCustomPerturbHook(StateT)) return 1;
     return switch (@typeInfo(StateT)) {
         .@"struct" => |st| if (st.field_attrs[field_index].@"comptime")
             0
         else
-            comptimeLeafCount(st.field_types[field_index], deep_array_tail),
-        else => comptimeLeafCount(StateT, deep_array_tail),
+            comptimeLeafCount(st.field_types[field_index], deep_all_elements),
+        else => comptimeLeafCount(StateT, deep_all_elements),
     };
 }
 
-fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize, deep_array_tail: bool) bool {
+fn topLevelFieldHasUnauditedView(comptime StateT: type, comptime field_index: usize) bool {
+    if (comptime typeIsUnauditedCustomView(StateT)) return true;
+    if (comptime typeHasCustomPerturbHook(StateT)) return false;
+    return switch (@typeInfo(StateT)) {
+        .@"struct" => |st| if (st.field_attrs[field_index].@"comptime")
+            false
+        else
+            typeContainsUnauditedCustomView(st.field_types[field_index]),
+        else => typeContainsUnauditedCustomView(StateT),
+    };
+}
+
+fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize, deep_all_elements: bool) bool {
+    if (cursor.* == std.math.maxInt(usize)) return false;
+    if (comptime typeIsUnauditedCustomView(T)) return false;
+    if (comptime typeHasCustomPerturbHook(T)) {
+        const count = comptime customPerturbLeafCount(T);
+        const base = cursor.*;
+        const end = base +| count;
+        cursor.* = end;
+        if (target_leaf >= base and target_leaf < end) {
+            return T.perturbForSensitivity(ptr, target_leaf - base);
+        }
+        return false;
+    }
     switch (@typeInfo(T)) {
         .bool => {
             const idx = cursor.*;
@@ -619,6 +777,74 @@ fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize,
             }
             return false;
         },
+        .error_set => |es| {
+            if (es.error_names) |names| {
+                if (names.len < 2) return false;
+                const idx = cursor.*;
+                cursor.* += 1;
+                if (idx == target_leaf) {
+                    inline for (names) |name| {
+                        const cand: T = @field(T, name);
+                        if (cand != ptr.*) {
+                            ptr.* = cand;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            } else {
+                const idx = cursor.*;
+                cursor.* += 1;
+                if (idx == target_leaf) {
+                    ptr.* = if (ptr.* == error.SinebarSensitivityProbeA)
+                        error.SinebarSensitivityProbeB
+                    else
+                        error.SinebarSensitivityProbeA;
+                    return true;
+                }
+                return false;
+            }
+        },
+        .error_union => |eu| {
+            const has_err_slot: usize = if (@typeInfo(eu.error_set).error_set.error_names) |names|
+                (if (names.len >= 1) 1 else 0)
+            else
+                1;
+            const base = cursor.*;
+            const end = base +| has_err_slot +| comptimeLeafCount(eu.payload, deep_all_elements);
+            if (has_err_slot == 1 and target_leaf == base) {
+                cursor.* = end;
+                if (ptr.*) |_| {
+                    if (comptime sensitivityDefaultValue(eu.error_set)) |e| {
+                        ptr.* = e;
+                        return true;
+                    }
+                    return false;
+                } else |cur_err| {
+                    if (comptime sensitivityDefaultValue(eu.payload)) |v| {
+                        ptr.* = v;
+                        return true;
+                    }
+                    var err_val: eu.error_set = cur_err;
+                    var err_cursor: usize = 0;
+                    if (perturbNthLeaf(eu.error_set, &err_val, 0, &err_cursor, deep_all_elements)) {
+                        ptr.* = err_val;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            if (target_leaf >= base +| has_err_slot and target_leaf < end) {
+                if (ptr.*) |*inner| {
+                    var inner_cursor = base +| has_err_slot;
+                    const hit = perturbNthLeaf(eu.payload, inner, target_leaf, &inner_cursor, deep_all_elements);
+                    cursor.* = end;
+                    return hit;
+                } else |_| {}
+            }
+            cursor.* = end;
+            return false;
+        },
         .@"enum" => |e| {
             if (e.field_names.len >= 2) {
                 const idx = cursor.*;
@@ -655,7 +881,7 @@ fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize,
         },
         .optional => |opt| {
             const base = cursor.*;
-            const end = base + 1 + comptimeLeafCount(opt.child, deep_array_tail);
+            const end = base +| 1 +| comptimeLeafCount(opt.child, deep_all_elements);
             if (target_leaf == base) {
                 cursor.* = end;
                 if (ptr.* != null) {
@@ -670,7 +896,7 @@ fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize,
             if (target_leaf > base and target_leaf < end) {
                 if (ptr.*) |*inner| {
                     var inner_cursor = base + 1;
-                    const hit = perturbNthLeaf(opt.child, inner, target_leaf, &inner_cursor, deep_array_tail);
+                    const hit = perturbNthLeaf(opt.child, inner, target_leaf, &inner_cursor, deep_all_elements);
                     cursor.* = end;
                     return hit;
                 }
@@ -680,21 +906,55 @@ fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize,
         },
         .array => |arr| {
             if (arr.len == 0) return false;
-            if (perturbNthLeaf(arr.child, &ptr.*[0], target_leaf, cursor, deep_array_tail)) {
-                return true;
+            const elem_leaves = comptimeLeafCount(arr.child, deep_all_elements);
+            if (elem_leaves == 0) return false;
+            if (!deep_all_elements) {
+                return perturbNthLeaf(arr.child, &ptr.*[0], target_leaf, cursor, false);
             }
-            if (deep_array_tail and arr.len > 1) {
-                if (perturbNthLeaf(arr.child, &ptr.*[arr.len - 1], target_leaf, cursor, deep_array_tail)) {
+            const base = cursor.*;
+            const total = std.math.mul(usize, arr.len, elem_leaves) catch std.math.maxInt(usize);
+            if (target_leaf >= base and target_leaf - base < total) {
+                const rel = target_leaf - base;
+                const elem_idx = rel / elem_leaves;
+                var elem_cursor = base + elem_idx * elem_leaves;
+                const hit = perturbNthLeaf(arr.child, &ptr.*[elem_idx], target_leaf, &elem_cursor, true);
+                cursor.* = base +| total;
+                return hit;
+            }
+            cursor.* = base +| total;
+            return false;
+        },
+        .vector => |vec| {
+            if (vec.len == 0) return false;
+            const elem_leaves = comptimeLeafCount(vec.child, deep_all_elements);
+            if (elem_leaves == 0) return false;
+            var arr_val: [vec.len]vec.child = ptr.*;
+            if (!deep_all_elements) {
+                if (perturbNthLeaf(vec.child, &arr_val[0], target_leaf, cursor, false)) {
+                    ptr.* = arr_val;
                     return true;
                 }
+                return false;
             }
+            const base = cursor.*;
+            const total = std.math.mul(usize, vec.len, elem_leaves) catch std.math.maxInt(usize);
+            if (target_leaf >= base and target_leaf - base < total) {
+                const rel = target_leaf - base;
+                const elem_idx = rel / elem_leaves;
+                var elem_cursor = base + elem_idx * elem_leaves;
+                const hit = perturbNthLeaf(vec.child, &arr_val[elem_idx], target_leaf, &elem_cursor, true);
+                if (hit) ptr.* = arr_val;
+                cursor.* = base +| total;
+                return hit;
+            }
+            cursor.* = base +| total;
             return false;
         },
         .@"struct" => |st| {
             inline for (st.field_names, st.field_types, st.field_attrs) |fname, FieldT, fattr| {
                 if (fattr.@"comptime") continue;
                 var val: FieldT = @field(ptr.*, fname);
-                if (perturbNthLeaf(FieldT, &val, target_leaf, cursor, deep_array_tail)) {
+                if (perturbNthLeaf(FieldT, &val, target_leaf, cursor, deep_all_elements)) {
                     @field(ptr.*, fname) = val;
                     return true;
                 }
@@ -705,7 +965,7 @@ fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize,
             if (u.tag_type == null) return false;
             const tag_slots: usize = if (u.field_names.len >= 2) 1 else 0;
             const base = cursor.*;
-            const end = base + comptimeLeafCount(T, deep_array_tail);
+            const end = base +| comptimeLeafCount(T, deep_all_elements);
             if (tag_slots == 1 and target_leaf == base) {
                 cursor.* = end;
                 const orig_tag = std.meta.activeTag(ptr.*);
@@ -727,7 +987,7 @@ fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize,
                         if (PayloadT != void) {
                             var val: PayloadT = payload;
                             var inner_cursor = base + tag_slots;
-                            if (perturbNthLeaf(PayloadT, &val, target_leaf, &inner_cursor, deep_array_tail)) {
+                            if (perturbNthLeaf(PayloadT, &val, target_leaf, &inner_cursor, deep_all_elements)) {
                                 ptr.* = @unionInit(T, @tagName(tag), val);
                                 cursor.* = end;
                                 return true;
@@ -748,8 +1008,12 @@ fn perturbTopLevelField(
     state: *StateT,
     field_index: usize,
     target_leaf: usize,
-    deep_array_tail: bool,
+    deep_all_elements: bool,
 ) bool {
+    if (comptime typeIsUnauditedCustomView(StateT)) return false;
+    if (comptime typeHasCustomPerturbHook(StateT)) {
+        return StateT.perturbForSensitivity(state, field_index);
+    }
     var cursor: usize = 0;
     return switch (@typeInfo(StateT)) {
         .@"struct" => |st| blk: {
@@ -757,7 +1021,7 @@ fn perturbTopLevelField(
                 if (field_index == fi) {
                     if (fattr.@"comptime") break :blk false;
                     var val: FieldT = @field(state.*, fname);
-                    if (perturbNthLeaf(FieldT, &val, target_leaf, &cursor, deep_array_tail)) {
+                    if (perturbNthLeaf(FieldT, &val, target_leaf, &cursor, deep_all_elements)) {
                         @field(state.*, fname) = val;
                         break :blk true;
                     }
@@ -767,9 +1031,18 @@ fn perturbTopLevelField(
             break :blk false;
         },
         else => if (field_index == 0)
-            perturbNthLeaf(StateT, state, target_leaf, &cursor, deep_array_tail)
+            perturbNthLeaf(StateT, state, target_leaf, &cursor, deep_all_elements)
         else
             false,
+    };
+}
+
+fn isProjectionMismatchFailure(f: FailureInfo) bool {
+    return switch (f.signature.failure_kind) {
+        .state_mismatch => true,
+        .oom_corruption => f.signature.origin == .sut and
+            !std.mem.eql(u8, f.signature.failed_invariant_id, "oom_allocation_leak"),
+        else => false,
     };
 }
 
@@ -1111,12 +1384,13 @@ fn formatLeafValue(comptime T: type, out: *DetailBuf, value: T) void {
             }
         },
         .vector => |vec| {
+            const arr_val: [vec.len]vec.child = value;
             const max_preview = 8;
             out.appendSlice("{ ");
             const limit = @min(vec.len, max_preview);
             for (0..limit) |i| {
                 if (i > 0) out.appendSlice(", ");
-                formatLeafValue(vec.child, out, value[i]);
+                formatLeafValue(vec.child, out, arr_val[i]);
             }
             if (vec.len > max_preview) out.appendSlice(", ...");
             out.appendSlice(" }");
@@ -1253,10 +1527,12 @@ fn findAndFormatMismatchDetail(
             return false;
         },
         .vector => |vec| {
+            const exp_arr: [vec.len]vec.child = expected;
+            const act_arr: [vec.len]vec.child = actual;
             for (0..vec.len) |idx| {
                 var next_path_buf: [128]u8 = undefined;
                 const next_path = appendIndexPath(&next_path_buf, path, idx);
-                if (findAndFormatMismatchDetail(vec.child, out, next_path, expected[idx], actual[idx])) {
+                if (findAndFormatMismatchDetail(vec.child, out, next_path, exp_arr[idx], act_arr[idx])) {
                     return true;
                 }
             }
@@ -2665,16 +2941,16 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             }
 
             pub fn projectToModel(self: *const @This()) StateT {
-                sensitivity_proj_calls += 1;
+                sensitivity_tls.proj_calls += 1;
                 var projected = self.inner.projectToModel();
                 if (perturbTopLevelField(
                     StateT,
                     &projected,
-                    sensitivity_field_target,
-                    sensitivity_leaf_target,
-                    sensitivity_deep_array_tail,
+                    sensitivity_tls.field_target,
+                    sensitivity_tls.leaf_target,
+                    sensitivity_tls.deep_all_elements,
                 )) {
-                    sensitivity_perturbed_calls += 1;
+                    sensitivity_tls.perturbed_calls += 1;
                 }
                 return projected;
             }
@@ -2687,6 +2963,14 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
         /// by a custom `State.canonicalView()`, or vacuous harnesses where `projectToModel` is
         /// never checked). Deeper nested-leaf sweeps are automatically enabled when
         /// `AuditProfile.deep` is active.
+        ///
+        /// Safety contract for `canonicalView()`: types declaring `canonicalView()` may have
+        /// cross-field invariants (e.g. `items[0..self.len]`) where raw field mutation would
+        /// panic or read out of bounds. Such types are never blindly mutated; implement
+        /// `pub fn perturbForSensitivity(self: *Self, field_index: usize) bool` for
+        /// validity-preserving mutations, or declare
+        /// `pub const sensitivity_allow_raw_perturbation = true;` if `canonicalView()` is
+        /// total over arbitrary raw field values. Otherwise the report is marked `incomplete`.
         pub fn auditSensitivity(
             steps: []const Step,
             config: ShadowConfig,
@@ -2701,6 +2985,9 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             config: ShadowConfig,
             sensitivity_config: SensitivityConfig,
         ) SensitivityReport(StateT) {
+            const saved_tls = sensitivity_tls;
+            defer sensitivity_tls = saved_tls;
+
             const Report = SensitivityReport(StateT);
             const field_count = comptime sensitivityFieldCount(StateT);
 
@@ -2715,7 +3002,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 };
                 report.fields[fi] = .{
                     .name = fname,
-                    .status = .skipped_unperturbable,
+                    .status = .not_run,
                 };
             }
 
@@ -2728,6 +3015,16 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             }
             report.baseline_passed = true;
 
+            if (comptime typeIsUnauditedCustomView(StateT)) {
+                inline for (0..field_count) |fi| {
+                    report.fields[fi].status = .skipped_unperturbable;
+                }
+                report.skipped_fields = field_count;
+                report.incomplete = true;
+                report.all_detected = false;
+                return report;
+            }
+
             const max_leaves: usize = @max(sensitivity_config.max_deep_leaves_per_field, 1);
 
             const ProxyRunner = ShadowRunner(Model, PerturbingSutProxy, Action);
@@ -2735,48 +3032,77 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             inline for (0..field_count) |fi| {
                 var any_leaf_perturbed = false;
                 var any_leaf_undetected = false;
+                var any_rerun_error = false;
                 var any_proj_calls = false;
                 var first_detected_kind: ?FailureKind = null;
                 var first_detected_id: [FieldSensitivity.max_detected_id_len]u8 = @splat(0);
                 var first_detected_id_len: usize = 0;
 
+                const has_unaudited_nested = comptime topLevelFieldHasUnauditedView(StateT, fi);
+                if (has_unaudited_nested) report.incomplete = true;
+
                 const total_leaves = topLevelFieldLeafCount(StateT, fi, sensitivity_config.deep_nested);
                 const leaf_limit: usize = @min(total_leaves, max_leaves);
+                if (sensitivity_config.deep_nested and total_leaves > max_leaves) {
+                    report.incomplete = true;
+                }
 
                 var leaf_idx: usize = 0;
                 while (leaf_idx < leaf_limit) : (leaf_idx += 1) {
-                    sensitivity_field_target = fi;
-                    sensitivity_proj_calls = 0;
-                    sensitivity_perturbed_calls = 0;
-                    sensitivity_leaf_target = leaf_idx;
-                    sensitivity_deep_array_tail = sensitivity_config.deep_nested;
+                    sensitivity_tls = .{
+                        .field_target = fi,
+                        .proj_calls = 0,
+                        .perturbed_calls = 0,
+                        .leaf_target = leaf_idx,
+                        .deep_all_elements = sensitivity_config.deep_nested,
+                    };
 
                     const proxy_summary = ProxyRunner.runTrace(steps, config);
-                    if (sensitivity_proj_calls > 0) any_proj_calls = true;
-
-                    if (sensitivity_perturbed_calls == 0) {
-                        // This structural leaf was inactive (e.g. null optional or void union
-                        // variant); continue so sibling leaves with fixed indices are still tested.
-                        continue;
-                    }
-                    any_leaf_perturbed = true;
+                    if (sensitivity_tls.proj_calls > 0) any_proj_calls = true;
 
                     if (proxy_summary.passed) {
+                        if (sensitivity_tls.perturbed_calls == 0) {
+                            // This structural leaf was inactive (e.g. null optional or void union
+                            // variant); continue so sibling leaves with fixed indices are still tested.
+                            continue;
+                        }
+                        any_leaf_perturbed = true;
                         any_leaf_undetected = true;
                         break;
-                    } else if (first_detected_kind == null) {
-                        if (proxy_summary.failure) |f| {
-                            first_detected_kind = f.signature.failure_kind;
-                            const id = f.signature.failed_invariant_id;
-                            const n = @min(id.len, FieldSensitivity.max_detected_id_len);
-                            @memcpy(first_detected_id[0..n], id[0..n]);
-                            first_detected_id_len = n;
+                    } else {
+                        const is_proj_mismatch = if (proxy_summary.failure) |f|
+                            isProjectionMismatchFailure(f)
+                        else
+                            false;
+                        if (sensitivity_tls.perturbed_calls == 0 or !is_proj_mismatch) {
+                            // Unrelated rerun error (e.g. stateful allocator exhaustion) must not
+                            // be misclassified as field detection.
+                            any_rerun_error = true;
+                            report.incomplete = true;
+                            if (report.rerun_error == null) report.rerun_error = proxy_summary.failure;
+                            break;
+                        }
+                        any_leaf_perturbed = true;
+                        if (first_detected_kind == null) {
+                            if (proxy_summary.failure) |f| {
+                                first_detected_kind = f.signature.failure_kind;
+                                const id = f.signature.failed_invariant_id;
+                                const n = @min(id.len, FieldSensitivity.max_detected_id_len);
+                                @memcpy(first_detected_id[0..n], id[0..n]);
+                                first_detected_id_len = n;
+                            }
                         }
                     }
                     if (!sensitivity_config.deep_nested) break;
                 }
 
-                if (total_leaves == 0) {
+                if (!sensitivity_config.deep_nested and total_leaves > max_leaves and !any_leaf_perturbed and !any_rerun_error and any_proj_calls) {
+                    report.incomplete = true;
+                }
+
+                if (any_rerun_error) {
+                    report.fields[fi].status = .not_run;
+                } else if (total_leaves == 0) {
                     report.fields[fi].status = .skipped_unperturbable;
                     report.skipped_fields += 1;
                 } else if (!any_proj_calls) {
@@ -2800,7 +3126,11 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 }
             }
 
-            report.all_detected = report.baseline_passed and report.undetected_fields == 0;
+            if (report.checked_fields == 0) report.incomplete = true;
+            report.all_detected = report.baseline_passed and
+                !report.incomplete and
+                report.undetected_fields == 0 and
+                report.checked_fields > 0;
             return report;
         }
     };
