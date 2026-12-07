@@ -93,6 +93,10 @@ pub const FailureInfo = struct {
     initial_state_failure: bool = false,
     signature: FailureSignature,
     oom_injected: bool = false,
+    /// Set when this failure came directly from a `canonicalEql(projected, model)`
+    /// mismatch (initial state, post-step, or post-OOM), distinguishing projection
+    /// mismatches from allocation leaks or invariant violations without matching strings.
+    projection_mismatch: bool = false,
     /// Concise human-readable diff of the first differing field's expected
     /// (Model) vs. projected (SUT) value on projection mismatches (e.g.,
     /// `"shots[3].tombstoned: expected=false projected=true"`).
@@ -545,16 +549,33 @@ fn typeIsUnauditedCustomView(comptime T: type) bool {
 
 fn customPerturbLeafCount(comptime T: type) usize {
     return switch (@typeInfo(T)) {
-        .@"struct" => |st| blk: {
+        .@"struct" => |st| comptime blk: {
             if (@hasDecl(T, "sensitivity_leaf_count")) break :blk T.sensitivity_leaf_count;
             var count: usize = 0;
-            inline for (st.field_attrs) |fattr| {
+            for (st.field_attrs) |fattr| {
                 if (!fattr.@"comptime") count += 1;
             }
             break :blk count;
         },
         .@"enum", .@"union" => if (@hasDecl(T, "sensitivity_leaf_count")) T.sensitivity_leaf_count else 1,
         else => 1,
+    };
+}
+
+fn mapCustomPerturbSlot(comptime T: type, slot_index: usize) usize {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |st| blk: {
+            if (@hasDecl(T, "sensitivity_leaf_count")) break :blk slot_index;
+            comptime var seen: usize = 0;
+            inline for (st.field_attrs, 0..) |fattr, fi| {
+                if (!fattr.@"comptime") {
+                    if (slot_index == seen) break :blk fi;
+                    seen += 1;
+                }
+            }
+            unreachable;
+        },
+        else => slot_index,
     };
 }
 
@@ -619,7 +640,7 @@ fn sensitivityDefaultValue(comptime T: type) ?T {
             break :blk @as(T, @splat(elem));
         },
         .@"struct" => |st| blk: {
-            if (typeIsUnauditedCustomView(T)) break :blk null;
+            if (!typeAllowsRawSensitivityPerturbation(T)) break :blk null;
             var out: T = undefined;
             inline for (st.field_names, st.field_types, st.field_attrs) |fname, FieldT, fattr| {
                 if (fattr.@"comptime") continue;
@@ -628,7 +649,7 @@ fn sensitivityDefaultValue(comptime T: type) ?T {
             break :blk out;
         },
         .@"union" => |u| blk: {
-            if (typeIsUnauditedCustomView(T)) break :blk null;
+            if (!typeAllowsRawSensitivityPerturbation(T)) break :blk null;
             if (u.tag_type == null or u.field_names.len == 0) break :blk null;
             inline for (u.field_names, u.field_types) |fname, FieldT| {
                 if (sensitivityDefaultValue(FieldT)) |v| {
@@ -690,9 +711,16 @@ fn comptimeLeafCount(comptime T: type, deep_all_elements: bool) usize {
         .@"union" => |u| blk: {
             if (u.tag_type == null) break :blk 0;
             const tag_slots: usize = if (u.field_names.len >= 2) 1 else 0;
+            if (deep_all_elements) {
+                var sum_payload: usize = 0;
+                inline for (u.field_types) |SubT| {
+                    sum_payload +|= comptimeLeafCount(SubT, true);
+                }
+                break :blk tag_slots +| sum_payload;
+            }
             var max_payload: usize = 0;
             inline for (u.field_types) |SubT| {
-                const sub_leaves = comptimeLeafCount(SubT, deep_all_elements);
+                const sub_leaves = comptimeLeafCount(SubT, false);
                 if (sub_leaves > max_payload) max_payload = sub_leaves;
             }
             break :blk tag_slots +| max_payload;
@@ -730,11 +758,13 @@ fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize,
     if (comptime typeIsUnauditedCustomView(T)) return false;
     if (comptime typeHasCustomPerturbHook(T)) {
         const count = comptime customPerturbLeafCount(T);
+        if (count == 0) return false;
         const base = cursor.*;
         const end = base +| count;
         cursor.* = end;
         if (target_leaf >= base and target_leaf < end) {
-            return T.perturbForSensitivity(ptr, target_leaf - base);
+            const mapped_idx = mapCustomPerturbSlot(T, target_leaf - base);
+            return T.perturbForSensitivity(ptr, mapped_idx);
         }
         return false;
     }
@@ -980,17 +1010,29 @@ fn perturbNthLeaf(comptime T: type, ptr: *T, target_leaf: usize, cursor: *usize,
                 }
                 return false;
             }
-            if (target_leaf >= base + tag_slots and target_leaf < end) {
+            if (target_leaf >= base +| tag_slots and target_leaf < end) {
                 switch (ptr.*) {
                     inline else => |payload, tag| {
                         const PayloadT = @TypeOf(payload);
                         if (PayloadT != void) {
-                            var val: PayloadT = payload;
-                            var inner_cursor = base + tag_slots;
-                            if (perturbNthLeaf(PayloadT, &val, target_leaf, &inner_cursor, deep_all_elements)) {
-                                ptr.* = @unionInit(T, @tagName(tag), val);
-                                cursor.* = end;
-                                return true;
+                            const variant_offset: usize = if (deep_all_elements) blk: {
+                                var off: usize = 0;
+                                inline for (u.field_names, u.field_types) |fname, SubT| {
+                                    if (comptime std.mem.eql(u8, fname, @tagName(tag))) break :blk off;
+                                    off +|= comptimeLeafCount(SubT, true);
+                                }
+                                break :blk off;
+                            } else 0;
+                            const variant_base = base +| tag_slots +| variant_offset;
+                            const variant_end = variant_base +| comptimeLeafCount(PayloadT, deep_all_elements);
+                            if (target_leaf >= variant_base and target_leaf < variant_end) {
+                                var val: PayloadT = payload;
+                                var inner_cursor = variant_base;
+                                if (perturbNthLeaf(PayloadT, &val, target_leaf, &inner_cursor, deep_all_elements)) {
+                                    ptr.* = @unionInit(T, @tagName(tag), val);
+                                    cursor.* = end;
+                                    return true;
+                                }
                             }
                         }
                     },
@@ -1038,12 +1080,7 @@ fn perturbTopLevelField(
 }
 
 fn isProjectionMismatchFailure(f: FailureInfo) bool {
-    return switch (f.signature.failure_kind) {
-        .state_mismatch => true,
-        .oom_corruption => f.signature.origin == .sut and
-            !std.mem.eql(u8, f.signature.failed_invariant_id, "oom_allocation_leak"),
-        else => false,
-    };
+    return f.projection_mismatch;
 }
 
 fn ModelStateType(comptime Model: type) type {
@@ -2085,6 +2122,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .failure = .{
                             .step_index = 0,
                             .initial_state_failure = true,
+                            .projection_mismatch = true,
                             .signature = .{
                                 .failure_kind = .state_mismatch,
                                 .origin = .sut,
@@ -2243,6 +2281,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         .failure = .{
                             .step_index = idx,
                             .oom_injected = true,
+                            .projection_mismatch = true,
                             .signature = .{
                                 .failure_kind = .oom_corruption,
                                 .origin = .sut,
@@ -2388,6 +2427,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     .failure = .{
                         .step_index = idx,
                         .oom_injected = odo.oom_injected,
+                        .projection_mismatch = true,
                         .signature = .{
                             .failure_kind = .state_mismatch,
                             .origin = .sut,
@@ -2954,6 +2994,10 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 }
                 return projected;
             }
+
+            pub fn checkInvariants(self: *const @This(), id_buf: []u8) ?[]const u8 {
+                return checkSutInvariants(Sut, &self.inner, id_buf);
+            }
         };
 
         /// Audits projection sensitivity by perturbing each top-level `Model.State` field
@@ -3025,104 +3069,110 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 return report;
             }
 
-            const max_leaves: usize = @max(sensitivity_config.max_deep_leaves_per_field, 1);
+            const deep_leaf_budget: usize = sensitivity_config.max_deep_leaves_per_field;
 
             const ProxyRunner = ShadowRunner(Model, PerturbingSutProxy, Action);
+            var halted_on_rerun_error = false;
 
             inline for (0..field_count) |fi| {
-                var any_leaf_perturbed = false;
-                var any_leaf_undetected = false;
-                var any_rerun_error = false;
-                var any_proj_calls = false;
-                var first_detected_kind: ?FailureKind = null;
-                var first_detected_id: [FieldSensitivity.max_detected_id_len]u8 = @splat(0);
-                var first_detected_id_len: usize = 0;
+                if (!halted_on_rerun_error) {
+                    var any_leaf_perturbed = false;
+                    var any_leaf_undetected = false;
+                    var any_rerun_error = false;
+                    var any_proj_calls = false;
+                    var first_detected_kind: ?FailureKind = null;
+                    var first_detected_id: [FieldSensitivity.max_detected_id_len]u8 = @splat(0);
+                    var first_detected_id_len: usize = 0;
 
-                const has_unaudited_nested = comptime topLevelFieldHasUnauditedView(StateT, fi);
-                if (has_unaudited_nested) report.incomplete = true;
+                    const has_unaudited_nested = comptime topLevelFieldHasUnauditedView(StateT, fi);
+                    if (has_unaudited_nested) report.incomplete = true;
 
-                const total_leaves = topLevelFieldLeafCount(StateT, fi, sensitivity_config.deep_nested);
-                const leaf_limit: usize = @min(total_leaves, max_leaves);
-                if (sensitivity_config.deep_nested and total_leaves > max_leaves) {
-                    report.incomplete = true;
-                }
+                    const total_leaves = topLevelFieldLeafCount(StateT, fi, sensitivity_config.deep_nested);
+                    const leaf_limit: usize = if (sensitivity_config.deep_nested)
+                        @min(total_leaves, deep_leaf_budget)
+                    else
+                        total_leaves;
+                    if (sensitivity_config.deep_nested and total_leaves > deep_leaf_budget) {
+                        report.incomplete = true;
+                    }
 
-                var leaf_idx: usize = 0;
-                while (leaf_idx < leaf_limit) : (leaf_idx += 1) {
-                    sensitivity_tls = .{
-                        .field_target = fi,
-                        .proj_calls = 0,
-                        .perturbed_calls = 0,
-                        .leaf_target = leaf_idx,
-                        .deep_all_elements = sensitivity_config.deep_nested,
-                    };
+                    var leaf_idx: usize = 0;
+                    while (leaf_idx < leaf_limit) : (leaf_idx += 1) {
+                        sensitivity_tls = .{
+                            .field_target = fi,
+                            .proj_calls = 0,
+                            .perturbed_calls = 0,
+                            .leaf_target = leaf_idx,
+                            .deep_all_elements = sensitivity_config.deep_nested,
+                        };
 
-                    const proxy_summary = ProxyRunner.runTrace(steps, config);
-                    if (sensitivity_tls.proj_calls > 0) any_proj_calls = true;
+                        const proxy_summary = ProxyRunner.runTrace(steps, config);
+                        if (sensitivity_tls.proj_calls > 0) any_proj_calls = true;
 
-                    if (proxy_summary.passed) {
-                        if (sensitivity_tls.perturbed_calls == 0) {
-                            // This structural leaf was inactive (e.g. null optional or void union
-                            // variant); continue so sibling leaves with fixed indices are still tested.
-                            continue;
-                        }
-                        any_leaf_perturbed = true;
-                        any_leaf_undetected = true;
-                        break;
-                    } else {
-                        const is_proj_mismatch = if (proxy_summary.failure) |f|
-                            isProjectionMismatchFailure(f)
-                        else
-                            false;
-                        if (sensitivity_tls.perturbed_calls == 0 or !is_proj_mismatch) {
-                            // Unrelated rerun error (e.g. stateful allocator exhaustion) must not
-                            // be misclassified as field detection.
-                            any_rerun_error = true;
-                            report.incomplete = true;
-                            if (report.rerun_error == null) report.rerun_error = proxy_summary.failure;
+                        if (proxy_summary.passed) {
+                            if (sensitivity_tls.perturbed_calls == 0) {
+                                // This structural leaf was inactive (e.g. null optional or void union
+                                // variant); continue so sibling leaves with fixed indices are still tested.
+                                continue;
+                            }
+                            any_leaf_perturbed = true;
+                            any_leaf_undetected = true;
                             break;
-                        }
-                        any_leaf_perturbed = true;
-                        if (first_detected_kind == null) {
-                            if (proxy_summary.failure) |f| {
-                                first_detected_kind = f.signature.failure_kind;
-                                const id = f.signature.failed_invariant_id;
-                                const n = @min(id.len, FieldSensitivity.max_detected_id_len);
-                                @memcpy(first_detected_id[0..n], id[0..n]);
-                                first_detected_id_len = n;
+                        } else {
+                            const is_proj_mismatch = if (proxy_summary.failure) |f|
+                                isProjectionMismatchFailure(f)
+                            else
+                                false;
+                            if (sensitivity_tls.perturbed_calls == 0 or !is_proj_mismatch) {
+                                // Unrelated rerun error (e.g. stateful allocator exhaustion) must not
+                                // be misclassified as field detection.
+                                any_rerun_error = true;
+                                report.incomplete = true;
+                                if (report.rerun_error == null) report.rerun_error = proxy_summary.failure;
+                                break;
+                            }
+                            any_leaf_perturbed = true;
+                            if (first_detected_kind == null) {
+                                if (proxy_summary.failure) |f| {
+                                    first_detected_kind = f.signature.failure_kind;
+                                    const id = f.signature.failed_invariant_id;
+                                    const n = @min(id.len, FieldSensitivity.max_detected_id_len);
+                                    @memcpy(first_detected_id[0..n], id[0..n]);
+                                    first_detected_id_len = n;
+                                }
                             }
                         }
+                        if (!sensitivity_config.deep_nested) break;
                     }
-                    if (!sensitivity_config.deep_nested) break;
-                }
 
-                if (!sensitivity_config.deep_nested and total_leaves > max_leaves and !any_leaf_perturbed and !any_rerun_error and any_proj_calls) {
-                    report.incomplete = true;
-                }
-
-                if (any_rerun_error) {
-                    report.fields[fi].status = .not_run;
-                } else if (total_leaves == 0) {
-                    report.fields[fi].status = .skipped_unperturbable;
-                    report.skipped_fields += 1;
-                } else if (!any_proj_calls) {
-                    // projectToModel was never checked during the trace.
-                    report.fields[fi].status = .undetected;
-                    report.checked_fields += 1;
-                    report.undetected_fields += 1;
-                } else if (!any_leaf_perturbed) {
-                    report.fields[fi].status = .skipped_unperturbable;
-                    report.skipped_fields += 1;
-                } else if (any_leaf_undetected) {
-                    report.fields[fi].status = .undetected;
-                    report.checked_fields += 1;
-                    report.undetected_fields += 1;
-                } else {
-                    report.fields[fi].status = .detected;
-                    report.fields[fi].failure_kind = first_detected_kind;
-                    report.fields[fi].setDetectedId(first_detected_id[0..first_detected_id_len]);
-                    report.checked_fields += 1;
-                    report.detected_fields += 1;
+                    if (any_rerun_error) {
+                        report.fields[fi].status = .not_run;
+                        halted_on_rerun_error = true;
+                    } else if (total_leaves == 0) {
+                        report.fields[fi].status = .skipped_unperturbable;
+                        report.skipped_fields += 1;
+                    } else if (leaf_limit == 0) {
+                        // Deep leaf budget was 0 for a perturbable field; leave .not_run and incomplete.
+                        report.fields[fi].status = .not_run;
+                    } else if (!any_proj_calls) {
+                        // projectToModel was never checked during the trace.
+                        report.fields[fi].status = .undetected;
+                        report.checked_fields += 1;
+                        report.undetected_fields += 1;
+                    } else if (!any_leaf_perturbed) {
+                        report.fields[fi].status = .skipped_unperturbable;
+                        report.skipped_fields += 1;
+                    } else if (any_leaf_undetected) {
+                        report.fields[fi].status = .undetected;
+                        report.checked_fields += 1;
+                        report.undetected_fields += 1;
+                    } else {
+                        report.fields[fi].status = .detected;
+                        report.fields[fi].failure_kind = first_detected_kind;
+                        report.fields[fi].setDetectedId(first_detected_id[0..first_detected_id_len]);
+                        report.checked_fields += 1;
+                        report.detected_fields += 1;
+                    }
                 }
             }
 
