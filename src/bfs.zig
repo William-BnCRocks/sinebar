@@ -31,6 +31,108 @@ pub fn BfsConfig(comptime State: type) type {
     };
 }
 
+fn actionTagType(comptime Action: type) ?type {
+    return switch (@typeInfo(Action)) {
+        .@"enum" => |en| if (en.mode == .exhaustive and en.field_names.len > 0 and en.field_names.len <= 64) Action else null,
+        .@"union" => |un| blk: {
+            const Tag = un.tag_type orelse break :blk null;
+            const en = @typeInfo(Tag).@"enum";
+            if (en.mode == .exhaustive and en.field_names.len > 0 and en.field_names.len <= 64) break :blk Tag;
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+fn writeActionLabel(comptime Action: type, writer: *std.Io.Writer, action: Action) std.Io.Writer.Error!void {
+    switch (@typeInfo(Action)) {
+        .@"enum" => try writer.writeAll(@tagName(action)),
+        .@"union" => |un| {
+            if (un.tag_type != null) {
+                try writer.writeAll(@tagName(std.meta.activeTag(action)));
+            } else {
+                try writer.writeAll(@typeName(Action));
+            }
+        },
+        .int => try writer.print("{d}", .{action}),
+        else => try writer.writeAll(@typeName(Action)),
+    }
+}
+
+fn writeActionJsonLabel(comptime Action: type, writer: *std.Io.Writer, action: Action) std.Io.Writer.Error!void {
+    switch (@typeInfo(Action)) {
+        .@"enum" => try trace.writeJsonString(writer, @tagName(action)),
+        .@"union" => |un| {
+            if (un.tag_type != null) {
+                try trace.writeJsonString(writer, @tagName(std.meta.activeTag(action)));
+            } else {
+                try trace.writeJsonString(writer, @typeName(Action));
+            }
+        },
+        .int => {
+            var num_buf: [64]u8 = undefined;
+            const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{action}) catch unreachable;
+            try trace.writeJsonString(writer, num_str);
+        },
+        else => try trace.writeJsonString(writer, @typeName(Action)),
+    }
+}
+
+/// Fixed-capacity, zero-allocation per-action transition coverage counters for
+/// exhaustive enum and tagged-union `Action` types (up to 64 variants).
+pub fn ActionCoverage(comptime Action: type) type {
+    const MaybeTag = actionTagType(Action);
+    if (MaybeTag) |TagT| {
+        const names = @typeInfo(TagT).@"enum".field_names;
+        return struct {
+            pub const has_tags = true;
+            pub const Tag = TagT;
+
+            counts: [names.len]usize = @splat(0),
+
+            fn tagIndex(tag: TagT) usize {
+                inline for (names, 0..) |name, idx| {
+                    if (tag == @field(TagT, name)) return idx;
+                }
+                unreachable;
+            }
+
+            pub fn record(self: *@This(), action: Action) void {
+                const tag: TagT = switch (@typeInfo(Action)) {
+                    .@"enum" => action,
+                    .@"union" => std.meta.activeTag(action),
+                    else => unreachable,
+                };
+                self.counts[tagIndex(tag)] += 1;
+            }
+
+            pub fn countOf(self: @This(), tag: TagT) usize {
+                return self.counts[tagIndex(tag)];
+            }
+
+            pub fn writeJson(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                try writer.writeByte('{');
+                inline for (names, 0..) |name, idx| {
+                    if (idx > 0) try writer.writeByte(',');
+                    try trace.writeJsonString(writer, name);
+                    try writer.print(":{d}", .{self.counts[idx]});
+                }
+                try writer.writeByte('}');
+            }
+        };
+    } else {
+        return struct {
+            pub const has_tags = false;
+
+            pub fn record(_: *@This(), _: Action) void {}
+
+            pub fn writeJson(_: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                try writer.writeAll("{}");
+            }
+        };
+    }
+}
+
 pub fn BfsResult(comptime State: type, comptime Action: type) type {
     const Step = trace.TraceStep(Action);
     return struct {
@@ -38,6 +140,9 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
         explored_states: usize,
         explored_transitions: usize,
         max_depth_reached: u32,
+        invariants_checked: usize = 0,
+        transitions_rejected: usize = 0,
+        action_coverage: ActionCoverage(Action) = .{},
         failed_invariant: ?[]const u8 = null,
         failing_state: ?State = null,
         counterexample: []Step = &.{},
@@ -63,6 +168,67 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
                 return error.InsufficientCoverage;
             }
         }
+
+        /// Writes a concise, zero-allocation human-readable summary of this BFS run.
+        pub fn writeSummary(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print(
+                "bfs status={s} explored_states={d} explored_transitions={d} max_depth={d}",
+                .{
+                    @tagName(self.status),
+                    self.explored_states,
+                    self.explored_transitions,
+                    self.max_depth_reached,
+                },
+            );
+            if (self.failed_invariant) |inv| {
+                try writer.print(" failed_invariant={q}", .{inv});
+            }
+            if (self.counterexample.len > 0) {
+                try writer.print(" counterexample_len={d} actions=[", .{self.counterexample.len});
+                const shown = @min(self.counterexample.len, 16);
+                for (self.counterexample[0..shown], 0..) |step, i| {
+                    if (i > 0) try writer.writeAll(", ");
+                    try writeActionLabel(Action, writer, step.action);
+                }
+                if (self.counterexample.len > shown) {
+                    try writer.print(", ... (+{d})", .{self.counterexample.len - shown});
+                }
+                try writer.writeByte(']');
+            }
+        }
+
+        pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            return self.writeSummary(writer);
+        }
+
+        /// Writes this BFS result as a compact JSON object with zero heap allocation.
+        pub fn writeJson(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.writeAll("{\"status\":");
+            try trace.writeJsonString(writer, @tagName(self.status));
+            try writer.print(
+                ",\"explored_states\":{d},\"explored_transitions\":{d},\"transitions_rejected\":{d},\"invariants_checked\":{d},\"max_depth_reached\":{d},\"failed_invariant\":",
+                .{
+                    self.explored_states,
+                    self.explored_transitions,
+                    self.transitions_rejected,
+                    self.invariants_checked,
+                    self.max_depth_reached,
+                },
+            );
+            if (self.failed_invariant) |inv| {
+                try trace.writeJsonString(writer, inv);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.print(",\"counterexample_len\":{d},\"counterexample_actions\":[", .{self.counterexample.len});
+            for (self.counterexample, 0..) |step, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writeActionJsonLabel(Action, writer, step.action);
+            }
+            try writer.writeAll("],\"action_coverage\":");
+            try self.action_coverage.writeJson(writer);
+            try writer.writeByte('}');
+        }
     };
 }
 
@@ -74,6 +240,38 @@ pub fn ReplayResult(comptime State: type) type {
         /// `0..steps.len - 1` for step failures; `steps.len` for post-trace deadlock.
         failed_step_index: ?usize = null,
         final_state: State,
+
+        pub fn writeSummary(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print("replay status={s}", .{@tagName(self.status)});
+            if (self.failed_step_index) |idx| {
+                try writer.print(" failed_step={d}", .{idx});
+            }
+            if (self.failed_invariant) |inv| {
+                try writer.print(" failed_invariant={q}", .{inv});
+            }
+        }
+
+        pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            return self.writeSummary(writer);
+        }
+
+        pub fn writeJson(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.writeAll("{\"status\":");
+            try trace.writeJsonString(writer, @tagName(self.status));
+            try writer.writeAll(",\"failed_step_index\":");
+            if (self.failed_step_index) |idx| {
+                try writer.print("{d}", .{idx});
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"failed_invariant\":");
+            if (self.failed_invariant) |inv| {
+                try trace.writeJsonString(writer, inv);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeByte('}');
+        }
     };
 }
 
@@ -337,6 +535,11 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     const has_canonicalize = hasCanonicalize(Model);
     const StateContext = BfsStateContext(Model);
     const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
+    comptime {
+        if (max_actions_per_state == 0) {
+            @compileError("bfs: Model.max_actions must be >= 1");
+        }
+    }
     const no_parent: u32 = std.math.maxInt(u32);
     const no_edge: u32 = std.math.maxInt(u32);
 
@@ -647,12 +850,14 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             }
 
             const init_state: State = config.initial_state orelse Model.init();
+            var invariants_checked: usize = 1;
             if (checkStateInvariants(Model, &init_state)) |inv_name| {
                 return .{
                     .status = .safety_violation,
                     .explored_states = 1,
                     .explored_transitions = 0,
                     .max_depth_reached = 0,
+                    .invariants_checked = invariants_checked,
                     .failed_invariant = inv_name,
                     .failing_state = init_state,
                     .counterexample = &.{},
@@ -705,6 +910,8 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
             var queue_head: usize = 0;
             var explored_transitions: usize = 0;
+            var transitions_rejected: usize = 0;
+            var action_coverage: ActionCoverage(Action) = .{};
             var max_depth_reached: u32 = 0;
             var had_unexplored_successor = false;
 
@@ -723,15 +930,24 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
                 var actions_buf: [max_actions_per_state]Action = undefined;
                 const candidate_actions = Model.actions(&curr_state, &actions_buf);
+                if (candidate_actions.len > max_actions_per_state) {
+                    std.debug.panic(
+                        "bfs: Model.actions returned {d} actions, exceeding Model.max_actions ({d}); increase `pub const max_actions` on Model",
+                        .{ candidate_actions.len, max_actions_per_state },
+                    );
+                }
 
                 var accepted_for_state: usize = 0;
                 for (candidate_actions) |action| {
                     var next_state = curr_state;
                     if (!applyModelStep(Model, &next_state, action, faultPlanForAction(Model, action))) {
+                        transitions_rejected += 1;
                         continue;
                     }
                     accepted_for_state += 1;
                     explored_transitions += 1;
+                    action_coverage.record(action);
+                    invariants_checked += 1;
 
                     const violated_inv = checkStateInvariants(Model, &next_state) orelse
                         checkStateTransition(Model, &curr_state, &next_state, action);
@@ -742,6 +958,9 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             .explored_states = visited.count(),
                             .explored_transitions = explored_transitions,
                             .max_depth_reached = max_depth_reached,
+                            .invariants_checked = invariants_checked,
+                            .transitions_rejected = transitions_rejected,
+                            .action_coverage = action_coverage,
                             .failed_invariant = inv_name,
                             .failing_state = next_state,
                             .counterexample = trace_steps,
@@ -759,6 +978,9 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             .explored_states = visited.count(),
                             .explored_transitions = explored_transitions,
                             .max_depth_reached = max_depth_reached,
+                            .invariants_checked = invariants_checked,
+                            .transitions_rejected = transitions_rejected,
+                            .action_coverage = action_coverage,
                             .failing_state = next_state,
                             .counterexample = trace_steps,
                         };
@@ -791,6 +1013,9 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                                     .explored_states = visited.count(),
                                     .explored_transitions = explored_transitions,
                                     .max_depth_reached = max_depth_reached,
+                                    .invariants_checked = invariants_checked,
+                                    .transitions_rejected = transitions_rejected,
+                                    .action_coverage = action_coverage,
                                     .failing_state = cycle.final_state,
                                     .counterexample = cycle.steps,
                                 };
@@ -873,6 +1098,9 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         .explored_states = visited.count(),
                         .explored_transitions = explored_transitions,
                         .max_depth_reached = max_depth_reached,
+                        .invariants_checked = invariants_checked,
+                        .transitions_rejected = transitions_rejected,
+                        .action_coverage = action_coverage,
                         .failing_state = curr_state,
                         .counterexample = trace_steps,
                     };
@@ -889,9 +1117,38 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 .explored_states = visited.count(),
                 .explored_transitions = explored_transitions,
                 .max_depth_reached = max_depth_reached,
+                .invariants_checked = invariants_checked,
+                .transitions_rejected = transitions_rejected,
+                .action_coverage = action_coverage,
             };
         }
     };
+}
+
+/// Convenience wrapper around `BfsModelChecker(Model, Model.Action)` for models
+/// that declare `pub const Action`.
+pub fn BfsModelCheckerFor(comptime Model: type) type {
+    if (!@hasDecl(Model, "Action")) {
+        @compileError("bfs: BfsModelCheckerFor requires Model to declare `pub const Action`");
+    }
+    return BfsModelChecker(Model, Model.Action);
+}
+
+fn modelActionType(comptime Model: type) type {
+    if (!@hasDecl(Model, "Action")) {
+        @compileError("bfs: Model must declare `pub const Action`");
+    }
+    return Model.Action;
+}
+
+/// Convenience wrapper around `replayTrace(Model, Model.Action, ...)` for models
+/// that declare `pub const Action`.
+pub fn replayTraceFor(
+    comptime Model: type,
+    steps: []const trace.TraceStep(modelActionType(Model)),
+    config: BfsConfig(Model.State),
+) ReplayResult(Model.State) {
+    return replayTrace(Model, modelActionType(Model), steps, config);
 }
 
 /// Replays a sequence of `TraceStep(Action)` steps against `Model` from its initial state,
@@ -905,6 +1162,11 @@ pub fn replayTrace(
 ) ReplayResult(Model.State) {
     const State = Model.State;
     const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
+    comptime {
+        if (max_actions_per_state == 0) {
+            @compileError("bfs: Model.max_actions must be >= 1");
+        }
+    }
 
     var state: State = config.initial_state orelse Model.init();
     if (checkStateInvariants(Model, &state)) |inv_name| {
@@ -970,6 +1232,12 @@ pub fn replayTrace(
     if (!isStateTerminal(Model, &state)) {
         var actions_buf: [max_actions_per_state]Action = undefined;
         const candidate_actions = Model.actions(&state, &actions_buf);
+        if (candidate_actions.len > max_actions_per_state) {
+            std.debug.panic(
+                "bfs: Model.actions returned {d} actions, exceeding Model.max_actions ({d}); increase `pub const max_actions` on Model",
+                .{ candidate_actions.len, max_actions_per_state },
+            );
+        }
         var enabled_count: usize = 0;
         for (candidate_actions) |act| {
             var probe = state;
@@ -2013,4 +2281,89 @@ test "BfsModelChecker detects multi-step symmetric permutation livelock at max_d
     });
     try std.testing.expectEqual(BfsStatus.livelock, replay.status);
     try std.testing.expect(hash_mod.canonicalEql(res.failing_state.?, replay.final_state));
+}
+
+test "bfs: BfsResult and ReplayResult writeSummary, writeJson, action coverage, and Model.Action inference" {
+    const Model = struct {
+        pub const Action = enum(u8) { inc, dec, finish };
+        pub const State = struct {
+            val: i8 = 0,
+            done: bool = false,
+        };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.done;
+        }
+
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .inc;
+            out[1] = .dec;
+            out[2] = .finish;
+            return out[0..3];
+        }
+
+        pub fn step(state: *State, action: Action) bool {
+            if (state.done) return false;
+            switch (action) {
+                .inc => {
+                    if (state.val >= 2) return false;
+                    state.val += 1;
+                    return true;
+                },
+                .dec => {
+                    if (state.val <= 0) return false;
+                    state.val -= 1;
+                    return true;
+                },
+                .finish => {
+                    state.done = true;
+                    return true;
+                },
+            }
+        }
+
+        pub fn inv_bounded(state: *const State) bool {
+            return state.val >= 0 and state.val <= 2;
+        }
+    };
+
+    const Checker = BfsModelCheckerFor(Model);
+    var res = try Checker.check(std.testing.allocator, .{ .max_states = 64, .max_depth = 8 });
+    defer res.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(BfsStatus.completed, res.status);
+    try std.testing.expect(res.invariants_checked >= res.explored_transitions + 1);
+    try std.testing.expect(res.transitions_rejected > 0);
+    try std.testing.expect(res.action_coverage.countOf(.inc) > 0);
+    try std.testing.expect(res.action_coverage.countOf(.dec) > 0);
+    try std.testing.expect(res.action_coverage.countOf(.finish) > 0);
+
+    var sum_buf: [256]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&sum_buf);
+    try res.writeSummary(&sw);
+    try std.testing.expect(std.mem.startsWith(u8, sw.buffered(), "bfs status=completed "));
+
+    var json_buf: [512]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try res.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("completed", parsed.value.object.get("status").?.string);
+    const cov_obj = parsed.value.object.get("action_coverage").?.object;
+    try std.testing.expect(cov_obj.get("inc").?.integer > 0);
+    try std.testing.expect(cov_obj.get("finish").?.integer > 0);
+
+    const Step = trace.TraceStep(Model.Action);
+    const replay = replayTraceFor(Model, &.{ Step.init(.inc), Step.init(.finish) }, .{});
+    try std.testing.expectEqual(BfsStatus.completed, replay.status);
+    var rjson_buf: [256]u8 = undefined;
+    var rjw = std.Io.Writer.fixed(&rjson_buf);
+    try replay.writeJson(&rjw);
+    const rparsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, rjw.buffered(), .{});
+    defer rparsed.deinit();
+    try std.testing.expectEqualStrings("completed", rparsed.value.object.get("status").?.string);
 }
