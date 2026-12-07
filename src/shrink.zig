@@ -91,10 +91,10 @@ pub const FailureSignature = struct {
         self.expected_error_code = "";
     }
 
-    /// Formats a human-readable summary of this failure signature for `{f}`.
+    /// Writes a human-readable summary of this failure signature with zero allocation.
     /// String fields (`failed_invariant_id`, `error_code`, `expected_error_code`)
     /// are printed as text rather than raw byte arrays.
-    pub fn format(self: FailureSignature, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn writeSummary(self: FailureSignature, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("kind={s} origin={s} oom={any}", .{
             @tagName(self.failure_kind),
             @tagName(self.origin),
@@ -112,6 +112,32 @@ pub const FailureSignature = struct {
         if (self.exit_code) |code| {
             try writer.print(" exit_code={d}", .{code});
         }
+    }
+
+    /// Formats a human-readable summary of this failure signature for `{f}`.
+    pub fn format(self: FailureSignature, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.writeSummary(writer);
+    }
+
+    /// Writes this failure signature as a compact JSON object with zero allocation.
+    pub fn writeJson(self: FailureSignature, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll("{\"failure_kind\":");
+        try trace.writeJsonString(writer, @tagName(self.failure_kind));
+        try writer.writeAll(",\"origin\":");
+        try trace.writeJsonString(writer, @tagName(self.origin));
+        try writer.print(",\"oom_injected\":{any},\"failed_invariant_id\":", .{self.oom_injected});
+        try trace.writeJsonString(writer, self.failed_invariant_id);
+        try writer.writeAll(",\"error_code\":");
+        try trace.writeJsonString(writer, self.error_code);
+        try writer.writeAll(",\"expected_error_code\":");
+        try trace.writeJsonString(writer, self.expected_error_code);
+        try writer.writeAll(",\"exit_code\":");
+        if (self.exit_code) |code| {
+            try writer.print("{d}", .{code});
+        } else {
+            try writer.writeAll("null");
+        }
+        try writer.writeByte('}');
     }
 };
 
@@ -162,6 +188,36 @@ pub fn ShrinkResult(comptime Action: type) type {
             allocator.free(self.steps);
             self.steps = &.{};
             self.signature.deinitOwned(allocator);
+        }
+
+        pub fn writeSummary(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print("original_len={d} shrunk_len={d} evaluations={d} rejected_other_signature={d} hit_eval_budget={any} signature=({f})", .{
+                self.original_len,
+                self.shrunk_len,
+                self.evaluations,
+                self.rejected_other_signature,
+                self.hit_eval_budget,
+                self.signature,
+            });
+        }
+
+        pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            return self.writeSummary(writer);
+        }
+
+        pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print(
+                "{{\"original_len\":{d},\"shrunk_len\":{d},\"evaluations\":{d},\"rejected_other_signature\":{d},\"hit_eval_budget\":{any},\"signature\":",
+                .{
+                    self.original_len,
+                    self.shrunk_len,
+                    self.evaluations,
+                    self.rejected_other_signature,
+                    self.hit_eval_budget,
+                },
+            );
+            try self.signature.writeJson(writer);
+            try writer.writeByte('}');
         }
     };
 }
@@ -2136,4 +2192,44 @@ test "FailureSignature.format renders readable strings for optional fields" {
         "kind=invariant_violation origin=unspecified oom=false invariant=\"a\\\" expected_error=\\\"b\"",
         quoted_a_str,
     );
+}
+
+test "shrink: FailureSignature and ShrinkResult writeSummary and writeJson produce valid JSON" {
+    const Action = enum(u8) { a };
+    const sig = FailureSignature{
+        .failure_kind = .invariant_violation,
+        .origin = .sut,
+        .oom_injected = true,
+        .failed_invariant_id = "inv_\"quoted\"",
+        .error_code = "OutOfMemory",
+        .exit_code = 42,
+    };
+    const res = ShrinkResult(Action){
+        .steps = &.{},
+        .signature = sig,
+        .original_len = 20,
+        .shrunk_len = 3,
+        .evaluations = 41,
+        .rejected_other_signature = 2,
+        .hit_eval_budget = false,
+    };
+
+    var sum_buf: [256]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&sum_buf);
+    try res.writeSummary(&sw);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "original_len=20 shrunk_len=3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "rejected_other_signature=2") != null);
+
+    var json_buf: [512]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try res.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 20), parsed.value.object.get("original_len").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("shrunk_len").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("rejected_other_signature").?.integer);
+    const sig_obj = parsed.value.object.get("signature").?.object;
+    try std.testing.expectEqualStrings("invariant_violation", sig_obj.get("failure_kind").?.string);
+    try std.testing.expectEqualStrings("inv_\"quoted\"", sig_obj.get("failed_invariant_id").?.string);
+    try std.testing.expectEqual(@as(i64, 42), sig_obj.get("exit_code").?.integer);
 }
