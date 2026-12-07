@@ -1,7 +1,11 @@
 const std = @import("std");
 
-/// Deterministic execution environment, dual virtual clock, step-scoped fault injection, and `SimIo`.
+/// Deterministic execution environment, dual virtual clock, step-scoped fault plans, and failing allocator.
 pub const env = @import("env.zig");
+/// Deterministic fault-injecting `std.Io.Reader` and `std.Io.Writer` stream adapters.
+pub const fault_stream = @import("fault_stream.zig");
+/// Deterministic `std.Io` adapter backed by `VirtualClock` and declarative `HostPolicy`.
+pub const sim_io = @import("sim_io.zig");
 /// Boundary/edge-case value generators for fuzzing and near-limit state seeding.
 pub const poisons = @import("poisons.zig");
 /// Padding-free canonical hashing and structural equality for state deduplication and digests.
@@ -14,8 +18,10 @@ pub const bfs = @import("bfs.zig");
 pub const shrink = @import("shrink.zig");
 /// Two-tier model-to-SUT shadow runner with step-scoped fault injection and shrinking.
 pub const shadow = @import("shadow.zig");
-/// In-process differential oracle (`bit_exact` / ULP) and crash-safe `SBPP` cross-binary driver.
+/// In-process differential oracle (`bit_exact` / ULP) and `SBPP` re-exports.
 pub const diff = @import("diff.zig");
+/// Crash-safe `SBPP` (`sinebar-pipe/1`) out-of-process wire codec and cross-binary driver.
+pub const sbpp = @import("sbpp.zig");
 
 /// Per-run deterministic test environment owning the virtual clock, RNG, odometer, and failing allocator.
 pub const Env = env.Env;
@@ -207,6 +213,8 @@ test "audit profile propagation and budgets" {
 test {
     std.testing.refAllDecls(@This());
     _ = env;
+    _ = fault_stream;
+    _ = sim_io;
     _ = poisons;
     _ = hash;
     _ = trace;
@@ -214,4 +222,5 @@ test {
     _ = shrink;
     _ = shadow;
     _ = diff;
+    _ = sbpp;
 }
