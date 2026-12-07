@@ -1050,15 +1050,13 @@ fn callModelStep(
                 Model.step(state_ptr, clock_ptr, fault_reader_ptr, action);
             }
             return null;
-        } else if (ThirdParam == *env.StepFaultCursor or ThirdParam == *const env.StepFaultCursor) {
-            if (is_err) {
-                Model.step(state_ptr, clock_ptr, &fault_reader_ptr.cursor, action) catch |err| return @errorName(err);
-            } else {
-                Model.step(state_ptr, clock_ptr, &fault_reader_ptr.cursor, action);
-            }
-            return null;
         }
-        @compileError("shadow: 4-arg Model.step third parameter must be *StepFaultReader or *StepFaultCursor");
+        if (is_err) {
+            Model.step(state_ptr, clock_ptr, &fault_reader_ptr.cursor, action) catch |err| return @errorName(err);
+        } else {
+            Model.step(state_ptr, clock_ptr, &fault_reader_ptr.cursor, action);
+        }
+        return null;
     }
     @compileError("shadow: Model.step must take 2, 3, or 4 parameters");
 }
@@ -1450,10 +1448,10 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 &model_faults,
                 step.action,
             );
-            if (model_faults.reachedPlannedStreamFault()) {
+            if (model_faults.reachedInitialPlannedStreamFault()) {
                 faults.model_stream_reached += 1;
             }
-            if (model_faults.reachedPlannedDiskFault()) {
+            if (model_faults.reachedInitialPlannedDiskFault()) {
                 faults.model_disk_reached += 1;
             }
 
@@ -4709,4 +4707,131 @@ test "ShadowRunner passes StepFaultReader to 3-arg and 4-arg Model.step and trac
     try std.testing.expectEqual(@as(usize, 1), r4g.faults.stream_scheduled);
     try std.testing.expectEqual(@as(usize, 1), r4g.faults.sut_stream_reached);
     try std.testing.expectEqual(@as(usize, 0), r4g.faults.model_stream_reached);
+}
+
+test "shadow: 4-arg Model.step preserves cursor pointer coercions" {
+    const ModelOpt = struct {
+        pub const State = struct { resets: u32 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: *const env.VirtualClock, faults: ?*const env.StepFaultCursor, _: u8) void {
+            if (faults) |cursor| {
+                var local_odo: env.StepOdometer = .{};
+                if (cursor.nextStreamOp(&local_odo) == .rst) s.resets += 1;
+            }
+        }
+    };
+    const ModelOpaque = struct {
+        pub const State = ModelOpt.State;
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: *const env.VirtualClock, raw: *anyopaque, _: u8) void {
+            const cursor: *const env.StepFaultCursor = @ptrCast(@alignCast(raw));
+            var local_odo: env.StepOdometer = .{};
+            if (cursor.nextStreamOp(&local_odo) == .rst) s.resets += 1;
+        }
+    };
+    const Sut = struct {
+        resets: u32 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), env_inst: *env.Env, _: u8) void {
+            if (env_inst.nextStreamOp() == .rst) self.resets += 1;
+        }
+        pub fn projectToModel(self: *const @This()) ModelOpt.State {
+            return .{ .resets = self.resets };
+        }
+    };
+
+    const RunnerOpt = ShadowRunner(ModelOpt, Sut, u8);
+    const ro = RunnerOpt.runTrace(&.{
+        RunnerOpt.Step.withFault(1, env.StepFaultPlan.withStreamFault(.rst, 0, 0)),
+    }, .{});
+    try std.testing.expect(ro.passed);
+    try std.testing.expectEqual(@as(usize, 1), ro.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), ro.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 0), ro.faults.model_stream_reached);
+
+    const RunnerOpaque = ShadowRunner(ModelOpaque, Sut, u8);
+    const rp = RunnerOpaque.runTrace(&.{
+        RunnerOpaque.Step.withFault(1, env.StepFaultPlan.withStreamFault(.rst, 0, 0)),
+    }, .{});
+    try std.testing.expect(rp.passed);
+    try std.testing.expectEqual(@as(usize, 1), rp.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), rp.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 0), rp.faults.model_stream_reached);
+}
+
+test "shadow: FaultCoverage ignores in-step StepFaultReader.reset skew" {
+    const Action = enum(u8) {
+        reset_to_fault_on_clean_step,
+        hit_then_reset_to_none,
+        hit_disk_then_reset_to_none,
+    };
+    const Model = struct {
+        pub const State = struct { ops: u32 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, faults: *env.StepFaultReader, action: Action) void {
+            switch (action) {
+                .reset_to_fault_on_clean_step => {
+                    faults.reset(env.StepFaultPlan.withStreamFault(.rst, 0, 0));
+                    _ = faults.nextStreamOp();
+                    s.ops += 1;
+                },
+                .hit_then_reset_to_none => {
+                    _ = faults.nextStreamOp();
+                    faults.reset(.none);
+                    s.ops += 1;
+                },
+                .hit_disk_then_reset_to_none => {
+                    _ = faults.nextDiskOp();
+                    faults.reset(.none);
+                    s.ops += 1;
+                },
+            }
+        }
+    };
+    const Sut = struct {
+        ops: u32 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), env_inst: *env.Env, action: Action) void {
+            switch (action) {
+                .reset_to_fault_on_clean_step => {
+                    self.ops += 1;
+                },
+                .hit_then_reset_to_none => {
+                    _ = env_inst.nextStreamOp();
+                    self.ops += 1;
+                },
+                .hit_disk_then_reset_to_none => {
+                    _ = env_inst.nextDiskOp();
+                    self.ops += 1;
+                },
+            }
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .ops = self.ops };
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+    const res = Runner.runTrace(&.{
+        Runner.Step.init(.reset_to_fault_on_clean_step),
+        Runner.Step.withFault(.hit_then_reset_to_none, env.StepFaultPlan.withStreamFault(.rst, 0, 0)),
+        Runner.Step.withFault(.hit_disk_then_reset_to_none, env.StepFaultPlan.withDiskFault(.fsync_err, 0, 0)),
+    }, .{});
+    try std.testing.expect(res.passed);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.stream_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.sut_stream_reached);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.model_stream_reached);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.disk_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.sut_disk_reached);
+    try std.testing.expectEqual(@as(usize, 1), res.faults.model_disk_reached);
 }
