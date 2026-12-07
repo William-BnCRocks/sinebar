@@ -53,6 +53,33 @@ pub const FailureSignature = struct {
             std.mem.eql(u8, a.expected_error_code, b.expected_error_code);
     }
 
+    /// Computes a deterministic, endian-independent 64-bit hash of all fields.
+    pub fn hash64(self: FailureSignature) u64 {
+        var h = std.hash.Wyhash.init(0x517e_ba70_f1a1_5160);
+        const header = [_]u8{
+            @backingInt(self.failure_kind),
+            @backingInt(self.origin),
+            @intFromBool(self.oom_injected),
+            @intFromBool(self.exit_code != null),
+        };
+        h.update(&header);
+        if (self.exit_code) |code| {
+            const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, code));
+            h.update(&bytes);
+        }
+        const slices = [_][]const u8{
+            self.failed_invariant_id,
+            self.error_code,
+            self.expected_error_code,
+        };
+        for (slices) |s| {
+            const len_bytes = std.mem.toBytes(std.mem.nativeToLittle(u64, @as(u64, s.len)));
+            h.update(&len_bytes);
+            h.update(s);
+        }
+        return h.final();
+    }
+
     pub fn dupe(self: FailureSignature, allocator: std.mem.Allocator) error{OutOfMemory}!FailureSignature {
         const inv = if (self.failed_invariant_id.len > 0)
             try allocator.dupe(u8, self.failed_invariant_id)
@@ -169,6 +196,10 @@ pub const ShrinkError = error{
     SignatureMismatch,
 };
 
+/// Upper bound on distinct alternate `FailureSignature` hashes tracked per
+/// `shrinkTrace` run without additional heap allocation.
+pub const max_tracked_alternate_signatures: usize = 64;
+
 pub fn ShrinkResult(comptime Action: type) type {
     return struct {
         const Self = @This();
@@ -182,23 +213,38 @@ pub fn ShrinkResult(comptime Action: type) type {
         /// Number of shrink candidates that reproduced a different non-null
         /// `FailureSignature` and were rejected by the signature lock.
         rejected_other_signature: usize = 0,
+        /// Number of distinct alternate `FailureSignature` values observed and
+        /// rejected by the signature lock (capped at `max_tracked_alternate_signatures`).
+        alternate_failures_seen: usize = 0,
+        /// Owned copy of the first distinct alternate `FailureSignature`
+        /// rejected by the signature lock, or `null` if none were seen;
+        /// freed by `deinit`.
+        first_alternate_signature: ?FailureSignature = null,
         hit_eval_budget: bool,
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.steps);
             self.steps = &.{};
             self.signature.deinitOwned(allocator);
+            if (self.first_alternate_signature) |*alt| {
+                alt.deinitOwned(allocator);
+                self.first_alternate_signature = null;
+            }
         }
 
         pub fn writeSummary(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-            try writer.print("original_len={d} shrunk_len={d} evaluations={d} rejected_other_signature={d} hit_eval_budget={any} signature=({f})", .{
+            try writer.print("original_len={d} shrunk_len={d} evaluations={d} rejected_other_signature={d} alternate_failures_seen={d} hit_eval_budget={any} signature=({f})", .{
                 self.original_len,
                 self.shrunk_len,
                 self.evaluations,
                 self.rejected_other_signature,
+                self.alternate_failures_seen,
                 self.hit_eval_budget,
                 self.signature,
             });
+            if (self.first_alternate_signature) |alt| {
+                try writer.print(" first_alternate=({f})", .{alt});
+            }
         }
 
         pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -207,16 +253,23 @@ pub fn ShrinkResult(comptime Action: type) type {
 
         pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.print(
-                "{{\"original_len\":{d},\"shrunk_len\":{d},\"evaluations\":{d},\"rejected_other_signature\":{d},\"hit_eval_budget\":{any},\"signature\":",
+                "{{\"original_len\":{d},\"shrunk_len\":{d},\"evaluations\":{d},\"rejected_other_signature\":{d},\"alternate_failures_seen\":{d},\"hit_eval_budget\":{any},\"signature\":",
                 .{
                     self.original_len,
                     self.shrunk_len,
                     self.evaluations,
                     self.rejected_other_signature,
+                    self.alternate_failures_seen,
                     self.hit_eval_budget,
                 },
             );
             try self.signature.writeJson(writer);
+            try writer.writeAll(",\"first_alternate_signature\":");
+            if (self.first_alternate_signature) |alt| {
+                try alt.writeJson(writer);
+            } else {
+                try writer.writeAll("null");
+            }
             try writer.writeByte('}');
         }
     };
@@ -291,13 +344,40 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
         const Self = @This();
         const Step = trace.TraceStep(Action);
 
+        allocator: std.mem.Allocator,
         context: Context,
         target: FailureSignature,
         config: ShrinkConfig,
         evaluations: usize = 0,
         matched_count: usize = 0,
         rejected_other_signature: usize = 0,
+        alternate_failures_seen: usize = 0,
+        first_alternate_signature: ?FailureSignature = null,
+        seen_alt_hashes: [max_tracked_alternate_signatures]u64 = undefined,
+        seen_alt_len: usize = 0,
         hit_eval_budget: bool = false,
+
+        fn recordAlternate(self: *Self, sig: FailureSignature) error{OutOfMemory}!void {
+            self.rejected_other_signature += 1;
+            if (self.first_alternate_signature) |first_alt| {
+                if (sig.eql(first_alt)) return;
+            } else {
+                self.first_alternate_signature = try sig.dupe(self.allocator);
+                self.seen_alt_hashes[0] = sig.hash64();
+                self.seen_alt_len = 1;
+                self.alternate_failures_seen = 1;
+                return;
+            }
+            const h = sig.hash64();
+            for (self.seen_alt_hashes[0..self.seen_alt_len]) |seen| {
+                if (seen == h) return;
+            }
+            if (self.seen_alt_len < self.seen_alt_hashes.len) {
+                self.seen_alt_hashes[self.seen_alt_len] = h;
+                self.seen_alt_len += 1;
+                self.alternate_failures_seen += 1;
+            }
+        }
 
         fn matches(self: *Self, steps: []const Step) anyerror!bool {
             if (self.evaluations >= self.config.max_evals) {
@@ -311,7 +391,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                     self.matched_count += 1;
                     return true;
                 }
-                self.rejected_other_signature += 1;
+                try self.recordAlternate(sig);
                 return false;
             }
             return false;
@@ -870,12 +950,14 @@ pub fn shrinkTrace(
     errdefer target_sig.deinitOwned(allocator);
 
     var session = ShrinkSession(Action, @TypeOf(context), oracle){
+        .allocator = allocator,
         .context = context,
         .target = target_sig,
         .config = config,
         .evaluations = 1,
         .hit_eval_budget = false,
     };
+    errdefer if (session.first_alternate_signature) |*alt| alt.deinitOwned(allocator);
 
     var best: std.ArrayList(Step) = .empty;
     defer best.deinit(allocator);
@@ -1032,6 +1114,8 @@ pub fn shrinkTrace(
         .shrunk_len = owned.len,
         .evaluations = session.evaluations,
         .rejected_other_signature = session.rejected_other_signature,
+        .alternate_failures_seen = session.alternate_failures_seen,
+        .first_alternate_signature = session.first_alternate_signature,
         .hit_eval_budget = session.hit_eval_budget,
     };
 }
@@ -2232,4 +2316,152 @@ test "shrink: FailureSignature and ShrinkResult writeSummary and writeJson produ
     try std.testing.expectEqualStrings("invariant_violation", sig_obj.get("failure_kind").?.string);
     try std.testing.expectEqualStrings("inv_\"quoted\"", sig_obj.get("failed_invariant_id").?.string);
     try std.testing.expectEqual(@as(i64, 42), sig_obj.get("exit_code").?.integer);
+}
+
+test "shrink: alternate-failure telemetry tracks distinct alternates, owns first_alternate_signature, and survives OOM" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { keep_a, keep_b, decoy_one, decoy_two };
+    const Step = trace.TraceStep(Action);
+
+    // Scratch-backed oracle that overwrites its buffer on every call to prove
+    // `first_alternate_signature` is independently owned and never aliases oracle scratch.
+    const ScratchOracle = struct {
+        scratch: [64]u8 = undefined,
+
+        fn eval(self: *@This(), steps: []const Step) ?FailureSignature {
+            var has_a = false;
+            var has_b = false;
+            var has_d1 = false;
+            var has_d2 = false;
+            for (steps) |s| {
+                switch (s.action) {
+                    .keep_a => has_a = true,
+                    .keep_b => has_b = true,
+                    .decoy_one => has_d1 = true,
+                    .decoy_two => has_d2 = true,
+                }
+            }
+            if (has_a and has_b) {
+                const label = "inv_target";
+                @memcpy(self.scratch[0..label.len], label);
+                return .{
+                    .failure_kind = .invariant_violation,
+                    .origin = .sut,
+                    .failed_invariant_id = self.scratch[0..label.len],
+                };
+            }
+            if (has_d1 and !has_d2) {
+                const label = "inv_alt_one";
+                @memcpy(self.scratch[0..label.len], label);
+                return .{
+                    .failure_kind = .state_mismatch,
+                    .origin = .sut,
+                    .failed_invariant_id = self.scratch[0..label.len],
+                    .error_code = "AltOne",
+                };
+            }
+            if (has_d2 and !has_d1) {
+                const label = "inv_alt_two";
+                @memcpy(self.scratch[0..label.len], label);
+                return .{
+                    .failure_kind = .error_mismatch,
+                    .origin = .sut,
+                    .failed_invariant_id = self.scratch[0..label.len],
+                    .error_code = "AltTwo",
+                    .expected_error_code = "Expected",
+                };
+            }
+            return null;
+        }
+    };
+
+    const original = [_]Step{
+        Step.init(.decoy_one),
+        Step.init(.keep_a),
+        Step.init(.decoy_two),
+        Step.init(.keep_b),
+    };
+
+    var ctx: ScratchOracle = .{};
+    var res = try shrinkTrace(Action, alloc, &original, null, .{}, &ctx, ScratchOracle.eval);
+    defer res.deinit(alloc);
+
+    // Mutate scratch after shrinking to confirm ownership isolation.
+    @memset(&ctx.scratch, 'X');
+
+    try std.testing.expectEqual(@as(usize, 2), res.shrunk_len);
+    try std.testing.expectEqualStrings("inv_target", res.signature.failed_invariant_id);
+    try std.testing.expect(res.rejected_other_signature >= 2);
+    try std.testing.expectEqual(@as(usize, 2), res.alternate_failures_seen);
+    try std.testing.expect(res.first_alternate_signature != null);
+    const first_alt = res.first_alternate_signature.?;
+    try std.testing.expect(
+        std.mem.eql(u8, first_alt.failed_invariant_id, "inv_alt_one") or
+            std.mem.eql(u8, first_alt.failed_invariant_id, "inv_alt_two"),
+    );
+
+    var sum_buf: [512]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&sum_buf);
+    try res.writeSummary(&sw);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "alternate_failures_seen=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "first_alternate=(") != null);
+
+    var json_buf: [1024]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try res.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("alternate_failures_seen").?.integer);
+    const alt_obj = parsed.value.object.get("first_alternate_signature").?.object;
+    try std.testing.expectEqualStrings(first_alt.failed_invariant_id, alt_obj.get("failed_invariant_id").?.string);
+
+    // Verify OOM safety across every allocation point when an alternate signature is captured.
+    const OomAltCase = struct {
+        fn run(a: std.mem.Allocator, steps: []const Step) !void {
+            var oom_ctx: ScratchOracle = .{};
+            var r = try shrinkTrace(Action, a, steps, null, .{}, &oom_ctx, ScratchOracle.eval);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), r.alternate_failures_seen);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, OomAltCase.run, .{&original});
+}
+
+test "shrink: zero-alternate shrink leaves first_alternate_signature null in summary and JSON" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { nop, boom };
+    const Step = trace.TraceStep(Action);
+
+    const SimpleOracle = struct {
+        fn eval(_: void, steps: []const Step) ?FailureSignature {
+            for (steps) |s| {
+                if (s.action == .boom) {
+                    return .{ .failure_kind = .invariant_violation, .origin = .sut, .failed_invariant_id = "inv_boom" };
+                }
+            }
+            return null;
+        }
+    };
+
+    const original = [_]Step{ Step.init(.nop), Step.init(.boom), Step.init(.nop) };
+    var res = try shrinkTrace(Action, alloc, &original, null, .{}, {}, SimpleOracle.eval);
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 0), res.rejected_other_signature);
+    try std.testing.expectEqual(@as(usize, 0), res.alternate_failures_seen);
+    try std.testing.expect(res.first_alternate_signature == null);
+
+    var sum_buf: [512]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&sum_buf);
+    try res.writeSummary(&sw);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "alternate_failures_seen=0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "first_alternate=") == null);
+
+    var json_buf: [1024]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try res.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("alternate_failures_seen").?.integer);
+    try std.testing.expect(parsed.value.object.get("first_alternate_signature").? == .null);
 }
