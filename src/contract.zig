@@ -186,119 +186,126 @@ fn isPlatformOrCType(comptime T: type) bool {
 /// equal-sized union variants. Uses a deduplicated, bounded non-recursive comptime
 /// worklist (`max_type_worklist`).
 pub fn assertWireLayout(comptime T: type) void {
-    comptime {
-        var branch_quota: u32 = base_worklist_branch_quota;
-        @setEvalBranchQuota(branch_quota);
-        var worklist: [max_type_worklist]WireWorkEntry = undefined;
-        var len: usize = 0;
-        worklist[len] = .{ .ty = T, .in_packed = false };
-        len += 1;
+    _ = WireLayoutCheck(T).ok;
+}
 
-        var idx: usize = 0;
-        while (idx < len) : (idx += 1) {
-            branch_quota +|= 16;
+fn WireLayoutCheck(comptime T: type) type {
+    return struct {
+        const ok: void = blk: {
+            var branch_quota: u32 = base_worklist_branch_quota;
             @setEvalBranchQuota(branch_quota);
-            const entry = worklist[idx];
-            const Cur = entry.ty;
-            if (isPlatformOrCType(Cur)) {
-                @compileError("contract.assertWireLayout: target-dependent type '" ++ @typeName(Cur) ++ "' is not allowed in wire type " ++ @typeName(T));
-            }
-            switch (@typeInfo(Cur)) {
-                .int => |info| {
-                    if (info.bits == 0) {
-                        @compileError("contract.assertWireLayout: zero-bit integer '" ++ @typeName(Cur) ++ "' is not allowed in wire type " ++ @typeName(T));
-                    }
-                    if (!entry.in_packed and @bitSizeOf(Cur) != @sizeOf(Cur) * 8) {
-                        @compileError("contract.assertWireLayout: non-byte-exact integer '" ++ @typeName(Cur) ++ "' has implicit padding bits outside a packed container");
-                    }
-                },
-                .float => |info| {
-                    if (info.bits != 16 and info.bits != 32 and info.bits != 64 and info.bits != 128) {
-                        @compileError("contract.assertWireLayout: unsupported float width in " ++ @typeName(Cur));
-                    }
-                },
-                .bool => {
-                    if (!entry.in_packed) {
-                        @compileError("contract.assertWireLayout: `bool` outside a packed container has unspecified high bits; use `u8` or `packed struct`");
-                    }
-                },
-                .array => |arr| {
-                    pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = arr.child, .in_packed = entry.in_packed });
-                },
-                .@"enum" => |en| {
-                    if (isPlatformOrCType(en.tag_type)) {
-                        @compileError("contract.assertWireLayout: enum '" ++ @typeName(Cur) ++ "' uses target-dependent tag type");
-                    }
-                    pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = en.tag_type, .in_packed = entry.in_packed });
-                },
-                .@"struct" => |st| {
-                    if (st.layout != .@"extern" and st.layout != .@"packed") {
-                        @compileError("contract.assertWireLayout: struct '" ++ @typeName(Cur) ++ "' must be `extern` or `packed`");
-                    }
-                    if (st.layout == .@"packed") {
-                        if (st.backing_integer) |BackT| {
-                            if (isPlatformOrCType(BackT)) {
-                                @compileError("contract.assertWireLayout: packed struct '" ++ @typeName(Cur) ++ "' uses target-dependent backing integer '" ++ @typeName(BackT) ++ "'");
+            var worklist: [max_type_worklist]WireWorkEntry = undefined;
+            var len: usize = 0;
+            worklist[len] = .{ .ty = T, .in_packed = false };
+            len += 1;
+
+            var idx: usize = 0;
+            while (idx < len) : (idx += 1) {
+                branch_quota +|= 16;
+                @setEvalBranchQuota(branch_quota);
+                const entry = worklist[idx];
+                const Cur = entry.ty;
+                if (isPlatformOrCType(Cur)) {
+                    @compileError("contract.assertWireLayout: target-dependent type '" ++ @typeName(Cur) ++ "' is not allowed in wire type " ++ @typeName(T));
+                }
+                switch (@typeInfo(Cur)) {
+                    .int => |info| {
+                        if (info.bits == 0) {
+                            @compileError("contract.assertWireLayout: zero-bit integer '" ++ @typeName(Cur) ++ "' is not allowed in wire type " ++ @typeName(T));
+                        }
+                        if (!entry.in_packed and @bitSizeOf(Cur) != @sizeOf(Cur) * 8) {
+                            @compileError("contract.assertWireLayout: non-byte-exact integer '" ++ @typeName(Cur) ++ "' has implicit padding bits outside a packed container");
+                        }
+                    },
+                    .float => |info| {
+                        if (info.bits != 16 and info.bits != 32 and info.bits != 64 and info.bits != 128) {
+                            @compileError("contract.assertWireLayout: unsupported float width in " ++ @typeName(Cur));
+                        }
+                    },
+                    .bool => {
+                        if (!entry.in_packed) {
+                            @compileError("contract.assertWireLayout: `bool` outside a packed container has unspecified high bits; use `u8` or `packed struct`");
+                        }
+                    },
+                    .array => |arr| {
+                        pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = arr.child, .in_packed = entry.in_packed });
+                    },
+                    .@"enum" => |en| {
+                        if (isPlatformOrCType(en.tag_type)) {
+                            @compileError("contract.assertWireLayout: enum '" ++ @typeName(Cur) ++ "' uses target-dependent tag type");
+                        }
+                        pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = en.tag_type, .in_packed = entry.in_packed });
+                    },
+                    .@"struct" => |st| {
+                        if (st.layout != .@"extern" and st.layout != .@"packed") {
+                            @compileError("contract.assertWireLayout: struct '" ++ @typeName(Cur) ++ "' must be `extern` or `packed`");
+                        }
+                        if (st.layout == .@"packed") {
+                            if (st.backing_integer) |BackT| {
+                                if (isPlatformOrCType(BackT)) {
+                                    @compileError("contract.assertWireLayout: packed struct '" ++ @typeName(Cur) ++ "' uses target-dependent backing integer '" ++ @typeName(BackT) ++ "'");
+                                }
+                            }
+                            if (@bitSizeOf(Cur) == 0 or (!entry.in_packed and @bitSizeOf(Cur) != @sizeOf(Cur) * 8)) {
+                                @compileError("contract.assertWireLayout: packed struct '" ++ @typeName(Cur) ++ "' must have a non-zero byte-exact bit size");
+                            }
+                            branch_quota +|= @as(u32, @intCast(st.field_types.len)) * 4 + 16;
+                            @setEvalBranchQuota(branch_quota);
+                            var field_bits: usize = 0;
+                            for (st.field_types, st.field_attrs) |FieldT, attrs| {
+                                if (attrs.@"comptime") continue;
+                                field_bits += @bitSizeOf(FieldT);
+                                pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = FieldT, .in_packed = true });
+                            }
+                            if (field_bits != @bitSizeOf(Cur)) {
+                                @compileError("contract.assertWireLayout: packed struct '" ++ @typeName(Cur) ++ "' has unmapped padding bits");
+                            }
+                        } else {
+                            branch_quota +|= @as(u32, @intCast(st.field_types.len)) * 4 + 16;
+                            @setEvalBranchQuota(branch_quota);
+                            var field_bytes: usize = 0;
+                            for (st.field_types, st.field_attrs) |FieldT, attrs| {
+                                if (attrs.@"comptime") continue;
+                                field_bytes += @sizeOf(FieldT);
+                                pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = FieldT, .in_packed = false });
+                            }
+                            if (field_bytes != @sizeOf(Cur)) {
+                                @compileError("contract.assertWireLayout: extern struct '" ++ @typeName(Cur) ++ "' contains implicit padding bytes");
                             }
                         }
-                        if (@bitSizeOf(Cur) == 0 or (!entry.in_packed and @bitSizeOf(Cur) != @sizeOf(Cur) * 8)) {
-                            @compileError("contract.assertWireLayout: packed struct '" ++ @typeName(Cur) ++ "' must have a non-zero byte-exact bit size");
+                    },
+                    .@"union" => |un| {
+                        if (un.layout != .@"extern" and un.layout != .@"packed") {
+                            @compileError("contract.assertWireLayout: union '" ++ @typeName(Cur) ++ "' must be `extern` or `packed`");
                         }
-                        branch_quota +|= @as(u32, @intCast(st.field_types.len)) * 4 + 16;
+                        if (un.tag_type != null) {
+                            @compileError("contract.assertWireLayout: tagged union '" ++ @typeName(Cur) ++ "' has compiler-managed tag layout; use explicit tag + extern union");
+                        }
+                        const child_packed = un.layout == .@"packed";
+                        if (child_packed and (@bitSizeOf(Cur) == 0 or (!entry.in_packed and @bitSizeOf(Cur) != @sizeOf(Cur) * 8))) {
+                            @compileError("contract.assertWireLayout: packed union '" ++ @typeName(Cur) ++ "' has implicit padding bits outside a packed container");
+                        }
+                        branch_quota +|= @as(u32, @intCast(un.field_types.len)) * 4 + 16;
                         @setEvalBranchQuota(branch_quota);
-                        var field_bits: usize = 0;
-                        for (st.field_types, st.field_attrs) |FieldT, attrs| {
-                            if (attrs.@"comptime") continue;
-                            field_bits += @bitSizeOf(FieldT);
-                            pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = FieldT, .in_packed = true });
-                        }
-                        if (field_bits != @bitSizeOf(Cur)) {
-                            @compileError("contract.assertWireLayout: packed struct '" ++ @typeName(Cur) ++ "' has unmapped padding bits");
-                        }
-                    } else {
-                        branch_quota +|= @as(u32, @intCast(st.field_types.len)) * 4 + 16;
-                        @setEvalBranchQuota(branch_quota);
-                        var field_bytes: usize = 0;
-                        for (st.field_types, st.field_attrs) |FieldT, attrs| {
-                            if (attrs.@"comptime") continue;
-                            field_bytes += @sizeOf(FieldT);
-                            pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = FieldT, .in_packed = false });
-                        }
-                        if (field_bytes != @sizeOf(Cur)) {
-                            @compileError("contract.assertWireLayout: extern struct '" ++ @typeName(Cur) ++ "' contains implicit padding bytes");
-                        }
-                    }
-                },
-                .@"union" => |un| {
-                    if (un.layout != .@"extern" and un.layout != .@"packed") {
-                        @compileError("contract.assertWireLayout: union '" ++ @typeName(Cur) ++ "' must be `extern` or `packed`");
-                    }
-                    if (un.tag_type != null) {
-                        @compileError("contract.assertWireLayout: tagged union '" ++ @typeName(Cur) ++ "' has compiler-managed tag layout; use explicit tag + extern union");
-                    }
-                    const child_packed = un.layout == .@"packed";
-                    if (child_packed and (@bitSizeOf(Cur) == 0 or (!entry.in_packed and @bitSizeOf(Cur) != @sizeOf(Cur) * 8))) {
-                        @compileError("contract.assertWireLayout: packed union '" ++ @typeName(Cur) ++ "' has implicit padding bits outside a packed container");
-                    }
-                    branch_quota +|= @as(u32, @intCast(un.field_types.len)) * 4 + 16;
-                    @setEvalBranchQuota(branch_quota);
-                    for (un.field_types) |FieldT| {
-                        if (child_packed) {
-                            if (@bitSizeOf(FieldT) != @bitSizeOf(Cur)) {
-                                @compileError("contract.assertWireLayout: packed union '" ++ @typeName(Cur) ++ "' has mismatched variant bit widths");
+                        for (un.field_types) |FieldT| {
+                            if (child_packed) {
+                                if (@bitSizeOf(FieldT) != @bitSizeOf(Cur)) {
+                                    @compileError("contract.assertWireLayout: packed union '" ++ @typeName(Cur) ++ "' has mismatched variant bit widths");
+                                }
+                            } else if (@sizeOf(FieldT) != @sizeOf(Cur)) {
+                                @compileError("contract.assertWireLayout: extern union '" ++ @typeName(Cur) ++ "' has mismatched variant byte sizes (uninitialized trailing bytes)");
                             }
-                        } else if (@sizeOf(FieldT) != @sizeOf(Cur)) {
-                            @compileError("contract.assertWireLayout: extern union '" ++ @typeName(Cur) ++ "' has mismatched variant byte sizes (uninitialized trailing bytes)");
+                            pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = FieldT, .in_packed = child_packed });
                         }
-                        pushWireEntry(&worklist, &len, &branch_quota, .{ .ty = FieldT, .in_packed = child_packed });
-                    }
-                },
-                else => {
-                    @compileError("contract.assertWireLayout: unsupported non-wire type '" ++ @typeName(Cur) ++ "' inside " ++ @typeName(T));
-                },
+                    },
+                    else => {
+                        @compileError("contract.assertWireLayout: unsupported non-wire type '" ++ @typeName(Cur) ++ "' inside " ++ @typeName(T));
+                    },
+                }
             }
-        }
-    }
+            break :blk {};
+        };
+    };
 }
 
 fn pushWireEntry(
@@ -347,46 +354,53 @@ pub fn assertBoundedType(comptime T: type, comptime max_bytes: usize) void {
 }
 
 fn assertNoRuntimePointers(comptime T: type, comptime context: []const u8) void {
-    comptime {
-        var branch_quota: u32 = base_worklist_branch_quota;
-        @setEvalBranchQuota(branch_quota);
-        var worklist: [max_type_worklist]type = undefined;
-        var len: usize = 0;
-        worklist[len] = T;
-        len += 1;
+    _ = NoRuntimePointersCheck(T, context).ok;
+}
 
-        var idx: usize = 0;
-        while (idx < len) : (idx += 1) {
-            branch_quota +|= 16;
+fn NoRuntimePointersCheck(comptime T: type, comptime context: []const u8) type {
+    return struct {
+        const ok: void = blk: {
+            var branch_quota: u32 = base_worklist_branch_quota;
             @setEvalBranchQuota(branch_quota);
-            const Cur = worklist[idx];
-            switch (@typeInfo(Cur)) {
-                .pointer => {
-                    @compileError(context ++ ": pointer/slice type '" ++ @typeName(Cur) ++ "' is not allowed inside " ++ @typeName(T));
-                },
-                .array => |arr| pushBoundedType(&worklist, &len, &branch_quota, arr.child, context),
-                .vector => |vec| pushBoundedType(&worklist, &len, &branch_quota, vec.child, context),
-                .optional => |opt| pushBoundedType(&worklist, &len, &branch_quota, opt.child, context),
-                .error_union => |eu| pushBoundedType(&worklist, &len, &branch_quota, eu.payload, context),
-                .@"struct" => |st| {
-                    branch_quota +|= @as(u32, @intCast(st.field_types.len)) * 4 + 16;
-                    @setEvalBranchQuota(branch_quota);
-                    for (st.field_types, st.field_attrs) |FieldT, attrs| {
-                        if (attrs.@"comptime") continue;
-                        pushBoundedType(&worklist, &len, &branch_quota, FieldT, context);
-                    }
-                },
-                .@"union" => |un| {
-                    branch_quota +|= @as(u32, @intCast(un.field_types.len)) * 4 + 16;
-                    @setEvalBranchQuota(branch_quota);
-                    for (un.field_types) |FieldT| {
-                        pushBoundedType(&worklist, &len, &branch_quota, FieldT, context);
-                    }
-                },
-                else => {},
+            var worklist: [max_type_worklist]type = undefined;
+            var len: usize = 0;
+            worklist[len] = T;
+            len += 1;
+
+            var idx: usize = 0;
+            while (idx < len) : (idx += 1) {
+                branch_quota +|= 16;
+                @setEvalBranchQuota(branch_quota);
+                const Cur = worklist[idx];
+                switch (@typeInfo(Cur)) {
+                    .pointer => {
+                        @compileError(context ++ ": pointer/slice type '" ++ @typeName(Cur) ++ "' is not allowed inside " ++ @typeName(T));
+                    },
+                    .array => |arr| pushBoundedType(&worklist, &len, &branch_quota, arr.child, context),
+                    .vector => |vec| pushBoundedType(&worklist, &len, &branch_quota, vec.child, context),
+                    .optional => |opt| pushBoundedType(&worklist, &len, &branch_quota, opt.child, context),
+                    .error_union => |eu| pushBoundedType(&worklist, &len, &branch_quota, eu.payload, context),
+                    .@"struct" => |st| {
+                        branch_quota +|= @as(u32, @intCast(st.field_types.len)) * 4 + 16;
+                        @setEvalBranchQuota(branch_quota);
+                        for (st.field_types, st.field_attrs) |FieldT, attrs| {
+                            if (attrs.@"comptime") continue;
+                            pushBoundedType(&worklist, &len, &branch_quota, FieldT, context);
+                        }
+                    },
+                    .@"union" => |un| {
+                        branch_quota +|= @as(u32, @intCast(un.field_types.len)) * 4 + 16;
+                        @setEvalBranchQuota(branch_quota);
+                        for (un.field_types) |FieldT| {
+                            pushBoundedType(&worklist, &len, &branch_quota, FieldT, context);
+                        }
+                    },
+                    else => {},
+                }
             }
-        }
-    }
+            break :blk {};
+        };
+    };
 }
 
 fn pushBoundedType(
@@ -1426,8 +1440,9 @@ test "contract: assertBoundedType handles multi-variant extern union without cal
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(TestMultiVariantWireFrame));
 }
 
-fn DenseWireVariant(comptime _: usize) type {
+fn DenseWireVariant(comptime id: usize) type {
     return extern struct {
+        pub const variant_id = id;
         b0: u8,
         b1: u8,
         b2: u8,
@@ -1471,10 +1486,19 @@ const DenseMultiVariantUnion = blk: {
 
 test "contract: assertWireLayout handles dense 128-variant extern union without caller branch quota" {
     comptime assertWireLayout(DenseMultiVariantUnion);
+    try std.testing.expect(DenseWireVariant(0) != DenseWireVariant(1));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(DenseMultiVariantUnion));
 }
 
 test "contract: assertBoundedType handles dense 128-variant extern union without caller branch quota" {
     comptime assertBoundedType(DenseMultiVariantUnion, 64);
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(DenseMultiVariantUnion));
+}
+
+test "contract: paired assertWireLayout and assertBoundedType in one comptime block handle dense 128-variant union" {
+    comptime {
+        assertWireLayout(DenseMultiVariantUnion);
+        assertBoundedType(DenseMultiVariantUnion, 64);
+    }
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(DenseMultiVariantUnion));
 }
