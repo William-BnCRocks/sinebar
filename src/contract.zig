@@ -21,18 +21,23 @@
 //!   caller certifies freestanding verification via `VerifyOptions.freestanding_verified = true`.
 //! - `.zero_alloc_step: bool` — Wraps the driver allocator in a gated proxy whose
 //!   allocation gate closes during `step` (catching both direct `step` allocator calls
-//!   and allocations through an allocator cached during `init`/`initInPlace`). Any
-//!   step allocation attempt fails closed with `error.UnexpectedStepAllocation`.
+//!   and allocations through an allocator cached during `init`/`initInPlace`, and
+//!   preventing relocating `remap` during `step`). Any step allocation attempt fails
+//!   closed with `error.UnexpectedStepAllocation`.
 //! - `.deterministic_replay: bool` — Executes two independent cold replays
 //!   (`init` -> `step` x `default_steps` -> `snapshot` -> `deinit`) and asserts
-//!   `canonicalHash` and `canonicalEql` parity (`error.NonDeterministicReplay` on drift).
+//!   `canonicalHash` (computed before teardown) and `canonicalEql` parity across
+//!   self-contained snapshot values (`error.NonDeterministicReplay` on drift,
+//!   `error.DriverSnapshotFailed` if a fallible `snapshot` returns an error).
 //! - `.max_memory_bytes: ?usize` — Runs setup (including `initInPlace` instance storage)
 //!   and step inside a heap-backed `std.heap.FixedBufferAllocator` of exact size `N`,
-//!   failing with `error.MemoryBudgetExceeded` on exhaustion and `error.MemoryLeakDetected`
-//!   if live allocations remain after `deinit`.
-//! - `.sensitivity_audited: bool` — Invokes `Driver.auditSensitivity(allocator)` and
-//!   fails with `error.SensitivityAuditFailed` if any projected field is undetected or
-//!   no fields were audited.
+//!   failing with `error.MemoryBudgetExceeded` on any exhaustion (even if swallowed),
+//!   recording a true high-water mark in `peak_memory_bytes`, and failing with
+//!   `error.MemoryLeakDetected` if live allocations remain after `deinit`.
+//! - `.sensitivity_audited: bool` — Invokes `Driver.auditSensitivity(allocator)`
+//!   (accepting `bool`, `!bool`, `shadow.SensitivityReport` via `expectAllDetected`,
+//!   or structured count reports with positive detected count and zero undetected)
+//!   and fails with `error.SensitivityAuditFailed` on incomplete or undetected results.
 //!
 //! Unknown or misspelled clause names fail compilation immediately via `@compileError`.
 
@@ -85,6 +90,7 @@ pub const VerifyError = error{
     MemoryLeakDetected,
     DriverInitFailed,
     DriverStepFailed,
+    DriverSnapshotFailed,
     NonDeterministicReplay,
     SensitivityAuditFailed,
     OutOfMemory,
@@ -134,6 +140,10 @@ fn parseMemoryBudgetClause(comptime Module: type, comptime val: anytype) ?usize 
     return switch (@typeInfo(ValT)) {
         .null => null,
         .optional => |opt| blk: {
+            switch (@typeInfo(opt.child)) {
+                .comptime_int, .int => {},
+                else => @compileError("contract: " ++ @typeName(Module) ++ ".sinebar_contract.max_memory_bytes must be an optional positive integer or null"),
+            }
             if (val == null) break :blk null;
             break :blk parsePositiveBudgetInt(Module, opt.child, val.?);
         },
@@ -154,10 +164,26 @@ fn parsePositiveBudgetInt(comptime Module: type, comptime IntT: type, comptime v
 
 const WireWorkEntry = struct { ty: type, in_packed: bool };
 
+fn isPlatformOrCType(comptime T: type) bool {
+    return T == usize or
+        T == isize or
+        T == c_char or
+        T == c_short or
+        T == c_ushort or
+        T == c_int or
+        T == c_uint or
+        T == c_long or
+        T == c_ulong or
+        T == c_longlong or
+        T == c_ulonglong or
+        T == c_longdouble;
+}
+
 /// Asserts at comptime that `T` has an explicit, fixed-width wire layout with zero
-/// platform-sized integers (`usize`/`isize`), zero pointers/slices, zero uninitialized
-/// scalar or struct padding bits, and equal-sized union variants. Uses a deduplicated,
-/// bounded non-recursive comptime worklist (`max_type_worklist`).
+/// platform-sized or target-dependent C types (`usize`/`isize`/`c_int`/etc.), zero
+/// pointers/slices, zero uninitialized scalar/struct/union padding bits, and
+/// equal-sized union variants. Uses a deduplicated, bounded non-recursive comptime
+/// worklist (`max_type_worklist`).
 pub fn assertWireLayout(comptime T: type) void {
     comptime {
         var worklist: [max_type_worklist]WireWorkEntry = undefined;
@@ -169,8 +195,8 @@ pub fn assertWireLayout(comptime T: type) void {
         while (idx < len) : (idx += 1) {
             const entry = worklist[idx];
             const Cur = entry.ty;
-            if (Cur == usize or Cur == isize) {
-                @compileError("contract.assertWireLayout: platform-sized integer '" ++ @typeName(Cur) ++ "' is not allowed in wire type " ++ @typeName(T));
+            if (isPlatformOrCType(Cur)) {
+                @compileError("contract.assertWireLayout: target-dependent type '" ++ @typeName(Cur) ++ "' is not allowed in wire type " ++ @typeName(T));
             }
             switch (@typeInfo(Cur)) {
                 .int => |info| {
@@ -195,8 +221,8 @@ pub fn assertWireLayout(comptime T: type) void {
                     pushWireEntry(&worklist, &len, .{ .ty = arr.child, .in_packed = entry.in_packed });
                 },
                 .@"enum" => |en| {
-                    if (en.tag_type == usize or en.tag_type == isize) {
-                        @compileError("contract.assertWireLayout: enum '" ++ @typeName(Cur) ++ "' uses platform-sized tag type");
+                    if (isPlatformOrCType(en.tag_type)) {
+                        @compileError("contract.assertWireLayout: enum '" ++ @typeName(Cur) ++ "' uses target-dependent tag type");
                     }
                     pushWireEntry(&worklist, &len, .{ .ty = en.tag_type, .in_packed = entry.in_packed });
                 },
@@ -205,6 +231,11 @@ pub fn assertWireLayout(comptime T: type) void {
                         @compileError("contract.assertWireLayout: struct '" ++ @typeName(Cur) ++ "' must be `extern` or `packed`");
                     }
                     if (st.layout == .@"packed") {
+                        if (st.backing_integer) |BackT| {
+                            if (isPlatformOrCType(BackT)) {
+                                @compileError("contract.assertWireLayout: packed struct '" ++ @typeName(Cur) ++ "' uses target-dependent backing integer '" ++ @typeName(BackT) ++ "'");
+                            }
+                        }
                         if (@bitSizeOf(Cur) == 0 or (!entry.in_packed and @bitSizeOf(Cur) != @sizeOf(Cur) * 8)) {
                             @compileError("contract.assertWireLayout: packed struct '" ++ @typeName(Cur) ++ "' must have a non-zero byte-exact bit size");
                         }
@@ -237,6 +268,9 @@ pub fn assertWireLayout(comptime T: type) void {
                         @compileError("contract.assertWireLayout: tagged union '" ++ @typeName(Cur) ++ "' has compiler-managed tag layout; use explicit tag + extern union");
                     }
                     const child_packed = un.layout == .@"packed";
+                    if (child_packed and (@bitSizeOf(Cur) == 0 or (!entry.in_packed and @bitSizeOf(Cur) != @sizeOf(Cur) * 8))) {
+                        @compileError("contract.assertWireLayout: packed union '" ++ @typeName(Cur) ++ "' has implicit padding bits outside a packed container");
+                    }
                     for (un.field_types) |FieldT| {
                         if (child_packed) {
                             if (@bitSizeOf(FieldT) != @bitSizeOf(Cur)) {
@@ -290,7 +324,12 @@ pub fn assertBoundedType(comptime T: type, comptime max_bytes: usize) void {
                 .{ @typeName(T), @sizeOf(T), max_bytes },
             ));
         }
+        assertNoRuntimePointers(T, "contract.assertBoundedType");
+    }
+}
 
+fn assertNoRuntimePointers(comptime T: type, comptime context: []const u8) void {
+    comptime {
         var worklist: [max_type_worklist]type = undefined;
         var len: usize = 0;
         worklist[len] = T;
@@ -301,20 +340,21 @@ pub fn assertBoundedType(comptime T: type, comptime max_bytes: usize) void {
             const Cur = worklist[idx];
             switch (@typeInfo(Cur)) {
                 .pointer => {
-                    @compileError("contract.assertBoundedType: pointer/slice type '" ++ @typeName(Cur) ++ "' is not allowed inside bounded type " ++ @typeName(T));
+                    @compileError(context ++ ": pointer/slice type '" ++ @typeName(Cur) ++ "' is not allowed inside " ++ @typeName(T));
                 },
-                .array => |arr| pushBoundedType(&worklist, &len, arr.child),
-                .optional => |opt| pushBoundedType(&worklist, &len, opt.child),
-                .error_union => |eu| pushBoundedType(&worklist, &len, eu.payload),
+                .array => |arr| pushBoundedType(&worklist, &len, arr.child, context),
+                .vector => |vec| pushBoundedType(&worklist, &len, vec.child, context),
+                .optional => |opt| pushBoundedType(&worklist, &len, opt.child, context),
+                .error_union => |eu| pushBoundedType(&worklist, &len, eu.payload, context),
                 .@"struct" => |st| {
                     for (st.field_types, st.field_attrs) |FieldT, attrs| {
                         if (attrs.@"comptime") continue;
-                        pushBoundedType(&worklist, &len, FieldT);
+                        pushBoundedType(&worklist, &len, FieldT, context);
                     }
                 },
                 .@"union" => |un| {
                     for (un.field_types) |FieldT| {
-                        pushBoundedType(&worklist, &len, FieldT);
+                        pushBoundedType(&worklist, &len, FieldT, context);
                     }
                 },
                 else => {},
@@ -323,26 +363,40 @@ pub fn assertBoundedType(comptime T: type, comptime max_bytes: usize) void {
     }
 }
 
-fn pushBoundedType(comptime worklist: *[max_type_worklist]type, comptime len: *usize, comptime ty: type) void {
+fn pushBoundedType(
+    comptime worklist: *[max_type_worklist]type,
+    comptime len: *usize,
+    comptime ty: type,
+    comptime context: []const u8,
+) void {
     comptime {
         var i: usize = 0;
         while (i < len.*) : (i += 1) {
             if (worklist[i] == ty) return;
         }
         if (len.* >= max_type_worklist) {
-            @compileError("contract.assertBoundedType: distinct type graph exceeds max_type_worklist");
+            @compileError(context ++ ": distinct type graph exceeds max_type_worklist");
         }
         worklist[len.*] = ty;
         len.* += 1;
     }
 }
 
-/// Gated, leak-tracking allocator proxy used during `verifyContract`.
-/// Closes the allocation gate during `step` when `.zero_alloc_step = true` (catching
-/// both direct `step` allocator use and cached setup allocators) and tracks live
-/// allocations so `FixedBufferAllocator` runs still catch leaks after `deinit`.
+/// Gated, leak-tracking, high-water-mark allocator proxy used during `verifyContract`.
+/// - Closes the allocation gate during `step` when `.zero_alloc_step = true` (catching
+///   both direct `step` allocator use and cached setup allocators, and preventing
+///   relocating `remap` during `step`).
+/// - Guards fixed-buffer requests against `len > fba_budget` overflow panics, records
+///   `budget_exhausted` even if the driver swallows `OutOfMemory`, and tracks the
+///   high-water mark in `peak_fba_bytes`.
+/// - Tracks live allocations so `FixedBufferAllocator` and arena runs still catch leaks
+///   after `deinit`.
 const ContractAllocator = struct {
     backing: std.mem.Allocator,
+    fba: ?*std.heap.FixedBufferAllocator = null,
+    fba_budget: usize = 0,
+    peak_fba_bytes: usize = 0,
+    budget_exhausted: bool = false,
     allow_alloc: bool = true,
     step_alloc_attempted: bool = false,
     live_allocations: usize = 0,
@@ -352,6 +406,12 @@ const ContractAllocator = struct {
             .ptr = self,
             .vtable = &vtable,
         };
+    }
+
+    fn recordPeak(self: *ContractAllocator) void {
+        if (self.fba) |f| {
+            self.peak_fba_bytes = @max(self.peak_fba_bytes, f.end_index);
+        }
     }
 
     const vtable: std.mem.Allocator.VTable = .{
@@ -367,8 +427,16 @@ const ContractAllocator = struct {
             self.step_alloc_attempted = true;
             return null;
         }
-        const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+        if (self.fba != null and len > self.fba_budget) {
+            self.budget_exhausted = true;
+            return null;
+        }
+        const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse {
+            if (self.fba != null) self.budget_exhausted = true;
+            return null;
+        };
         self.live_allocations += 1;
+        self.recordPeak();
         return ptr;
     }
 
@@ -378,16 +446,34 @@ const ContractAllocator = struct {
             self.step_alloc_attempted = true;
             return false;
         }
-        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        if (self.fba != null and new_len > self.fba_budget) {
+            self.budget_exhausted = true;
+            return false;
+        }
+        const ok = self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        if (ok) self.recordPeak();
+        return ok;
     }
 
     fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const self: *ContractAllocator = @ptrCast(@alignCast(ctx));
-        if (!self.allow_alloc and new_len > memory.len) {
-            self.step_alloc_attempted = true;
+        if (!self.allow_alloc) {
+            if (new_len > memory.len) {
+                self.step_alloc_attempted = true;
+                return null;
+            }
+            // Permit only non-relocating in-place shrinks while step gate is closed.
+            return if (self.backing.rawResize(memory, alignment, new_len, ret_addr)) memory.ptr else null;
+        }
+        if (self.fba != null and new_len > self.fba_budget) {
+            self.budget_exhausted = true;
             return null;
         }
-        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        // Returning null from rawRemap is a normal realloc signal to fall back to rawAlloc;
+        // do not mark budget_exhausted here so valid reallocs that succeed via rawAlloc pass.
+        const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.recordPeak();
+        return ptr;
     }
 
     fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
@@ -409,9 +495,11 @@ const ContractAllocator = struct {
 /// - `pub fn deinit(self: *Instance, allocator: std.mem.Allocator) void` or `pub fn deinit(self: *Instance) void` (optional)
 /// - `pub fn step(self: *Instance, step_index: usize, allocator: std.mem.Allocator) !void`
 ///   (or `step(self: *Instance, step_index: usize) !void` / `void`)
-/// - `pub fn snapshot(self: *const Instance) SnapshotState` (required when `.deterministic_replay = true`)
-/// - `pub fn auditSensitivity(allocator: std.mem.Allocator) !bool` (or returning a struct with
-///   `undetected_count: usize`, such as `shadow.SensitivityReport`; required when `.sensitivity_audited = true`)
+/// - `pub fn snapshot(self: *const Instance) SnapshotState` (or `!SnapshotState`; required when
+///   `.deterministic_replay = true`; `SnapshotState` must be a self-contained canonical value)
+/// - `pub fn auditSensitivity(allocator: std.mem.Allocator) !bool` (or `shadow.SensitivityReport`
+///   with `expectAllDetected`, or a structured report with positive detected count and zero
+///   undetected; required when `.sensitivity_audited = true`)
 pub fn verifyContract(
     comptime Module: type,
     comptime Driver: type,
@@ -436,12 +524,10 @@ pub fn verifyContract(
         if (spec.deterministic_replay) {
             const run_a = try executeDriverRun(Driver, spec, allocator, options.default_steps);
             const run_b = try executeDriverRun(Driver, spec, allocator, options.default_steps);
-            const hash_a = hash.canonicalHash(run_a.snapshot);
-            const hash_b = hash.canonicalHash(run_b.snapshot);
-            if (hash_a != hash_b or !hash.canonicalEql(run_a.snapshot, run_b.snapshot)) {
+            if (run_a.hash != run_b.hash or !hash.canonicalEql(run_a.snapshot, run_b.snapshot)) {
                 return error.NonDeterministicReplay;
             }
-            report.replay_hash = hash_a;
+            report.replay_hash = run_a.hash;
             report.steps_executed = options.default_steps * 2;
             report.peak_memory_bytes = @max(run_a.peak_bytes, run_b.peak_bytes);
             report.deterministic_replay_checked = true;
@@ -483,9 +569,27 @@ fn SnapshotType(comptime Driver: type, comptime require_snapshot: bool) type {
         @compileError("contract: driver " ++ @typeName(Driver) ++ " must declare `pub fn snapshot(self: *const Instance) State` for `.deterministic_replay = true`");
     }
     const fn_info = @typeInfo(@TypeOf(Driver.snapshot)).@"fn";
-    const SnapT = fn_info.return_type.?;
+    const RetT = fn_info.return_type.?;
+    const SnapT = switch (@typeInfo(RetT)) {
+        .error_union => |eu| eu.payload,
+        else => RetT,
+    };
     assertCanonicalState(SnapT);
+    assertNoRuntimePointers(SnapT, "contract.deterministic_replay snapshot");
     return SnapT;
+}
+
+fn callSnapshot(
+    comptime Driver: type,
+    comptime SnapT: type,
+    instance_ptr: anytype,
+) VerifyError!SnapT {
+    const fn_info = @typeInfo(@TypeOf(Driver.snapshot)).@"fn";
+    const RetT = fn_info.return_type.?;
+    if (@typeInfo(RetT) == .error_union) {
+        return Driver.snapshot(instance_ptr) catch return error.DriverSnapshotFailed;
+    }
+    return Driver.snapshot(instance_ptr);
 }
 
 fn executeDriverRun(
@@ -493,8 +597,13 @@ fn executeDriverRun(
     comptime spec: ContractSpec,
     allocator: std.mem.Allocator,
     steps: usize,
-) VerifyError!struct { snapshot: SnapshotType(Driver, spec.deterministic_replay), peak_bytes: usize } {
+) VerifyError!struct {
+    snapshot: SnapshotType(Driver, spec.deterministic_replay),
+    hash: u64,
+    peak_bytes: usize,
+} {
     const Instance = DriverInstanceType(Driver);
+    const SnapT = SnapshotType(Driver, spec.deterministic_replay);
     const use_fba = spec.max_memory_bytes != null;
     const budget = spec.max_memory_bytes orelse 0;
 
@@ -504,14 +613,19 @@ fn executeDriverRun(
     }
     defer if (use_fba) allocator.free(fba_buf);
 
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
     var fba = std.heap.FixedBufferAllocator.init(fba_buf);
     var proxy = ContractAllocator{
-        .backing = if (use_fba) fba.allocator() else allocator,
+        .backing = if (use_fba) fba.allocator() else arena.allocator(),
+        .fba = if (use_fba) &fba else null,
+        .fba_budget = budget,
     };
     const gated_alloc = proxy.allocator();
 
-    var snap: SnapshotType(Driver, spec.deterministic_replay) = undefined;
-    var peak_bytes: usize = 0;
+    var snap: SnapT = undefined;
+    var snap_hash: u64 = 0;
 
     {
         const use_in_place = comptime @hasDecl(Driver, "initInPlace");
@@ -521,7 +635,9 @@ fn executeDriverRun(
             };
             defer gated_alloc.destroy(instance_ptr);
 
-            try callInitInPlace(Driver, instance_ptr, gated_alloc, use_fba);
+            const init_res = callInitInPlace(Driver, instance_ptr, gated_alloc, use_fba);
+            if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
+            try init_res;
             defer {
                 proxy.allow_alloc = true;
                 callDeinit(Driver, instance_ptr, gated_alloc);
@@ -531,16 +647,29 @@ fn executeDriverRun(
             defer proxy.allow_alloc = true;
 
             for (0..steps) |step_idx| {
-                try callStep(Driver, instance_ptr, step_idx, gated_alloc, spec.zero_alloc_step, use_fba);
+                const step_res = callStep(Driver, instance_ptr, step_idx, gated_alloc, spec.zero_alloc_step, use_fba);
                 if (spec.zero_alloc_step and proxy.step_alloc_attempted) {
                     return error.UnexpectedStepAllocation;
                 }
+                if (use_fba and proxy.budget_exhausted) {
+                    return error.MemoryBudgetExceeded;
+                }
+                try step_res;
             }
 
-            snap = if (spec.deterministic_replay) Driver.snapshot(instance_ptr) else {};
-            peak_bytes = if (use_fba) fba.end_index else 0;
+            proxy.allow_alloc = true;
+            if (spec.deterministic_replay) {
+                const snap_res = callSnapshot(Driver, SnapT, instance_ptr);
+                if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
+                snap = try snap_res;
+                snap_hash = hash.canonicalHash(snap);
+            } else {
+                snap = {};
+            }
         } else {
-            var instance = try callInit(Driver, Instance, gated_alloc, use_fba);
+            const init_res = callInit(Driver, Instance, gated_alloc, use_fba);
+            if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
+            var instance = try init_res;
             defer {
                 proxy.allow_alloc = true;
                 callDeinit(Driver, &instance, gated_alloc);
@@ -550,22 +679,40 @@ fn executeDriverRun(
             defer proxy.allow_alloc = true;
 
             for (0..steps) |step_idx| {
-                try callStep(Driver, &instance, step_idx, gated_alloc, spec.zero_alloc_step, use_fba);
+                const step_res = callStep(Driver, &instance, step_idx, gated_alloc, spec.zero_alloc_step, use_fba);
                 if (spec.zero_alloc_step and proxy.step_alloc_attempted) {
                     return error.UnexpectedStepAllocation;
                 }
+                if (use_fba and proxy.budget_exhausted) {
+                    return error.MemoryBudgetExceeded;
+                }
+                try step_res;
             }
 
-            snap = if (spec.deterministic_replay) Driver.snapshot(&instance) else {};
-            peak_bytes = if (use_fba) fba.end_index else 0;
+            proxy.allow_alloc = true;
+            if (spec.deterministic_replay) {
+                const snap_res = callSnapshot(Driver, SnapT, &instance);
+                if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
+                snap = try snap_res;
+                snap_hash = hash.canonicalHash(snap);
+            } else {
+                snap = {};
+            }
         }
     }
 
+    if (use_fba and proxy.budget_exhausted) {
+        return error.MemoryBudgetExceeded;
+    }
     if (proxy.live_allocations != 0) {
         return error.MemoryLeakDetected;
     }
 
-    return .{ .snapshot = snap, .peak_bytes = peak_bytes };
+    return .{
+        .snapshot = snap,
+        .hash = snap_hash,
+        .peak_bytes = if (use_fba) proxy.peak_fba_bytes else 0,
+    };
 }
 
 fn callInit(
@@ -693,13 +840,24 @@ fn runSensitivityClause(comptime Driver: type, allocator: std.mem.Allocator) Ver
     const PayloadT = @TypeOf(res);
     if (PayloadT == bool) {
         if (!res) return error.SensitivityAuditFailed;
-    } else if (@typeInfo(PayloadT) == .@"struct" and @hasField(PayloadT, "undetected_count")) {
-        if (res.undetected_count != 0) return error.SensitivityAuditFailed;
-        if (@hasField(PayloadT, "detected_count") and res.detected_count == 0) {
-            return error.SensitivityAuditFailed;
-        }
+    } else if (@typeInfo(PayloadT) == .@"struct" and @hasDecl(PayloadT, "expectAllDetected")) {
+        res.expectAllDetected() catch return error.SensitivityAuditFailed;
+    } else if (@typeInfo(PayloadT) == .@"struct" and
+        @hasField(PayloadT, "detected_fields") and
+        @hasField(PayloadT, "undetected_fields"))
+    {
+        if (@hasField(PayloadT, "baseline_passed") and !res.baseline_passed) return error.SensitivityAuditFailed;
+        if (@hasField(PayloadT, "incomplete") and res.incomplete) return error.SensitivityAuditFailed;
+        if (res.undetected_fields != 0 or res.detected_fields == 0) return error.SensitivityAuditFailed;
+    } else if (@typeInfo(PayloadT) == .@"struct" and
+        @hasField(PayloadT, "detected_count") and
+        @hasField(PayloadT, "undetected_count"))
+    {
+        if (@hasField(PayloadT, "baseline_passed") and !res.baseline_passed) return error.SensitivityAuditFailed;
+        if (@hasField(PayloadT, "incomplete") and res.incomplete) return error.SensitivityAuditFailed;
+        if (res.undetected_count != 0 or res.detected_count == 0) return error.SensitivityAuditFailed;
     } else {
-        @compileError("contract: " ++ @typeName(Driver) ++ ".auditSensitivity must return bool, !bool, or a SensitivityReport struct with `undetected_count`");
+        @compileError("contract: " ++ @typeName(Driver) ++ ".auditSensitivity must return bool, !bool, shadow.SensitivityReport (with expectAllDetected), or a struct with both detected and undetected field counts");
     }
 }
 
@@ -717,6 +875,11 @@ test "contract: parseContract reads plain anonymous struct without sinebar impor
             .sensitivity_audited = true,
         };
     };
+    const NullBudgetMod = struct {
+        pub const sinebar_contract = .{
+            .max_memory_bytes = @as(?usize, null),
+        };
+    };
 
     const spec = comptime parseContract(PureMod);
     try std.testing.expect(spec.pure_freestanding);
@@ -724,6 +887,7 @@ test "contract: parseContract reads plain anonymous struct without sinebar impor
     try std.testing.expect(spec.deterministic_replay);
     try std.testing.expectEqual(@as(?usize, 4096), spec.max_memory_bytes);
     try std.testing.expect(spec.sensitivity_audited);
+    try std.testing.expectEqual(@as(?usize, null), (comptime parseContract(NullBudgetMod)).max_memory_bytes);
 }
 
 test "contract: assertWireLayout, assertCanonicalState, and assertBoundedType accept valid types" {
@@ -733,16 +897,21 @@ test "contract: assertWireLayout, assertCanonicalState, and assertBoundedType ac
         fin: bool,
         reserved: u6,
     };
+    const WireWord = packed union(u16) {
+        raw: u16,
+        halves: packed struct(u16) { lo: u8, hi: u8 },
+    };
     const WireHeader = extern struct {
         magic: [4]u8,
         kind: WireKind,
         flags: WireFlags,
-        version: u16,
+        word: WireWord,
         seq: u64,
     };
     const BoundedState = struct {
         counter: u64,
         slots: [8]u32,
+        vec: @Vector(4, u32),
         active: bool,
     };
     const BoundedWithComptime = struct {
@@ -850,7 +1019,7 @@ test "contract: verifyContract supports initInPlace and charges instance size to
     );
 }
 
-test "contract: zero_alloc_step catches allocations via cached setup allocator even if swallowed" {
+test "contract: zero_alloc_step catches swallowed or remapped step allocations and reopens gate for snapshot" {
     const Mod = struct {
         pub const sinebar_contract = .{ .zero_alloc_step = true };
     };
@@ -863,7 +1032,6 @@ test "contract: zero_alloc_step catches allocations via cached setup allocator e
             return .{ .saved_alloc = alloc };
         }
         pub fn step(self: *Instance, _: usize, _: std.mem.Allocator) !void {
-            // Attempt allocation via cached init allocator and swallow OutOfMemory.
             const tmp = self.saved_alloc.alloc(u8, 16) catch return;
             defer self.saved_alloc.free(tmp);
             self.count += tmp.len;
@@ -872,6 +1040,93 @@ test "contract: zero_alloc_step catches allocations via cached setup allocator e
     try std.testing.expectError(
         error.UnexpectedStepAllocation,
         verifyContract(Mod, CachedAllocDriver, std.testing.allocator, .{ .default_steps = 4 }),
+    );
+
+    const TranslatedErrDriver = struct {
+        pub const Instance = struct {};
+        pub fn init(_: std.mem.Allocator) !Instance {
+            return .{};
+        }
+        pub fn step(_: *Instance, _: usize, alloc: std.mem.Allocator) error{CannotProgress}!void {
+            const tmp = alloc.alloc(u8, 8) catch return error.CannotProgress;
+            alloc.free(tmp);
+        }
+    };
+    try std.testing.expectError(
+        error.UnexpectedStepAllocation,
+        verifyContract(Mod, TranslatedErrDriver, std.testing.allocator, .{ .default_steps = 2 }),
+    );
+
+    const ReplayMod = struct {
+        pub const sinebar_contract = .{
+            .zero_alloc_step = true,
+            .deterministic_replay = true,
+        };
+    };
+    const AllocSnapshotDriver = struct {
+        pub const Instance = struct {
+            alloc: std.mem.Allocator,
+            acc: u64 = 0,
+        };
+        pub fn init(alloc: std.mem.Allocator) !Instance {
+            return .{ .alloc = alloc, .acc = 0 };
+        }
+        pub fn step(self: *Instance, idx: usize, _: std.mem.Allocator) !void {
+            self.acc +%= idx + 1;
+        }
+        pub fn snapshot(self: *const Instance) !u64 {
+            const scratch = try self.alloc.alloc(u8, 16);
+            defer self.alloc.free(scratch);
+            return self.acc;
+        }
+    };
+    const rep = try verifyContract(ReplayMod, AllocSnapshotDriver, std.testing.allocator, .{ .default_steps = 4 });
+    try std.testing.expect(rep.deterministic_replay_checked);
+}
+
+test "contract: max_memory_bytes tracks high-water peak, catches swallowed OOM, and handles huge requests" {
+    const Mod = struct {
+        pub const sinebar_contract = .{ .max_memory_bytes = 256 };
+    };
+    const HighWaterDriver = struct {
+        pub const Instance = struct {};
+        pub fn init(_: std.mem.Allocator) !Instance {
+            return .{};
+        }
+        pub fn step(_: *Instance, _: usize, alloc: std.mem.Allocator) !void {
+            const tmp = try alloc.alloc(u8, 96);
+            alloc.free(tmp);
+        }
+    };
+    const rep = try verifyContract(Mod, HighWaterDriver, std.testing.allocator, .{ .default_steps = 2 });
+    try std.testing.expect(rep.peak_memory_bytes >= 96);
+
+    const SwallowedOomDriver = struct {
+        pub const Instance = struct {};
+        pub fn init(_: std.mem.Allocator) !Instance {
+            return .{};
+        }
+        pub fn step(_: *Instance, _: usize, alloc: std.mem.Allocator) !void {
+            _ = alloc.alloc(u8, 512) catch return;
+        }
+    };
+    try std.testing.expectError(
+        error.MemoryBudgetExceeded,
+        verifyContract(Mod, SwallowedOomDriver, std.testing.allocator, .{ .default_steps = 2 }),
+    );
+
+    const HugeReqDriver = struct {
+        pub const Instance = struct {};
+        pub fn init(_: std.mem.Allocator) !Instance {
+            return .{};
+        }
+        pub fn step(_: *Instance, _: usize, alloc: std.mem.Allocator) !void {
+            _ = alloc.alloc(u8, std.math.maxInt(usize) - 8) catch return;
+        }
+    };
+    try std.testing.expectError(
+        error.MemoryBudgetExceeded,
+        verifyContract(Mod, HugeReqDriver, std.testing.allocator, .{ .default_steps = 1 }),
     );
 }
 
@@ -892,7 +1147,7 @@ test "contract: max_memory_bytes FBA still detects leaks after deinit" {
     );
 }
 
-test "contract: non-OOM driver errors are reported distinctly from OOM" {
+test "contract: non-OOM driver errors and fallible snapshot errors fail distinctly" {
     const Mod = struct {
         pub const sinebar_contract = .{ .zero_alloc_step = true };
     };
@@ -909,9 +1164,69 @@ test "contract: non-OOM driver errors are reported distinctly from OOM" {
         error.DriverStepFailed,
         verifyContract(Mod, FailingStepDriver, std.testing.allocator, .{ .default_steps = 2 }),
     );
+
+    const ReplayMod = struct {
+        pub const sinebar_contract = .{ .deterministic_replay = true };
+    };
+    const FailingSnapDriver = struct {
+        pub const Instance = struct {};
+        pub fn init(_: std.mem.Allocator) Instance {
+            return .{};
+        }
+        pub fn step(_: *Instance, _: usize) void {}
+        pub fn snapshot(_: *const Instance) error{SnapshotBroken}!u64 {
+            return error.SnapshotBroken;
+        }
+    };
+    try std.testing.expectError(
+        error.DriverSnapshotFailed,
+        verifyContract(ReplayMod, FailingSnapDriver, std.testing.allocator, .{ .default_steps = 2 }),
+    );
 }
 
-test "contract: fails closed on default_steps == 0, unwired freestanding, non-determinism, and sensitivity" {
+test "contract: sensitivity clause accepts shadow.SensitivityReport shape and rejects vacuous audits" {
+    const shadow = @import("shadow.zig");
+    const SensMod = struct {
+        pub const sinebar_contract = .{ .sensitivity_audited = true };
+    };
+    const SampleState = struct { a: u8, b: u8 };
+
+    const PassingReportDriver = struct {
+        pub fn auditSensitivity(_: std.mem.Allocator) shadow.SensitivityReport(SampleState) {
+            return .{
+                .baseline_passed = true,
+                .incomplete = false,
+                .total_fields = 2,
+                .checked_fields = 2,
+                .detected_fields = 2,
+                .undetected_fields = 0,
+                .all_detected = true,
+            };
+        }
+    };
+    const ok = try verifyContract(SensMod, PassingReportDriver, std.testing.allocator, .{});
+    try std.testing.expect(ok.sensitivity_checked);
+
+    const IncompleteReportDriver = struct {
+        pub fn auditSensitivity(_: std.mem.Allocator) shadow.SensitivityReport(SampleState) {
+            return .{
+                .baseline_passed = true,
+                .incomplete = true,
+                .total_fields = 2,
+                .checked_fields = 0,
+                .detected_fields = 0,
+                .undetected_fields = 0,
+                .all_detected = false,
+            };
+        }
+    };
+    try std.testing.expectError(
+        error.SensitivityAuditFailed,
+        verifyContract(SensMod, IncompleteReportDriver, std.testing.allocator, .{}),
+    );
+}
+
+test "contract: fails closed on default_steps == 0, unwired freestanding, and non-determinism" {
     const FreeMod = struct {
         pub const sinebar_contract = .{ .pure_freestanding = true };
     };
@@ -955,18 +1270,5 @@ test "contract: fails closed on default_steps == 0, unwired freestanding, non-de
     try std.testing.expectError(
         error.NonDeterministicReplay,
         verifyContract(DriftMod, DriftDriver, std.testing.allocator, .{ .default_steps = 4 }),
-    );
-
-    const SensMod = struct {
-        pub const sinebar_contract = .{ .sensitivity_audited = true };
-    };
-    const FailingSensDriver = struct {
-        pub fn auditSensitivity(_: std.mem.Allocator) !struct { detected_count: usize, undetected_count: usize } {
-            return .{ .detected_count = 0, .undetected_count = 0 };
-        }
-    };
-    try std.testing.expectError(
-        error.SensitivityAuditFailed,
-        verifyContract(SensMod, FailingSensDriver, std.testing.allocator, .{}),
     );
 }
