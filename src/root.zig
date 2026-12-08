@@ -218,7 +218,7 @@ pub const checkSteps = conformance.checkSteps;
 pub const checkSbtrBytes = conformance.checkSbtrBytes;
 
 /// Library semantic version string.
-pub const version = "0.1.0";
+pub const version = "0.1.1";
 /// Magic header bytes for the `SBTR` binary trace format.
 pub const sbtr_magic: [4]u8 = "SBTR".*;
 /// Current wire format version for `SBTR`.
