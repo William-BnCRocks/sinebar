@@ -2,6 +2,33 @@
 
 All notable changes to Sinebar are documented in this file.
 
+## [0.1.1] - 2026-12-08
+
+Feature, diagnostics, security-hardening, and modularity release for **Zig 0.17.1+**.
+
+### Added
+
+* **BFS Symmetry Reduction, Properties & Witness Corpus (`src/bfs.zig`, `src/hash.zig`):**
+  * Opt-in `Model.canonicalize(*State)` symmetry reduction, `SymId(tag)` / `canonicalizeSymIds`, and `sortCanonicalPool` for collapsing symmetric state-space permutations while preserving concrete counterexample replayability (#19).
+  * First-class `sometimes_*` and `reachable_*` milestone properties on `BfsModelChecker` with shortest concrete witness traces, `PropertyWitness`, `expectAllPropertiesReached`, and canonical property-invariance enforcement (#33, #34).
+  * Opt-in `BfsConfig.record_witness_corpus` / `max_witness_buckets` synthesizing `WitnessEntry` corpora across reached properties, `(ActionTag, accepted/rejected)` transitions, terminal states, and `Model.witnessBucket` buckets (#34).
+* **Shadow Testing, Corpus Replay & Projection Sensitivity (`src/shadow.zig`):**
+  * Zero-allocation `PropertyTracker(Model)`, `CorpusConfig`, `CorpusRunResult`, `ShadowRunner.runTraceObserving`, and `ShadowRunner.runCorpus` with per-step OOM sweeping and `require_all_properties` enforcement (#34).
+  * Comptime projection-field perturbation audit (`ShadowRunner.auditSensitivity` / `auditSensitivityWithConfig`) with `AuditProfile.deep` nested-leaf sweeps to detect dead or unobserved projection fields (#31).
+  * Model-side `StepFaultReader` and scheduled vs. reached `FaultCoverage` counters in `RunSummary` (#25).
+  * Array-descending default `mismatchId`, buffer-backed `checkInvariants`/`mismatchId` scratch buffers, `fuzz_bounds` action hints, and expected vs. projected `mismatch_detail` diffs (#23, #24).
+* **Offline Trace Conformance & Bounded SBTR Decoding (`src/conformance.zig`, `src/trace.zig`):**
+  * Zero-allocation offline `SBTR` trace conformance runner (`TraceConformanceChecker`, `checkSteps`, `checkSbtrBytes`) validating captured traces against `PureModel` (#27).
+  * Checked decoded-memory budget before `SBTR` slice allocation with streaming validation preserved for inputs beyond the materialized budget (#32).
+* **Environment, `SBPP` Conformance & Diagnostics (`src/sim_io.zig`, `src/sbpp.zig`, `src/shrink.zig`):**
+  * Declarative `SimIo` `HostPolicy` for deterministic insecure-mode (`0700`/`0600`) fault injection and loopback-only bind guards (#20).
+  * Language-neutral `SBPP` (`sinebar-pipe/1`) golden wire conformance vectors in `vectors/sbpp_v1.json` (#22).
+  * Human-readable `format()`, zero-allocation `writeSummary()`, and `writeJson()` diagnostics across `bfs`, `shadow`, `shrink`, `trace`, and `conformance`, plus `action_seed`/`shadow_seed` telemetry and `ShrinkResult` alternate-failure tracking (`alternate_failures_seen`, `first_alternate_signature`) (#21, #28, #29, #30).
+
+### Changed
+
+* **Capability Module Split (`src/sim_io.zig`, `src/fault_stream.zig`, `src/sbpp.zig`):** Extracted `SimIo`/`HostPolicy`, `FaultReader`/`FaultWriter`, and the `SBPP` wire codec/process driver into dedicated modules with per-module `zig build test-<mod>` targets and 100% backwards-compatible public re-exports (#26).
+
 ## [0.1.0] - 2026-12-06
 
 Initial public release for **Zig 0.17.1+** with zero external dependencies and lazy, test-only integration.
