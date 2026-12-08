@@ -27,14 +27,35 @@ const sealed_os_modules = [_][]const u8{
     "src/sbpp.zig",
 };
 
+// Pure modules that only check `builtin.is_test` for default test allocator selection.
+const builtin_allowed_modules = [_][]const u8{
+    "src/env.zig",
+    "src/shadow.zig",
+};
+
+const forbidden_std_members = [_][]const u8{
+    "process",
+    "posix",
+    "os",
+    "Thread",
+    "fs",
+    "c",
+};
+
+const allowed_pure_io_members = [_][]const u8{
+    "Writer",
+    "Reader",
+    "Limit",
+};
+
 const CollectedFile = struct {
     fs_path: []const u8,
     display_path: []const u8,
 };
 
-fn isSealedOsModule(display_path: []const u8) bool {
-    for (sealed_os_modules) |allowed| {
-        if (std.mem.eql(u8, display_path, allowed)) return true;
+fn containsString(list: []const []const u8, needle: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
     }
     return false;
 }
@@ -247,167 +268,68 @@ fn checkZeroExternalDeps(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Alloca
     }
 }
 
-fn containsString(list: []const []const u8, needle: []const u8) bool {
-    for (list) |item| {
-        if (std.mem.eql(u8, item, needle)) return true;
+fn containsWordIgnoreCase(haystack: []const u8, word: []const u8) bool {
+    if (haystack.len < word.len) return false;
+    var i: usize = 0;
+    while (i + word.len <= haystack.len) : (i += 1) {
+        if (!std.ascii.eqlIgnoreCase(haystack[i .. i + word.len], word)) continue;
+        const left_ok = i == 0 or (!std.ascii.isAlphanumeric(haystack[i - 1]) and haystack[i - 1] != '_');
+        const right_ok = i + word.len == haystack.len or (!std.ascii.isAlphanumeric(haystack[i + word.len]) and haystack[i + word.len] != '_');
+        if (left_ok and right_ok) return true;
     }
     return false;
 }
 
-const AliasKind = enum {
-    std_root,
-    std_io,
-    other,
-};
-
-const ScopedAlias = struct {
-    depth: usize,
-    name: []const u8,
-    kind: AliasKind,
-};
-
-fn lookupAlias(aliases: []const ScopedAlias, name: []const u8) ?AliasKind {
-    var i: usize = aliases.len;
-    while (i > 0) {
-        i -= 1;
-        if (std.mem.eql(u8, aliases[i].name, name)) return aliases[i].kind;
-    }
-    return null;
-}
-
-const forbidden_std_members = [_][]const u8{
-    "process",
-    "posix",
-    "os",
-    "Thread",
-    "fs",
-    "c",
-};
-
-const forbidden_io_members = [_][]const u8{
-    "Threaded",
-    "Evented",
-    "Clock",
-    "Dir",
-    "File",
-    "Timestamp",
-    "net",
-};
-
-fn classifyInitExpr(
-    tree: *const std.zig.Ast,
-    alloc: std.mem.Allocator,
-    aliases: []const ScopedAlias,
-    node: std.zig.Ast.Node.Index,
-) !AliasKind {
-    const tag = tree.nodeTag(node);
-    switch (tag) {
-        .grouped_expression => {
-            const inner = tree.nodeData(node).node_and_token[0];
-            return classifyInitExpr(tree, alloc, aliases, inner);
-        },
-        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-            var buf: [2]std.zig.Ast.Node.Index = undefined;
-            const params = tree.builtinCallParams(&buf, node) orelse return .other;
-            const builtin_tok = tree.nodeMainToken(node);
-            if (params.len == 1 and
-                std.mem.eql(u8, tree.tokenSlice(builtin_tok), "@import") and
-                tree.nodeTag(params[0]) == .string_literal and
-                std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(params[0])), "\"std\""))
-            {
-                return .std_root;
-            }
-            return .other;
-        },
-        .identifier => {
-            const name = try identName(alloc, tree.tokenSlice(tree.nodeMainToken(node)));
-            return lookupAlias(aliases, name) orelse .other;
-        },
-        .field_access => {
-            const lhs, const field_tok = tree.nodeData(node).node_and_token;
-            const lhs_kind = try classifyInitExpr(tree, alloc, aliases, lhs);
-            if (lhs_kind == .std_root) {
-                const field_name = try identName(alloc, tree.tokenSlice(field_tok));
-                if (std.mem.eql(u8, field_name, "Io")) return .std_io;
-            }
-            return .other;
-        },
-        .if_simple, .@"if" => {
-            const full_if = tree.fullIf(node) orelse return .other;
-            var cond_node = full_if.ast.cond_expr;
-            while (tree.nodeTag(cond_node) == .grouped_expression) {
-                cond_node = tree.nodeData(cond_node).node_and_token[0];
-            }
-            if (tree.nodeTag(cond_node) == .identifier) {
-                const cond_name = tree.tokenSlice(tree.nodeMainToken(cond_node));
-                if (std.mem.eql(u8, cond_name, "true")) {
-                    return classifyInitExpr(tree, alloc, aliases, full_if.ast.then_expr);
-                }
-                if (std.mem.eql(u8, cond_name, "false")) {
-                    if (full_if.ast.else_expr.unwrap()) |else_node| {
-                        return classifyInitExpr(tree, alloc, aliases, else_node);
-                    }
-                    return .other;
-                }
-            }
-            const then_kind = try classifyInitExpr(tree, alloc, aliases, full_if.ast.then_expr);
-            if (then_kind != .other) return then_kind;
-            if (full_if.ast.else_expr.unwrap()) |else_node| {
-                return classifyInitExpr(tree, alloc, aliases, else_node);
-            }
-            return .other;
-        },
-        else => return .other,
-    }
-}
-
-fn resolveContainerDecls(
-    tree: *const std.zig.Ast,
-    alloc: std.mem.Allocator,
-    token_tags: []const std.zig.Token.Tag,
-    aliases: *std.ArrayList(ScopedAlias),
-    decls: []const std.zig.Ast.Node.Index,
-    depth: usize,
-) !void {
-    const max_passes = decls.len + 1;
-    var pass: usize = 0;
-    var changed = true;
-    while (changed and pass < max_passes) : (pass += 1) {
-        changed = false;
-        for (decls) |decl| {
-            const vd = tree.fullVarDecl(decl) orelse continue;
-            const name_tok = vd.ast.mut_token + 1;
-            if (name_tok >= token_tags.len or token_tags[name_tok] != .identifier) continue;
-            const bound_name = try identName(alloc, tree.tokenSlice(name_tok));
-            const kind: AliasKind = if (vd.ast.init_node.unwrap()) |init_node|
-                try classifyInitExpr(tree, alloc, aliases.items, init_node)
-            else
-                .other;
-            if (depth == 0 and kind == .other) continue;
-            var updated_existing = false;
-            for (aliases.items) |*entry| {
-                if (entry.depth == depth and std.mem.eql(u8, entry.name, bound_name)) {
-                    if (entry.kind != kind) {
-                        entry.kind = kind;
-                        changed = true;
-                    }
-                    updated_existing = true;
-                    break;
-                }
-            }
-            if (!updated_existing) {
-                try aliases.append(alloc, .{
-                    .depth = depth,
-                    .name = bound_name,
-                    .kind = kind,
-                });
-                changed = true;
-            }
+fn checkGapWorkaroundComments(source: []const u8, start: usize, end: usize, display_path: []const u8) !void {
+    if (start >= end) return;
+    var i: usize = start;
+    while (i + 1 < end) : (i += 1) {
+        if (source[i] != '/' or source[i + 1] != '/') continue;
+        var line_end = i + 2;
+        while (line_end < end and source[line_end] != '\n') : (line_end += 1) {}
+        const comment = source[i..line_end];
+        const is_doc = (std.mem.startsWith(u8, comment, "///") and !std.mem.startsWith(u8, comment, "////")) or
+            std.mem.startsWith(u8, comment, "//!");
+        if (!is_doc and (containsWordIgnoreCase(comment[2..], "hack") or containsWordIgnoreCase(comment[2..], "temporary"))) {
+            const line_no = std.mem.count(u8, source[0..i], "\n") + 1;
+            std.log.err("audit-boundaries: {s}:{d} contains workaround comment marker", .{ display_path, line_no });
+            return error.BoundaryViolation;
         }
+        i = line_end;
     }
 }
 
-fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, file: CollectedFile) !void {
+fn checkStdMemberChain(
+    tree: *const std.zig.Ast,
+    alloc: std.mem.Allocator,
+    tags: []const std.zig.Token.Tag,
+    dot_tok: usize,
+    display_path: []const u8,
+) !void {
+    if (dot_tok + 1 >= tags.len or tags[dot_tok] != .period or tags[dot_tok + 1] != .identifier) return;
+    const member = try identName(alloc, tree.tokenSlice(@intCast(dot_tok + 1)));
+    if (containsString(&forbidden_std_members, member)) {
+        const loc = tree.tokenLocation(0, @intCast(dot_tok + 1));
+        std.log.err("audit-boundaries: pure module {s}:{d} references forbidden 'std.{s}'", .{ display_path, loc.line + 1, member });
+        return error.BoundaryViolation;
+    }
+    if (std.mem.eql(u8, member, "Io")) {
+        if (dot_tok + 3 < tags.len and tags[dot_tok + 2] == .period and tags[dot_tok + 3] == .identifier) {
+            const io_member = try identName(alloc, tree.tokenSlice(@intCast(dot_tok + 3)));
+            if (containsString(&allowed_pure_io_members, io_member)) return;
+            const loc = tree.tokenLocation(0, @intCast(dot_tok + 3));
+            std.log.err("audit-boundaries: pure module {s}:{d} references forbidden 'std.Io.{s}'", .{ display_path, loc.line + 1, io_member });
+            return error.BoundaryViolation;
+        }
+        const loc = tree.tokenLocation(0, @intCast(dot_tok + 1));
+        std.log.err("audit-boundaries: pure module {s}:{d} references bare 'std.Io' outside Writer/Reader/Limit", .{ display_path, loc.line + 1 });
+        return error.BoundaryViolation;
+    }
+}
+
+/// Layer 3 zero-inference token ratchet (non-semantic hygiene only; semantic OS/I/O
+/// sealing is enforced by the compiler via `zig build check-pure-freestanding`).
+fn checkHygieneRatchet(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, file: CollectedFile) !void {
     const source = try root_dir.readFileAllocOptions(
         io,
         file.fs_path,
@@ -423,201 +345,67 @@ fn checkPureModule(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, f
         return error.BoundaryViolation;
     }
 
-    const token_tags = tree.tokens.items(.tag);
-    const in_test = try alloc.alloc(bool, token_tags.len);
-    @memset(in_test, false);
+    const tags = tree.tokens.items(.tag);
+    const starts = tree.tokens.items(.start);
 
-    // Map `mut_token` (`const`/`var`) to its AST var_decl node and map every
-    // nested container's opening `{` token to its container AST node so both
-    // file-level and nested-container declarations resolve order-independently.
-    var var_decl_by_tok: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index) = .empty;
-    var container_by_lbrace: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index) = .empty;
-    var container_var_decls: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, void) = .empty;
-    for (0..tree.nodes.len) |node_idx_usize| {
-        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(node_idx_usize));
-        const ntag = tree.nodeTag(node);
-        if (ntag == .test_decl) {
-            const first_tok = tree.firstToken(node);
-            const last_tok = tree.lastToken(node);
-            @memset(in_test[first_tok .. last_tok + 1], true);
-            continue;
-        }
-        if (tree.fullVarDecl(node)) |vd| {
-            try var_decl_by_tok.put(alloc, vd.ast.mut_token, node);
-            continue;
-        }
-        var cbuf: [2]std.zig.Ast.Node.Index = undefined;
-        if (tree.fullContainerDecl(&cbuf, node)) |cdecl| {
-            var scan: usize = cdecl.ast.main_token + 1;
-            var paren_depth: usize = 0;
-            while (scan < token_tags.len) : (scan += 1) {
-                if (token_tags[scan] == .l_paren) {
-                    paren_depth += 1;
-                } else if (token_tags[scan] == .r_paren) {
-                    paren_depth -|= 1;
-                } else if (token_tags[scan] == .l_brace and paren_depth == 0) {
-                    try container_by_lbrace.put(alloc, @intCast(scan), node);
-                    break;
-                }
-            }
-            for (cdecl.ast.members) |member| {
-                if (tree.fullVarDecl(member)) |mvd| {
-                    try container_var_decls.put(alloc, mvd.ast.mut_token, {});
-                }
-            }
-        }
+    // 1. Workaround comment ratchet across all src/ modules (token gaps exclude string literals).
+    var prev_end: usize = 0;
+    for (0..tags.len) |tok| {
+        const tok_start: usize = starts[tok];
+        try checkGapWorkaroundComments(source, prev_end, tok_start, file.display_path);
+        prev_end = tok_start + tree.tokenSlice(@intCast(tok)).len;
+    }
+    try checkGapWorkaroundComments(source, prev_end, source.len, file.display_path);
+
+    if (containsString(&sealed_os_modules, file.display_path)) return;
+
+    const in_test = try alloc.alloc(bool, tags.len);
+    @memset(in_test, false);
+    for (0..tree.nodes.len) |idx| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(idx));
+        if (tree.nodeTag(node) != .test_decl) continue;
+        @memset(in_test[tree.firstToken(node) .. tree.lastToken(node) + 1], true);
     }
 
-    var aliases: std.ArrayList(ScopedAlias) = .empty;
-
-    // Pass 1: Resolve all order-independent file-level (`depth == 0`) var decls
-    // to a bounded fixpoint so bottom-of-file `const std = @import("std");` and
-    // alias chains are visible to functions declared earlier in the file.
-    try resolveContainerDecls(&tree, alloc, token_tags, &aliases, tree.rootDecls(), 0);
-
-    // Pass 2: Lexical scan enforcing scope-aware aliases and forbidden primitives.
-    var depth: usize = 0;
-    var tok: usize = 0;
-    while (tok < token_tags.len) : (tok += 1) {
+    const allow_builtin = containsString(&builtin_allowed_modules, file.display_path);
+    for (0..tags.len) |tok| {
         if (in_test[tok]) continue;
-
-        if (token_tags[tok] == .l_brace) {
-            depth += 1;
-            if (container_by_lbrace.get(@intCast(tok))) |cnode| {
-                var cbuf: [2]std.zig.Ast.Node.Index = undefined;
-                if (tree.fullContainerDecl(&cbuf, cnode)) |cdecl| {
-                    try resolveContainerDecls(&tree, alloc, token_tags, &aliases, cdecl.ast.members, depth);
-                }
-            }
-            continue;
-        }
-        if (token_tags[tok] == .r_brace) {
-            while (aliases.items.len > 0 and aliases.items[aliases.items.len - 1].depth == depth) {
-                _ = aliases.pop();
-            }
-            depth -|= 1;
-            continue;
-        }
-
-        // Forbid @cImport in pure modules.
-        if (token_tags[tok] == .builtin and std.mem.eql(u8, tree.tokenSlice(@intCast(tok)), "@cImport")) {
+        const slice = tree.tokenSlice(@intCast(tok));
+        if (tags[tok] == .builtin and (std.mem.eql(u8, slice, "@cImport") or std.mem.eql(u8, slice, "@extern"))) {
             const loc = tree.tokenLocation(0, @intCast(tok));
-            std.log.err(
-                "audit-boundaries: pure module {s}:{d} uses forbidden '@cImport' (keep OS/C primitives sealed in src/sim_io.zig or src/sbpp.zig)",
-                .{ file.display_path, loc.line + 1 },
-            );
+            std.log.err("audit-boundaries: pure module {s}:{d} uses forbidden '{s}'", .{ file.display_path, loc.line + 1, slice });
             return error.BoundaryViolation;
         }
-
-        // Track function-local `const`/`var` aliases (typed, untyped, chained, conditional, or shadowing).
-        if (depth > 0 and !container_var_decls.contains(@intCast(tok))) {
-            if (var_decl_by_tok.get(@intCast(tok))) |vd_node| {
-                if (tree.fullVarDecl(vd_node)) |vd| {
-                    const name_tok = vd.ast.mut_token + 1;
-                    if (name_tok < token_tags.len and token_tags[name_tok] == .identifier) {
-                        const bound_name = try identName(alloc, tree.tokenSlice(name_tok));
-                        const bound_kind: AliasKind = if (vd.ast.init_node.unwrap()) |init_node|
-                            try classifyInitExpr(&tree, alloc, aliases.items, init_node)
-                        else
-                            .other;
-                        try aliases.append(alloc, .{
-                            .depth = depth,
-                            .name = bound_name,
-                            .kind = bound_kind,
-                        });
-                    }
-                }
-            }
+        if (tags[tok] == .keyword_extern and tok + 1 < tags.len and switch (tags[tok + 1]) {
+            .keyword_fn, .keyword_var, .keyword_const, .keyword_threadlocal, .string_literal => true,
+            else => false,
+        }) {
+            const loc = tree.tokenLocation(0, @intCast(tok));
+            std.log.err("audit-boundaries: pure module {s}:{d} declares forbidden extern linkage", .{ file.display_path, loc.line + 1 });
+            return error.BoundaryViolation;
         }
-
-        // Direct `@import("std").<member>` and `@import("std").Io.<io_member>` checks.
-        if (tok + 5 < token_tags.len and
-            token_tags[tok] == .builtin and
-            token_tags[tok + 1] == .l_paren and
-            token_tags[tok + 2] == .string_literal and
-            token_tags[tok + 3] == .r_paren and
-            token_tags[tok + 4] == .period and
-            token_tags[tok + 5] == .identifier and
-            std.mem.eql(u8, tree.tokenSlice(@intCast(tok)), "@import") and
-            std.mem.eql(u8, tree.tokenSlice(@intCast(tok + 2)), "\"std\""))
+        if (tok + 2 < tags.len and tags[tok] == .builtin and
+            tags[tok + 1] == .l_paren and tags[tok + 2] == .string_literal and
+            std.mem.eql(u8, slice, "@import"))
         {
-            const member = try identName(alloc, tree.tokenSlice(@intCast(tok + 5)));
-            if (containsString(&forbidden_std_members, member)) {
+            const import_target = try std.zig.string_literal.parseAlloc(alloc, tree.tokenSlice(@intCast(tok + 2)));
+            if (!allow_builtin and std.mem.eql(u8, import_target, "builtin")) {
                 const loc = tree.tokenLocation(0, @intCast(tok));
-                std.log.err(
-                    "audit-boundaries: pure module {s}:{d} references forbidden OS/C primitive '@import(\"std\").{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
-                    .{ file.display_path, loc.line + 1, member },
-                );
+                std.log.err("audit-boundaries: pure module {s}:{d} imports 'builtin' outside sealed modules", .{ file.display_path, loc.line + 1 });
                 return error.BoundaryViolation;
             }
-            if (std.mem.eql(u8, member, "Io") and
-                tok + 7 < token_tags.len and
-                token_tags[tok + 6] == .period and
-                token_tags[tok + 7] == .identifier)
-            {
-                const io_member = try identName(alloc, tree.tokenSlice(@intCast(tok + 7)));
-                if (containsString(&forbidden_io_members, io_member)) {
-                    const loc = tree.tokenLocation(0, @intCast(tok));
-                    std.log.err(
-                        "audit-boundaries: pure module {s}:{d} references forbidden OS/clock I/O primitive '@import(\"std\").Io.{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
-                        .{ file.display_path, loc.line + 1, io_member },
-                    );
-                    return error.BoundaryViolation;
+            if (std.mem.eql(u8, import_target, "std")) {
+                var rp = tok + 3;
+                if (rp < tags.len and tags[rp] == .comma) rp += 1;
+                if (rp < tags.len and tags[rp] == .r_paren) {
+                    try checkStdMemberChain(&tree, alloc, tags, rp + 1, file.display_path);
                 }
             }
-            continue;
         }
-
-        if (tok + 2 >= token_tags.len or
-            token_tags[tok] != .identifier or
-            token_tags[tok + 1] != .period or
-            token_tags[tok + 2] != .identifier)
+        if ((tok == 0 or tags[tok - 1] != .period) and tags[tok] == .identifier and
+            std.mem.eql(u8, try identName(alloc, slice), "std"))
         {
-            continue;
-        }
-        if (tok > 0 and token_tags[tok - 1] == .period) continue;
-
-        const base = try identName(alloc, tree.tokenSlice(@intCast(tok)));
-        const member = try identName(alloc, tree.tokenSlice(@intCast(tok + 2)));
-        const kind = lookupAlias(aliases.items, base) orelse continue;
-
-        switch (kind) {
-            .std_root => {
-                if (containsString(&forbidden_std_members, member)) {
-                    const loc = tree.tokenLocation(0, @intCast(tok));
-                    std.log.err(
-                        "audit-boundaries: pure module {s}:{d} references forbidden OS/C primitive '{s}.{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
-                        .{ file.display_path, loc.line + 1, base, member },
-                    );
-                    return error.BoundaryViolation;
-                }
-                if (std.mem.eql(u8, member, "Io") and
-                    tok + 4 < token_tags.len and
-                    token_tags[tok + 3] == .period and
-                    token_tags[tok + 4] == .identifier)
-                {
-                    const io_member = try identName(alloc, tree.tokenSlice(@intCast(tok + 4)));
-                    if (containsString(&forbidden_io_members, io_member)) {
-                        const loc = tree.tokenLocation(0, @intCast(tok));
-                        std.log.err(
-                            "audit-boundaries: pure module {s}:{d} references forbidden OS/clock I/O primitive '{s}.Io.{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
-                            .{ file.display_path, loc.line + 1, base, io_member },
-                        );
-                        return error.BoundaryViolation;
-                    }
-                }
-            },
-            .std_io => {
-                if (containsString(&forbidden_io_members, member)) {
-                    const loc = tree.tokenLocation(0, @intCast(tok));
-                    std.log.err(
-                        "audit-boundaries: pure module {s}:{d} references forbidden OS/clock I/O primitive '{s}.{s}' (keep sealed in src/sim_io.zig or src/sbpp.zig)",
-                        .{ file.display_path, loc.line + 1, base, member },
-                    );
-                    return error.BoundaryViolation;
-                }
-            },
-            .other => {},
+            try checkStdMemberChain(&tree, alloc, tags, tok + 1, file.display_path);
         }
     }
 }
@@ -630,8 +418,7 @@ fn runBoundaries(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator) !vo
     std.mem.sort(CollectedFile, src_files.items, {}, fileLessThan);
 
     for (src_files.items) |file| {
-        if (isSealedOsModule(file.display_path)) continue;
-        try checkPureModule(io, root_dir, alloc, file);
+        try checkHygieneRatchet(io, root_dir, alloc, file);
     }
 }
 
