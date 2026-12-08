@@ -130,6 +130,10 @@ pub const BfsConfig = bfs.BfsConfig;
 pub const ActionCoverage = bfs.ActionCoverage;
 /// Shortest concrete witness trace and reachability stats for a `sometimes_*` / `reachable_*` property.
 pub const PropertyWitness = bfs.PropertyWitness;
+/// Category of a BFS-synthesized concrete witness entry (`.property`, `.action_accepted`, `.action_rejected`, `.terminal`, `.bucket`).
+pub const WitnessKind = bfs.WitnessKind;
+/// Shortest concrete `TraceStep(Action)` witness synthesized by BFS for `ShadowRunner.runCorpus`.
+pub const WitnessEntry = bfs.WitnessEntry;
 /// Result of a `BfsModelChecker` exploration including any counterexample and property witness traces.
 pub const BfsResult = bfs.BfsResult;
 /// Replays a `TraceStep` sequence against a pure reference model.
@@ -172,6 +176,12 @@ pub const FieldSensitivity = shadow.FieldSensitivity;
 pub const SensitivityConfig = shadow.SensitivityConfig;
 /// Zero-allocation projection-field perturbation report returned by `ShadowRunner.auditSensitivity`.
 pub const SensitivityReport = shadow.SensitivityReport;
+/// Zero-allocation `sometimes_*` / `reachable_*` milestone tracker for `ShadowRunner` campaigns.
+pub const PropertyTracker = shadow.PropertyTracker;
+/// Configuration for `ShadowRunner.runCorpus` BFS witness corpus replay and OOM sweeping.
+pub const CorpusConfig = shadow.CorpusConfig;
+/// Outcome of replaying a BFS-synthesized witness corpus through `ShadowRunner.runCorpus`.
+pub const CorpusRunResult = shadow.CorpusRunResult;
 
 /// Numeric comparison tolerance (`.bit_exact` or `.ulp`) for `DifferentialOracle`.
 pub const Tolerance = diff.Tolerance;

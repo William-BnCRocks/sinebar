@@ -32,6 +32,13 @@ pub fn BfsConfig(comptime State: type) type {
         /// When `true` (default), records the shortest concrete `TraceStep(Action)` witness
         /// trace for each satisfied `sometimes_*` / `reachable_*` property declared on `Model`.
         record_property_witnesses: bool = true,
+        /// When `true`, synthesizes a shortest-path `witness_corpus` on `BfsResult`
+        /// covering reached `sometimes_*` / `reachable_*` properties, reachable
+        /// `(ActionTag, accepted)` and `(ActionTag, rejected)` transitions, the first
+        /// terminal state, and optional `Model.witnessBucket(&state) ?u32` buckets.
+        record_witness_corpus: bool = false,
+        /// Maximum distinct `Model.witnessBucket` values captured in `witness_corpus`.
+        max_witness_buckets: usize = 64,
     };
 }
 
@@ -169,9 +176,35 @@ pub fn PropertyWitness(comptime Action: type) type {
     };
 }
 
+/// Category of a BFS-synthesized concrete witness trace in `BfsResult.witness_corpus`.
+pub const WitnessKind = enum(u8) {
+    property,
+    action_accepted,
+    action_rejected,
+    terminal,
+    bucket,
+};
+
+/// A shortest concrete `TraceStep(Action)` witness synthesized during BFS exploration,
+/// suitable for direct replay and OOM sweeping in `ShadowRunner.runCorpus`.
+pub fn WitnessEntry(comptime Action: type) type {
+    const Step = trace.TraceStep(Action);
+    return struct {
+        kind: WitnessKind,
+        /// Static label: property declaration name, action tag name, `"terminal"`, or `"bucket"`.
+        label: []const u8,
+        /// Populated for `.bucket` entries with the value returned by `Model.witnessBucket`.
+        bucket_id: ?u32 = null,
+        /// Shortest concrete `TraceStep(Action)` witness from `init`.
+        /// Owned by the enclosing `BfsResult` and freed by `BfsResult.deinit`.
+        steps: []const Step = &.{},
+    };
+}
+
 pub fn BfsResult(comptime State: type, comptime Action: type) type {
     const Step = trace.TraceStep(Action);
     const Witness = PropertyWitness(Action);
+    const CorpusEntry = WitnessEntry(Action);
     return struct {
         status: BfsStatus,
         explored_states: usize,
@@ -187,6 +220,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
         properties_reached: usize = 0,
         unreached_property: ?[]const u8 = null,
         property_witnesses: []Witness = &.{},
+        witness_corpus: []CorpusEntry = &.{},
 
         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
             if (self.counterexample.len > 0) {
@@ -202,6 +236,16 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
                 }
                 allocator.free(self.property_witnesses);
                 self.property_witnesses = &.{};
+            }
+            if (self.witness_corpus.len > 0) {
+                for (self.witness_corpus) |*e| {
+                    if (e.steps.len > 0) {
+                        allocator.free(e.steps);
+                        e.steps = &.{};
+                    }
+                }
+                allocator.free(self.witness_corpus);
+                self.witness_corpus = &.{};
             }
         }
 
@@ -321,7 +365,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
                 }
                 try writer.print(",\"witness_len\":{d}}}", .{w.steps.len});
             }
-            try writer.writeAll("],\"action_coverage\":");
+            try writer.print("],\"witness_corpus_len\":{d},\"action_coverage\":", .{self.witness_corpus.len});
             try self.action_coverage.writeJson(writer);
             try writer.writeByte('}');
         }
@@ -451,7 +495,7 @@ fn isPropertyDeclName(comptime decl_name: []const u8) bool {
         (decl_name.len >= "reachable_".len and std.mem.eql(u8, decl_name[0.."reachable_".len], "reachable_"));
 }
 
-fn propertyDeclCount(comptime Model: type) usize {
+pub fn propertyDeclCount(comptime Model: type) usize {
     const model_info = @typeInfo(Model);
     if (model_info != .@"struct") return 0;
     @setEvalBranchQuota(model_info.@"struct".decl_names.len * 32 + 1000);
@@ -462,7 +506,7 @@ fn propertyDeclCount(comptime Model: type) usize {
     return count;
 }
 
-fn propertyDeclNames(comptime Model: type) [propertyDeclCount(Model)][]const u8 {
+pub fn propertyDeclNames(comptime Model: type) [propertyDeclCount(Model)][]const u8 {
     const count = propertyDeclCount(Model);
     var out: [count][]const u8 = undefined;
     const model_info = @typeInfo(Model);
@@ -478,7 +522,7 @@ fn propertyDeclNames(comptime Model: type) [propertyDeclCount(Model)][]const u8 
     return out;
 }
 
-fn validatePropertyDecls(comptime Model: type) void {
+pub fn validatePropertyDecls(comptime Model: type) void {
     const model_info = @typeInfo(Model);
     if (model_info != .@"struct") return;
     @setEvalBranchQuota(model_info.@"struct".decl_names.len * 32 + 1000);
@@ -501,6 +545,31 @@ fn validatePropertyDecls(comptime Model: type) void {
             @compileError("bfs: " ++ @typeName(Model) ++ "." ++ decl_name ++ " must return bool");
         }
     }
+}
+
+pub fn evalModelProperty(
+    comptime Model: type,
+    comptime decl_name: []const u8,
+    state_ptr: *const Model.State,
+) bool {
+    return callModelStateFn(bool, Model, decl_name, state_ptr);
+}
+
+fn hasWitnessBucket(comptime Model: type) bool {
+    return @hasDecl(Model, "witnessBucket");
+}
+
+fn evalWitnessBucket(comptime Model: type, state_ptr: *const Model.State) ?u32 {
+    if (comptime !hasWitnessBucket(Model)) return null;
+    const func = Model.witnessBucket;
+    const fn_info = @typeInfo(@TypeOf(func)).@"fn";
+    const RetT = fn_info.return_type.?;
+    const raw = callModelStateFn(RetT, Model, "witnessBucket", state_ptr);
+    return switch (@typeInfo(RetT)) {
+        .optional => if (raw) |v| @as(u32, @intCast(v)) else null,
+        .int => @as(u32, @intCast(raw)),
+        else => @compileError("bfs: Model.witnessBucket must return an integer or optional integer"),
+    };
 }
 
 fn validateActionsSlice(comptime Action: type, actions: []const Action, buf: []const Action) void {
@@ -738,6 +807,9 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     const State = Model.State;
     const Step = trace.TraceStep(Action);
     const Witness = PropertyWitness(Action);
+    const CorpusEntry = WitnessEntry(Action);
+    const ActionTag = actionTagType(Action);
+    const action_tag_count: usize = if (ActionTag) |T| @typeInfo(T).@"enum".field_names.len else 0;
     const property_count = propertyDeclCount(Model);
     const property_names = propertyDeclNames(Model);
     const has_canonicalize = hasCanonicalize(Model);
@@ -880,6 +952,15 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             final_state: State,
         };
 
+        const CycleOutcome = union(enum) {
+            livelock: CycleTrace,
+            property_invariance_violation: struct {
+                property: []const u8,
+                steps: []Step,
+                final_state: State,
+            },
+        };
+
         /// Searches the same-progress state subgraph for a directed path `start_state_id -> ... -> goal_state_id`.
         /// If found and verified as concrete non-progressing replay, returns an unrolled livelock
         /// counterexample starting at `init`, reaching `start_state_id`, and repeating the cycle
@@ -896,7 +977,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             goal_state_id: u32,
             closing_action: Action,
             max_stutter_steps: u32,
-        ) error{OutOfMemory}!?CycleTrace {
+        ) error{OutOfMemory}!?CycleOutcome {
             const state_count = states.len;
             const prev_state = try allocator.alloc(u32, state_count);
             defer allocator.free(prev_state);
@@ -997,16 +1078,32 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 const before_state = final_state;
 
                 var direct_next = before_state;
-                const direct_ok = applyModelStep(Model, &direct_next, step_entry.action, step_entry.fault_plan) and
+                const direct_step_ok = applyModelStep(Model, &direct_next, step_entry.action, step_entry.fault_plan) and
                     checkStateInvariants(Model, &direct_next) == null and
-                    checkStateTransition(Model, &before_state, &direct_next, step_entry.action) == null and
-                    evalProgressMetric(Model, &direct_next) == expected_progress and
-                    (!has_canonicalize or StateContext.eql(.{}, canonicalizeState(Model, direct_next), target_canon, 0));
-
-                if (direct_ok) {
-                    out[prefix.len + i] = step_entry;
-                    final_state = direct_next;
-                    continue;
+                    checkStateTransition(Model, &before_state, &direct_next, step_entry.action) == null;
+                if (direct_step_ok) {
+                    const direct_canon = canonicalizeState(Model, direct_next);
+                    if (checkPropertyCanonicalInvariance(Model, &direct_next, &direct_canon)) |prop_name| {
+                        const viol_len = prefix.len + i + 1;
+                        const viol_steps = try allocator.alloc(Step, viol_len);
+                        @memcpy(viol_steps[0 .. viol_len - 1], out[0 .. viol_len - 1]);
+                        viol_steps[viol_len - 1] = step_entry;
+                        allocator.free(out);
+                        return .{
+                            .property_invariance_violation = .{
+                                .property = prop_name,
+                                .steps = viol_steps,
+                                .final_state = direct_next,
+                            },
+                        };
+                    }
+                    if (evalProgressMetric(Model, &direct_next) == expected_progress and
+                        (!has_canonicalize or StateContext.eql(.{}, direct_canon, target_canon, 0)))
+                    {
+                        out[prefix.len + i] = step_entry;
+                        final_state = direct_next;
+                        continue;
+                    }
                 }
 
                 if (comptime has_canonicalize) {
@@ -1020,8 +1117,26 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         if (!applyModelStep(Model, &cand_next, cand_act, cand_plan)) continue;
                         if (checkStateInvariants(Model, &cand_next) != null) continue;
                         if (checkStateTransition(Model, &before_state, &cand_next, cand_act) != null) continue;
+                        const cand_canon = canonicalizeState(Model, cand_next);
+                        if (checkPropertyCanonicalInvariance(Model, &cand_next, &cand_canon)) |prop_name| {
+                            const viol_len = prefix.len + i + 1;
+                            const viol_steps = try allocator.alloc(Step, viol_len);
+                            @memcpy(viol_steps[0 .. viol_len - 1], out[0 .. viol_len - 1]);
+                            viol_steps[viol_len - 1] = .{
+                                .fault_plan = cand_plan,
+                                .action = cand_act,
+                            };
+                            allocator.free(out);
+                            return .{
+                                .property_invariance_violation = .{
+                                    .property = prop_name,
+                                    .steps = viol_steps,
+                                    .final_state = cand_next,
+                                },
+                            };
+                        }
                         if (evalProgressMetric(Model, &cand_next) != expected_progress) continue;
-                        if (!StateContext.eql(.{}, canonicalizeState(Model, cand_next), target_canon, 0)) continue;
+                        if (!StateContext.eql(.{}, cand_canon, target_canon, 0)) continue;
                         out[prefix.len + i] = .{
                             .fault_plan = cand_plan,
                             .action = cand_act,
@@ -1038,8 +1153,10 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             }
 
             return .{
-                .steps = out,
-                .final_state = final_state,
+                .livelock = .{
+                    .steps = out,
+                    .final_state = final_state,
+                },
             };
         }
 
@@ -1063,6 +1180,59 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             allocator.free(witnesses);
         }
 
+        fn freeCorpusList(allocator: std.mem.Allocator, corpus: *std.ArrayList(CorpusEntry)) void {
+            for (corpus.items) |*e| {
+                if (e.steps.len > 0) {
+                    allocator.free(e.steps);
+                    e.steps = &.{};
+                }
+            }
+            corpus.deinit(allocator);
+        }
+
+        fn actionTagIndexAndName(action: Action) struct { idx: usize, name: []const u8 } {
+            const TagT = ActionTag.?;
+            const names = @typeInfo(TagT).@"enum".field_names;
+            const tag: TagT = switch (@typeInfo(Action)) {
+                .@"enum" => action,
+                .@"union" => std.meta.activeTag(action),
+                else => unreachable,
+            };
+            inline for (names, 0..) |name, idx| {
+                if (tag == @field(TagT, name)) return .{ .idx = idx, .name = name };
+            }
+            unreachable;
+        }
+
+        fn appendCorpusWitness(
+            allocator: std.mem.Allocator,
+            corpus: *std.ArrayList(CorpusEntry),
+            kind: WitnessKind,
+            label: []const u8,
+            bucket_id: ?u32,
+            nodes: []const StateNode,
+            parent_idx: u32,
+            via_action: ?Action,
+        ) error{OutOfMemory}!void {
+            const steps = try buildPathTo(allocator, nodes, parent_idx, via_action);
+            errdefer if (steps.len > 0) allocator.free(steps);
+            try corpus.append(allocator, .{
+                .kind = kind,
+                .label = label,
+                .bucket_id = bucket_id,
+                .steps = steps,
+            });
+        }
+
+        fn finalizeCorpus(
+            allocator: std.mem.Allocator,
+            corpus: *std.ArrayList(CorpusEntry),
+            enabled: bool,
+        ) error{OutOfMemory}![]CorpusEntry {
+            if (!enabled) return &.{};
+            return try corpus.toOwnedSlice(allocator);
+        }
+
         fn firstUnreachedProperty(witnesses: []const Witness) ?[]const u8 {
             for (witnesses) |w| {
                 if (!w.reached) return w.name;
@@ -1074,12 +1244,14 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             allocator: std.mem.Allocator,
             witnesses: []Witness,
             properties_reached: *usize,
+            corpus: *std.ArrayList(CorpusEntry),
             nodes: []const StateNode,
             state_ptr: *const State,
             depth: u32,
             parent_idx: u32,
             via_action: ?Action,
             record_witnesses: bool,
+            record_corpus: bool,
         ) error{OutOfMemory}!void {
             if (comptime property_count == 0) return;
             inline for (property_names, 0..) |decl_name, idx| {
@@ -1089,6 +1261,21 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             try buildPathTo(allocator, nodes, parent_idx, via_action)
                         else
                             &.{};
+                        errdefer if (steps.len > 0) allocator.free(steps);
+                        if (record_corpus) {
+                            const corpus_steps: []Step = if (depth == 0)
+                                &.{}
+                            else if (steps.len > 0)
+                                try allocator.dupe(Step, steps)
+                            else
+                                try buildPathTo(allocator, nodes, parent_idx, via_action);
+                            errdefer if (corpus_steps.len > 0) allocator.free(corpus_steps);
+                            try corpus.append(allocator, .{
+                                .kind = .property,
+                                .label = decl_name,
+                                .steps = corpus_steps,
+                            });
+                        }
                         witnesses[idx].reached = true;
                         witnesses[idx].witness_depth = depth;
                         witnesses[idx].steps = steps;
@@ -1161,16 +1348,21 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 };
             }
 
+            var corpus: std.ArrayList(CorpusEntry) = .empty;
+            defer freeCorpusList(allocator, &corpus);
+
             try evaluateProperties(
                 allocator,
                 witnesses,
                 &properties_reached,
+                &corpus,
                 &.{},
                 &init_state,
                 0,
                 no_parent,
                 null,
                 config.record_property_witnesses,
+                config.record_witness_corpus,
             );
 
             const stutter_enabled = (comptime hasProgressMetric(Model)) and (config.max_stutter_steps > 0);
@@ -1190,7 +1382,27 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             var same_progress_edge_seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer same_progress_edge_seen.deinit(allocator);
 
+            var seen_accept: [action_tag_count]bool = @splat(false);
+            var seen_reject: [action_tag_count]bool = @splat(false);
+            var seen_terminal: bool = false;
+            var seen_buckets: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer seen_buckets.deinit(allocator);
+
             const init_is_terminal = isStateTerminal(Model, &init_state);
+            if (config.record_witness_corpus) {
+                if (init_is_terminal and !seen_terminal) {
+                    seen_terminal = true;
+                    try corpus.append(allocator, .{ .kind = .terminal, .label = "terminal", .steps = &.{} });
+                }
+                if (evalWitnessBucket(Model, &init_state)) |bid| {
+                    if (seen_buckets.count() < config.max_witness_buckets) {
+                        const gop = try seen_buckets.getOrPut(allocator, bid);
+                        if (!gop.found_existing) {
+                            try corpus.append(allocator, .{ .kind = .bucket, .label = "bucket", .bucket_id = bid, .steps = &.{} });
+                        }
+                    }
+                }
+            }
             const init_progress = evalProgressMetric(Model, &init_state);
             try visited.putContext(
                 allocator,
@@ -1245,6 +1457,24 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     var next_state = curr_state;
                     if (!applyModelStep(Model, &next_state, action, faultPlanForAction(Model, action))) {
                         transitions_rejected += 1;
+                        if (comptime ActionTag != null) {
+                            if (config.record_witness_corpus) {
+                                const info = actionTagIndexAndName(action);
+                                if (!seen_reject[info.idx]) {
+                                    seen_reject[info.idx] = true;
+                                    try appendCorpusWitness(
+                                        allocator,
+                                        &corpus,
+                                        .action_rejected,
+                                        info.name,
+                                        null,
+                                        visited.values(),
+                                        curr_idx,
+                                        action,
+                                    );
+                                }
+                            }
+                        }
                         continue;
                     }
                     accepted_for_state += 1;
@@ -1295,6 +1525,25 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         };
                     }
 
+                    if (comptime ActionTag != null) {
+                        if (config.record_witness_corpus) {
+                            const info = actionTagIndexAndName(action);
+                            if (!seen_accept[info.idx]) {
+                                seen_accept[info.idx] = true;
+                                try appendCorpusWitness(
+                                    allocator,
+                                    &corpus,
+                                    .action_accepted,
+                                    info.name,
+                                    null,
+                                    visited.values(),
+                                    curr_idx,
+                                    action,
+                                );
+                            }
+                        }
+                    }
+
                     const next_progress = evalProgressMetric(Model, &next_state);
                     const same_progress = (comptime hasProgressMetric(Model)) and (next_progress == curr_meta.progress);
                     const next_stutter: u32 = if (same_progress) curr_meta.stutter_run +| 1 else 0;
@@ -1338,22 +1587,40 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                                 curr_meta.state_id,
                                 action,
                                 config.max_stutter_steps,
-                            )) |cycle| {
-                                return .{
-                                    .status = .livelock,
-                                    .explored_states = visited.count(),
-                                    .explored_transitions = explored_transitions,
-                                    .max_depth_reached = max_depth_reached,
-                                    .invariants_checked = invariants_checked,
-                                    .transitions_rejected = transitions_rejected,
-                                    .action_coverage = action_coverage,
-                                    .failing_state = cycle.final_state,
-                                    .counterexample = cycle.steps,
-                                    .properties_total = property_count,
-                                    .properties_reached = properties_reached,
-                                    .unreached_property = firstUnreachedProperty(witnesses),
-                                    .property_witnesses = witnesses,
-                                };
+                            )) |outcome| {
+                                switch (outcome) {
+                                    .livelock => |cycle| return .{
+                                        .status = .livelock,
+                                        .explored_states = visited.count(),
+                                        .explored_transitions = explored_transitions,
+                                        .max_depth_reached = max_depth_reached,
+                                        .invariants_checked = invariants_checked,
+                                        .transitions_rejected = transitions_rejected,
+                                        .action_coverage = action_coverage,
+                                        .failing_state = cycle.final_state,
+                                        .counterexample = cycle.steps,
+                                        .properties_total = property_count,
+                                        .properties_reached = properties_reached,
+                                        .unreached_property = firstUnreachedProperty(witnesses),
+                                        .property_witnesses = witnesses,
+                                    },
+                                    .property_invariance_violation => |viol| return .{
+                                        .status = .safety_violation,
+                                        .explored_states = visited.count(),
+                                        .explored_transitions = explored_transitions,
+                                        .max_depth_reached = max_depth_reached,
+                                        .invariants_checked = invariants_checked,
+                                        .transitions_rejected = transitions_rejected,
+                                        .action_coverage = action_coverage,
+                                        .failed_invariant = viol.property,
+                                        .failing_state = viol.final_state,
+                                        .counterexample = viol.steps,
+                                        .properties_total = property_count,
+                                        .properties_reached = properties_reached,
+                                        .unreached_property = firstUnreachedProperty(witnesses),
+                                        .property_witnesses = witnesses,
+                                    },
+                                }
                             }
                             try appendUniqueSameProgressEdge(
                                 &same_progress_edges,
@@ -1392,13 +1659,47 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         allocator,
                         witnesses,
                         &properties_reached,
+                        &corpus,
                         visited.values(),
                         &next_state,
                         next_depth,
                         curr_idx,
                         action,
                         config.record_property_witnesses,
+                        config.record_witness_corpus,
                     );
+                    if (config.record_witness_corpus) {
+                        if (next_is_terminal and !seen_terminal) {
+                            seen_terminal = true;
+                            try appendCorpusWitness(
+                                allocator,
+                                &corpus,
+                                .terminal,
+                                "terminal",
+                                null,
+                                visited.values(),
+                                curr_idx,
+                                action,
+                            );
+                        }
+                        if (evalWitnessBucket(Model, &next_state)) |bid| {
+                            if (seen_buckets.count() < config.max_witness_buckets) {
+                                const gop = try seen_buckets.getOrPut(allocator, bid);
+                                if (!gop.found_existing) {
+                                    try appendCorpusWitness(
+                                        allocator,
+                                        &corpus,
+                                        .bucket,
+                                        "bucket",
+                                        bid,
+                                        visited.values(),
+                                        curr_idx,
+                                        action,
+                                    );
+                                }
+                            }
+                        }
+                    }
 
                     const new_idx: u32 = @intCast(visited.count());
                     var next_state_id: u32 = 0;
@@ -1468,6 +1769,12 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             else
                 .completed;
 
+            const owned_corpus = try finalizeCorpus(
+                allocator,
+                &corpus,
+                config.record_witness_corpus,
+            );
+
             return .{
                 .status = final_status,
                 .explored_states = visited.count(),
@@ -1480,6 +1787,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 .properties_reached = properties_reached,
                 .unreached_property = unreached,
                 .property_witnesses = witnesses,
+                .witness_corpus = owned_corpus,
             };
         }
     };
@@ -3238,4 +3546,220 @@ test "bfs: asymmetric sometimes_* predicate under Model.canonicalize fails close
 
     // Confirm PropertyWitness is a borrowed view without a public deinit hook.
     try std.testing.expect(!@hasDecl(PropertyWitness(Action), "deinit"));
+}
+
+test "bfs: synthesized symmetric cycle checks property canonical invariance and matches replayTrace" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { rotate = 0 };
+
+    const MakeRotModel = struct {
+        fn build(comptime asymmetric: bool) type {
+            return struct {
+                pub const State = struct {
+                    slots: [3]u8 = .{ 1, 0, 0 },
+                };
+                pub fn init() State {
+                    return .{};
+                }
+                pub fn progressMetric(_: *const State) u64 {
+                    return 0;
+                }
+                pub fn canonicalize(state: *State) void {
+                    hash_mod.sortCanonicalPool(u8, &state.slots);
+                }
+                pub fn actions(_: *const State, out: []Action) []const Action {
+                    out[0] = .rotate;
+                    return out[0..1];
+                }
+                pub fn step(state: *State, _: Action) bool {
+                    const a = state.slots[0];
+                    const b = state.slots[1];
+                    const c = state.slots[2];
+                    state.slots = .{ b, c, a };
+                    return true;
+                }
+                pub fn sometimes_check(state: *const State) bool {
+                    if (comptime asymmetric) {
+                        // True on {1,0,0} and {0,0,1} (canonical), false on {0,1,0} (step 1).
+                        return state.slots[1] == 0;
+                    }
+                    // Symmetric: sum is invariant across rotations.
+                    return state.slots[0] + state.slots[1] + state.slots[2] == 1;
+                }
+            };
+        }
+    };
+
+    var asym_res = try BfsModelChecker(MakeRotModel.build(true), Action).check(alloc, .{
+        .max_states = 16,
+        .max_depth = 8,
+        .max_stutter_steps = 3,
+    });
+    defer asym_res.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.safety_violation, asym_res.status);
+    try std.testing.expectEqualStrings("sometimes_check", asym_res.failed_invariant.?);
+    try std.testing.expectEqual(@as(usize, 2), asym_res.counterexample.len);
+
+    const asym_replay = replayTrace(MakeRotModel.build(true), Action, asym_res.counterexample, .{
+        .max_stutter_steps = 3,
+    });
+    try std.testing.expectEqual(BfsStatus.safety_violation, asym_replay.status);
+    try std.testing.expectEqualStrings("sometimes_check", asym_replay.failed_invariant.?);
+    try std.testing.expectEqual(@as(?usize, 1), asym_replay.failed_step_index);
+
+    var sym_res = try BfsModelChecker(MakeRotModel.build(false), Action).check(alloc, .{
+        .max_states = 16,
+        .max_depth = 8,
+        .max_stutter_steps = 3,
+    });
+    defer sym_res.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.livelock, sym_res.status);
+    const sym_replay = replayTrace(MakeRotModel.build(false), Action, sym_res.counterexample, .{
+        .max_stutter_steps = 3,
+    });
+    try std.testing.expectEqual(BfsStatus.livelock, sym_replay.status);
+}
+
+test "bfs: record_witness_corpus synthesizes shortest action, rejection, terminal, bucket, and property witnesses" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { inc = 0, finish = 1 };
+
+    const CorpusModel = struct {
+        pub const State = struct {
+            count: u8 = 0,
+            done: bool = false,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            if (state.done) return out[0..0];
+            out[0] = .inc;
+            out[1] = .finish;
+            return out[0..2];
+        }
+        pub fn step(state: *State, action: Action) bool {
+            switch (action) {
+                .inc => {
+                    if (state.count >= 2) return false;
+                    state.count += 1;
+                    return true;
+                },
+                .finish => {
+                    if (state.count < 2) return false;
+                    state.done = true;
+                    return true;
+                },
+            }
+        }
+        pub fn isTerminal(state: *const State) bool {
+            return state.done;
+        }
+        pub fn witnessBucket(state: *const State) ?u32 {
+            return state.count;
+        }
+        pub fn sometimes_full(state: *const State) bool {
+            return state.count == 2;
+        }
+    };
+
+    var res = try BfsModelChecker(CorpusModel, Action).check(alloc, .{
+        .max_states = 32,
+        .max_depth = 8,
+        .record_witness_corpus = true,
+    });
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.completed, res.status);
+    var saw_accept_inc = false;
+    var saw_accept_finish = false;
+    var saw_reject_inc = false;
+    var saw_reject_finish = false;
+    var saw_terminal = false;
+    var saw_prop = false;
+    var bucket_count: usize = 0;
+
+    for (res.witness_corpus) |entry| {
+        switch (entry.kind) {
+            .action_accepted => {
+                if (std.mem.eql(u8, entry.label, "inc")) saw_accept_inc = true;
+                if (std.mem.eql(u8, entry.label, "finish")) saw_accept_finish = true;
+            },
+            .action_rejected => {
+                if (std.mem.eql(u8, entry.label, "inc")) saw_reject_inc = true;
+                if (std.mem.eql(u8, entry.label, "finish")) saw_reject_finish = true;
+            },
+            .terminal => {
+                saw_terminal = true;
+                try std.testing.expectEqual(@as(usize, 3), entry.steps.len);
+            },
+            .property => {
+                if (std.mem.eql(u8, entry.label, "sometimes_full")) {
+                    saw_prop = true;
+                    try std.testing.expectEqual(@as(usize, 2), entry.steps.len);
+                }
+            },
+            .bucket => {
+                bucket_count += 1;
+            },
+        }
+    }
+
+    try std.testing.expect(saw_accept_inc);
+    try std.testing.expect(saw_accept_finish);
+    try std.testing.expect(saw_reject_inc);
+    try std.testing.expect(saw_reject_finish);
+    try std.testing.expect(saw_terminal);
+    try std.testing.expect(saw_prop);
+    try std.testing.expectEqual(@as(usize, 3), bucket_count); // counts 0, 1, 2
+
+    // record_witness_corpus=true with record_property_witnesses=false still records full .property traces in corpus.
+    var corpus_only = try BfsModelChecker(CorpusModel, Action).check(alloc, .{
+        .max_states = 32,
+        .max_depth = 8,
+        .record_property_witnesses = false,
+        .record_witness_corpus = true,
+    });
+    defer corpus_only.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), corpus_only.propertyWitness("sometimes_full").?.steps.len);
+    var found_prop_trace = false;
+    for (corpus_only.witness_corpus) |entry| {
+        if (entry.kind == .property and std.mem.eql(u8, entry.label, "sometimes_full")) {
+            try std.testing.expectEqual(@as(usize, 2), entry.steps.len);
+            found_prop_trace = true;
+        }
+    }
+    try std.testing.expect(found_prop_trace);
+
+    // Non-enum Action (u8) compiles and runs cleanly with record_witness_corpus=true.
+    const IntActionModel = struct {
+        pub const State = struct { v: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(s: *const State, out: []u8) []const u8 {
+            if (s.v >= 1) return out[0..0];
+            out[0] = 1;
+            return out[0..1];
+        }
+        pub fn step(s: *State, a: u8) bool {
+            if (s.v >= 1 or a != 1) return false;
+            s.v = 1;
+            return true;
+        }
+        pub fn isTerminal(s: *const State) bool {
+            return s.v >= 1;
+        }
+        pub fn sometimes_one(s: *const State) bool {
+            return s.v == 1;
+        }
+    };
+    var int_res = try BfsModelChecker(IntActionModel, u8).check(alloc, .{
+        .max_states = 8,
+        .max_depth = 4,
+        .record_witness_corpus = true,
+    });
+    defer int_res.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.completed, int_res.status);
+    try std.testing.expect(int_res.witness_corpus.len >= 2);
 }
