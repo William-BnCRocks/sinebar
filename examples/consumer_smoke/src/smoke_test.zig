@@ -126,3 +126,27 @@ test "hostile consumer smoke passes under 1 MiB thread stack" {
     thread.join();
     if (worker.err) |e| return e;
 }
+
+test "consumer smoke verifies zero-coupling sinebar.contract module" {
+    const pure_kernel = @import("pure_kernel");
+    const Driver = struct {
+        pub const Instance = pure_kernel.Counter;
+        pub fn init(_: std.mem.Allocator) Instance {
+            return pure_kernel.Counter.init();
+        }
+        pub fn step(self: *Instance, idx: usize) void {
+            self.advance(idx);
+        }
+        pub fn snapshot(self: *const Instance) u64 {
+            return self.acc;
+        }
+    };
+    const report = try sinebar.verifyContract(pure_kernel, Driver, std.testing.allocator, .{
+        .freestanding_verified = true,
+        .default_steps = 8,
+    });
+    try std.testing.expect(report.freestanding_checked);
+    try std.testing.expect(report.zero_alloc_step_checked);
+    try std.testing.expect(report.deterministic_replay_checked);
+    try std.testing.expect(report.max_memory_checked);
+}

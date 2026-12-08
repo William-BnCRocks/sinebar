@@ -33,12 +33,23 @@ pub fn build(b: *std.Build) !void {
     const sinebar_dep = try b.dependencyLazy("sinebar", .{});
     const sinebar_mod = sinebar_dep.module("sinebar");
 
+    const pure_kernel_mod = b.createModule(.{
+        .root_source_file = b.path("src/pure_kernel.zig"),
+    });
+    sinebar_build.addContractAudit(b, audit_step, .{
+        .name = "consumer-pure-kernel",
+        .freestanding_modules = &.{.{ .name = "pure_kernel", .module = pure_kernel_mod }},
+    });
+
     sinebar_build.addAuditMatrix(b, audit_step, .{
         .name = "consumer-smoke-audit",
         .root_source_file = b.path("src/smoke_test.zig"),
         .target = target,
         .modes = &.{ .debug, .safe },
-        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        .imports = &.{
+            .{ .name = "sinebar", .module = sinebar_mod },
+            .{ .name = "pure_kernel", .module = pure_kernel_mod },
+        },
         .profile = .smoke,
     });
 
