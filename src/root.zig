@@ -24,6 +24,8 @@ pub const diff = @import("diff.zig");
 pub const sbpp = @import("sbpp.zig");
 /// Zero-allocation offline `.sbtr` trace conformance checker (PObserve mode).
 pub const conformance = @import("conformance.zig");
+/// Declarative executable module contracts and comptime wire/bounded layout assertions.
+pub const contract = @import("contract.zig");
 
 /// Per-run deterministic test environment owning the virtual clock, RNG, odometer, and failing allocator.
 pub const Env = env.Env;
@@ -217,6 +219,25 @@ pub const checkSteps = conformance.checkSteps;
 /// Streams a binary `SBTR` buffer record-by-record and validates every transition against `Model`.
 pub const checkSbtrBytes = conformance.checkSbtrBytes;
 
+/// Validated representation of a module's `pub const sinebar_contract` declaration.
+pub const ContractSpec = contract.ContractSpec;
+/// Options controlling `verifyContract` execution.
+pub const ContractVerifyOptions = contract.VerifyOptions;
+/// Summary returned when all declared contract clauses pass.
+pub const ContractReport = contract.ContractReport;
+/// Failure modes returned by `verifyContract`.
+pub const ContractVerifyError = contract.VerifyError;
+/// Parses and validates `Module.sinebar_contract` at comptime (fails closed on unknown clauses).
+pub const parseContract = contract.parseContract;
+/// Asserts at comptime that `T` has an explicit, fixed-width, padding-free wire layout.
+pub const assertWireLayout = contract.assertWireLayout;
+/// Asserts at comptime that `T` is eligible for padding-free canonical hashing and equality.
+pub const assertCanonicalState = contract.assertCanonicalState;
+/// Asserts at comptime that `@sizeOf(T) <= max_bytes` with no raw pointers or slices.
+pub const assertBoundedType = contract.assertBoundedType;
+/// Executes all clauses declared in `Module.sinebar_contract` against a verification `Driver`.
+pub const verifyContract = contract.verifyContract;
+
 /// Library semantic version string.
 pub const version = "0.1.1";
 /// Magic header bytes for the `SBTR` binary trace format.
@@ -283,4 +304,5 @@ test {
     _ = diff;
     _ = sbpp;
     _ = conformance;
+    _ = contract;
 }
