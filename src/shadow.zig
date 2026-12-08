@@ -2779,10 +2779,16 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
         pub const Milestones = PropertyTracker(Model);
         pub const CorpusResult = CorpusRunResult(Model, Action);
 
+        const OomStepProbe = struct {
+            step_index: usize,
+            oom_reached: bool = false,
+        };
+
         fn runTraceInternal(
             steps: []const Step,
             config: ShadowConfig,
-            tracker: ?*PropertyTracker(Model),
+            tracker: anytype,
+            oom_probe: ?*OomStepProbe,
         ) RunSummary {
             var env_inst = env.Env.init(.{
                 .seed = config.seed,
@@ -2816,7 +2822,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             if (checkInitialState(&env_inst, init_clock, &model, &sut, config)) |fail_summary| {
                 return fail_summary.withSeeds(null, config.seed);
             }
-            if (tracker) |t| t.observe(&model);
+            if (comptime @TypeOf(tracker) != @TypeOf(null)) tracker.observe(&model);
 
             var oom_injections: usize = 0;
             var expected_rejections: usize = 0;
@@ -2825,6 +2831,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             const id_buf = resolveIdBuffer(config);
             const detail_buf = resolveDetailBuffer(config, id_buf);
             for (steps, 0..) |step, idx| {
+                const oom_before = faults.oom_reached;
                 if (executeStep(
                     &env_inst,
                     &model,
@@ -2839,7 +2846,12 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 )) |fail_summary| {
                     return fail_summary.withSeeds(null, config.seed);
                 }
-                if (tracker) |t| t.observe(&model);
+                if (oom_probe) |probe| {
+                    if (idx == probe.step_index and faults.oom_reached > oom_before) {
+                        probe.oom_reached = true;
+                    }
+                }
+                if (comptime @TypeOf(tracker) != @TypeOf(null)) tracker.observe(&model);
             }
 
             return finalizeDeinit(
@@ -2857,7 +2869,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
         /// outcome parity, projected-state equality, allocation balance on
         /// injected OOM, and all `inv_*` predicates after every step.
         pub fn runTrace(steps: []const Step, config: ShadowConfig) RunSummary {
-            return runTraceInternal(steps, config, null);
+            return runTraceInternal(steps, config, null, null);
         }
 
         /// Executes `steps` like `runTrace` while observing all valid model states
@@ -2867,7 +2879,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             config: ShadowConfig,
             tracker: *PropertyTracker(Model),
         ) RunSummary {
-            return runTraceInternal(steps, config, tracker);
+            return runTraceInternal(steps, config, tracker, null);
         }
 
         /// Replays a BFS-synthesized `WitnessEntry(Action)` corpus against `(Model, Sut)`,
@@ -2887,7 +2899,35 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             for (entries, 0..) |entry, w_idx| {
                 witnesses_run += 1;
-                const base_summary = runTraceInternal(entry.steps, config.shadow, &tracker);
+                if (entry.from_custom_initial_state and config.shadow.near_limit == null) {
+                    return .{
+                        .passed = false,
+                        .witnesses_run = witnesses_run,
+                        .oom_sweeps_run = oom_sweeps_run,
+                        .failed_witness_index = w_idx,
+                        .failed_witness_label = entry.label,
+                        .failure_summary = .{
+                            .passed = false,
+                            .steps_executed = 0,
+                            .oom_injections = 0,
+                            .expected_rejections = 0,
+                            .shadow_seed = config.shadow.seed,
+                            .failure = .{
+                                .step_index = 0,
+                                .initial_state_failure = true,
+                                .signature = .{
+                                    .failure_kind = .startup_error,
+                                    .origin = .model,
+                                    .oom_injected = false,
+                                    .failed_invariant_id = "corpus_custom_initial_state",
+                                },
+                            },
+                        },
+                        .unreached_property = tracker.unreachedProperty(),
+                        .properties = tracker,
+                    };
+                }
+                const base_summary = runTraceInternal(entry.steps, config.shadow, &tracker, null);
                 if (!base_summary.passed) {
                     return .{
                         .passed = false,
@@ -2905,12 +2945,12 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     sweep_buf.clearRetainingCapacity();
                     try sweep_buf.appendSlice(allocator, entry.steps);
                     for (entry.steps, 0..) |orig_step, step_idx| {
-                        if (orig_step.fault_plan.oomIndex() != null) continue;
                         var alloc_idx: u16 = 0;
                         while (alloc_idx < config.max_oom_allocs_per_step) : (alloc_idx += 1) {
                             sweep_buf.items[step_idx].fault_plan.oom_on_nth_alloc = alloc_idx;
                             oom_sweeps_run += 1;
-                            const oom_summary = runTraceInternal(sweep_buf.items, config.shadow, &tracker);
+                            var probe: OomStepProbe = .{ .step_index = step_idx };
+                            const oom_summary = runTraceInternal(sweep_buf.items, config.shadow, &tracker, &probe);
                             sweep_buf.items[step_idx].fault_plan = orig_step.fault_plan;
                             if (!oom_summary.passed) {
                                 return .{
@@ -2926,7 +2966,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                                     .properties = tracker,
                                 };
                             }
-                            if (oom_summary.faults.oom_reached <= base_summary.faults.oom_reached) break;
+                            if (!probe.oom_reached) break;
                         }
                     }
                 }
@@ -3861,4 +3901,168 @@ test "shadow: BFS witness corpus replays through ShadowRunner.runCorpus with OOM
     const one_push = [_]trace.TraceStep(Action){trace.TraceStep(Action).init(.push)};
     try std.testing.expect(SelfRunner.runTraceObserving(&one_push, .{}, &st).passed);
     try st.expectAllReached();
+}
+
+test "shadow: plain runTrace compiles with legacy reachable_ constant on model" {
+    const Action = enum { inc };
+    const LegacyModel = struct {
+        pub const reachable_limit: u8 = 5;
+        pub const State = struct { v: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: Action) !void {
+            if (s.v >= reachable_limit) return error.Limit;
+            s.v += 1;
+        }
+    };
+    const Sut = struct {
+        v: u8 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, _: Action) !void {
+            if (self.v >= LegacyModel.reachable_limit) return error.Limit;
+            self.v += 1;
+        }
+        pub fn projectToModel(self: *const @This()) LegacyModel.State {
+            return .{ .v = self.v };
+        }
+    };
+
+    const Runner = ShadowRunner(LegacyModel, Sut, Action);
+    const steps = [_]trace.TraceStep(Action){
+        trace.TraceStep(Action).init(.inc),
+        trace.TraceStep(Action).init(.inc),
+    };
+    const summary = Runner.runTrace(&steps, .{});
+    try std.testing.expect(summary.passed);
+}
+
+test "shadow: runCorpus OOM sweep probes alloc1 even when alloc0 suppresses a later planned OOM" {
+    const Action = enum { prepare, probe };
+    const Model = struct {
+        pub const State = struct {
+            prepared: bool = false,
+            probed: bool = false,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, a: Action) !void {
+            switch (a) {
+                .prepare => {
+                    if (s.prepared) return error.AlreadyPrepared;
+                    s.prepared = true;
+                },
+                .probe => {
+                    if (!s.prepared or s.probed) return error.NotReady;
+                    s.probed = true;
+                },
+            }
+        }
+    };
+    const BuggyOnSecondAllocSut = struct {
+        alloc: std.mem.Allocator,
+        prepared: bool = false,
+        probed: bool = false,
+        buf_a: ?[]u8 = null,
+        buf_b: ?[]u8 = null,
+
+        pub fn init(e: *env.Env) @This() {
+            return .{ .alloc = e.allocator() };
+        }
+        pub fn deinit(self: *@This()) void {
+            if (self.buf_a) |a| self.alloc.free(a);
+            if (self.buf_b) |b| self.alloc.free(b);
+        }
+        pub fn step(self: *@This(), _: *env.Env, a: Action) !void {
+            switch (a) {
+                .prepare => {
+                    if (self.prepared) return error.AlreadyPrepared;
+                    const first = try self.alloc.alloc(u8, 8);
+                    // Seeded bug: on second allocation OOM, leak-free cleanup runs
+                    // but self.prepared is erroneously set true before returning OutOfMemory!
+                    const second = self.alloc.alloc(u8, 8) catch |err| {
+                        self.alloc.free(first);
+                        self.prepared = true;
+                        return err;
+                    };
+                    self.buf_a = first;
+                    self.buf_b = second;
+                    self.prepared = true;
+                },
+                .probe => {
+                    if (!self.prepared or self.probed) return error.NotReady;
+                    const tmp = try self.alloc.alloc(u8, 4);
+                    self.alloc.free(tmp);
+                    self.probed = true;
+                },
+            }
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .prepared = self.prepared, .probed = self.probed };
+        }
+    };
+
+    const Runner = ShadowRunner(Model, BuggyOnSecondAllocSut, Action);
+    const steps = [_]trace.TraceStep(Action){
+        trace.TraceStep(Action).init(.prepare),
+        trace.TraceStep(Action).withFault(.probe, env.StepFaultPlan.withOom(0)),
+    };
+    const entries = [_]bfs.WitnessEntry(Action){
+        .{ .kind = .action_accepted, .label = "probe", .steps = &steps },
+    };
+
+    const res = try Runner.runCorpus(std.testing.allocator, &entries, .{
+        .sweep_oom_steps = true,
+        .max_oom_allocs_per_step = 4,
+        .require_all_properties = false,
+    });
+    try std.testing.expect(!res.passed);
+    try std.testing.expectEqual(@as(?usize, 0), res.failed_oom_step);
+    try std.testing.expectEqual(@as(?u16, 1), res.failed_oom_alloc);
+}
+
+test "shadow: runCorpus rejects custom initial_state corpus when shadow.near_limit is null" {
+    const Action = enum { inc };
+    const Model = struct {
+        pub const State = struct { v: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: Action) void {
+            s.v +|= 1;
+        }
+    };
+    const Sut = struct {
+        v: u8 = 0,
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, _: Action) !void {
+            self.v +|= 1;
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .v = self.v };
+        }
+    };
+
+    const Runner = ShadowRunner(Model, Sut, Action);
+    const steps = [_]trace.TraceStep(Action){trace.TraceStep(Action).init(.inc)};
+    const entries = [_]bfs.WitnessEntry(Action){
+        .{
+            .kind = .action_accepted,
+            .label = "inc",
+            .from_custom_initial_state = true,
+            .steps = &steps,
+        },
+    };
+    const res = try Runner.runCorpus(std.testing.allocator, &entries, .{
+        .require_all_properties = false,
+    });
+    try std.testing.expect(!res.passed);
+    try std.testing.expectEqual(@as(?usize, 0), res.failed_witness_index);
+    const failure = res.failure_summary.?.failure.?;
+    try std.testing.expectEqualStrings("corpus_custom_initial_state", failure.signature.failed_invariant_id);
 }
