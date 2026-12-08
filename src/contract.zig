@@ -163,6 +163,7 @@ fn parsePositiveBudgetInt(comptime Module: type, comptime IntT: type, comptime v
 }
 
 const WireWorkEntry = struct { ty: type, in_packed: bool };
+const worklist_eval_branch_quota: u32 = max_type_worklist * max_type_worklist * 4 + 4096;
 
 fn isPlatformOrCType(comptime T: type) bool {
     return T == usize or
@@ -186,6 +187,7 @@ fn isPlatformOrCType(comptime T: type) bool {
 /// worklist (`max_type_worklist`).
 pub fn assertWireLayout(comptime T: type) void {
     comptime {
+        @setEvalBranchQuota(worklist_eval_branch_quota);
         var worklist: [max_type_worklist]WireWorkEntry = undefined;
         var len: usize = 0;
         worklist[len] = .{ .ty = T, .in_packed = false };
@@ -330,6 +332,7 @@ pub fn assertBoundedType(comptime T: type, comptime max_bytes: usize) void {
 
 fn assertNoRuntimePointers(comptime T: type, comptime context: []const u8) void {
     comptime {
+        @setEvalBranchQuota(worklist_eval_branch_quota);
         var worklist: [max_type_worklist]type = undefined;
         var len: usize = 0;
         worklist[len] = T;
@@ -1338,4 +1341,61 @@ test "contract: deinit runs when init or initInPlace succeeds after swallowed FB
         verifyContract(Mod, InitFailDriver, std.testing.allocator, .{ .default_steps = 1 }),
     );
     try std.testing.expect(!InitFailDriver.deinit_called);
+}
+
+const TestMultiVariantWireFrame = extern struct {
+    const Header = extern struct {
+        opcode: u16,
+        flags: u16,
+        seq: u32,
+        timestamp_ns: u64,
+    };
+    const V0 = extern struct { a: u64, b: u64, c: [16]u8 };
+    const V1 = extern struct { x: f32, y: f32, z: f32, w: f32, pad: [16]u8 };
+    const V2 = extern struct { id: u32, kind: u32, tag: u64, payload: [16]u8 };
+    const V3 = extern struct { lo: u64, hi: u64, crc: u32, len: u32, ext: u64 };
+    const V4 = extern struct { raw: [32]u8 };
+    const V5 = extern struct { a: u16, b: u16, c: u32, d: [24]u8 };
+    const V6 = extern struct { v: [4]f64 };
+    const V7 = extern struct { k: [8]u32 };
+    const V8 = extern struct { m: [16]u16 };
+    const V9 = extern struct { p: i64, q: i64, r: i64, s: i64 };
+    const V10 = extern struct { u: u8, v: u8, w: u16, x: u32, y: [24]u8 };
+    const V11 = extern struct { a: i32, b: i32, c: i32, d: i32, e: [16]u8 };
+    const V12 = extern struct { f: f64, g: u64, h: [16]u8 };
+    const V13 = extern struct { s0: u32, s1: u32, s2: u32, s3: u32, s4: u32, s5: u32, s6: u32, s7: u32 };
+    const V14 = extern struct { b0: u64, b1: u64, b2: u64, b3: u64 };
+    const V15 = extern struct { d0: u16, d1: u16, d2: u16, d3: u16, rest: [24]u8 };
+
+    const Payload = extern union {
+        v0: V0,
+        v1: V1,
+        v2: V2,
+        v3: V3,
+        v4: V4,
+        v5: V5,
+        v6: V6,
+        v7: V7,
+        v8: V8,
+        v9: V9,
+        v10: V10,
+        v11: V11,
+        v12: V12,
+        v13: V13,
+        v14: V14,
+        v15: V15,
+    };
+
+    header: Header,
+    payload: Payload,
+};
+
+test "contract: assertWireLayout handles multi-variant extern union without caller branch quota" {
+    comptime assertWireLayout(TestMultiVariantWireFrame);
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(TestMultiVariantWireFrame));
+}
+
+test "contract: assertBoundedType handles multi-variant extern union without caller branch quota" {
+    comptime assertBoundedType(TestMultiVariantWireFrame, 64);
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(TestMultiVariantWireFrame));
 }
