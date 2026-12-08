@@ -11,6 +11,7 @@ pub const BfsStatus = enum {
     livelock,
     rejected_step,
     insufficient_coverage,
+    unsatisfied_property,
 };
 
 pub fn BfsConfig(comptime State: type) type {
@@ -28,6 +29,9 @@ pub fn BfsConfig(comptime State: type) type {
         /// flags `.livelock` when a path executes `max_stutter_steps` consecutive steps
         /// without changing `progressMetric(&state)` or closes a non-progressing cycle.
         max_stutter_steps: u32 = 0,
+        /// When `true` (default), records the shortest concrete `TraceStep(Action)` witness
+        /// trace for each satisfied `sometimes_*` / `reachable_*` property declared on `Model`.
+        record_property_witnesses: bool = true,
     };
 }
 
@@ -144,8 +148,36 @@ pub fn ActionCoverage(comptime Action: type) type {
     }
 }
 
+/// Shortest concrete witness trace and reachability stats for a declared
+/// `sometimes_*` or `reachable_*` milestone property on `Model`.
+pub fn PropertyWitness(comptime Action: type) type {
+    const Step = trace.TraceStep(Action);
+    return struct {
+        /// Declaration name on `Model` (e.g. `"sometimes_committed"` or `"reachable_expired"`).
+        name: []const u8,
+        /// `true` iff the property evaluated to `true` on at least one valid explored state.
+        reached: bool = false,
+        /// Number of valid state evaluations where the property evaluated to `true`.
+        hit_count: usize = 0,
+        /// Shortest BFS depth at which the property was first satisfied (`null` if never reached).
+        witness_depth: ?u32 = null,
+        /// Shortest concrete `TraceStep(Action)` witness from `init` to the first satisfying state.
+        /// Empty when unreached, when satisfied at `init` (`witness_depth == 0`), or when
+        /// `config.record_property_witnesses == false`.
+        steps: []Step = &.{},
+
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            if (self.steps.len > 0) {
+                allocator.free(self.steps);
+                self.steps = &.{};
+            }
+        }
+    };
+}
+
 pub fn BfsResult(comptime State: type, comptime Action: type) type {
     const Step = trace.TraceStep(Action);
+    const Witness = PropertyWitness(Action);
     return struct {
         status: BfsStatus,
         explored_states: usize,
@@ -157,11 +189,38 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
         failed_invariant: ?[]const u8 = null,
         failing_state: ?State = null,
         counterexample: []Step = &.{},
+        properties_total: usize = 0,
+        properties_reached: usize = 0,
+        unreached_property: ?[]const u8 = null,
+        property_witnesses: []Witness = &.{},
 
         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
             if (self.counterexample.len > 0) {
                 allocator.free(self.counterexample);
                 self.counterexample = &.{};
+            }
+            if (self.property_witnesses.len > 0) {
+                for (self.property_witnesses) |*w| {
+                    w.deinit(allocator);
+                }
+                allocator.free(self.property_witnesses);
+                self.property_witnesses = &.{};
+            }
+        }
+
+        /// Returns the `PropertyWitness` entry matching `name`, or `null` if no such
+        /// `sometimes_*` / `reachable_*` property was declared on `Model`.
+        pub fn propertyWitness(self: @This(), name: []const u8) ?Witness {
+            for (self.property_witnesses) |w| {
+                if (std.mem.eql(u8, w.name, name)) return w;
+            }
+            return null;
+        }
+
+        /// Asserts that every declared `sometimes_*` / `reachable_*` property was reached.
+        pub fn expectAllPropertiesReached(self: @This()) error{UnsatisfiedProperty}!void {
+            if (self.status == .unsatisfied_property or self.properties_reached < self.properties_total) {
+                return error.UnsatisfiedProperty;
             }
         }
 
@@ -191,6 +250,12 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
                     self.max_depth_reached,
                 },
             );
+            if (self.properties_total > 0) {
+                try writer.print(" properties={d}/{d}", .{ self.properties_reached, self.properties_total });
+            }
+            if (self.unreached_property) |prop| {
+                try writer.print(" unreached_property={q}", .{prop});
+            }
             if (self.failed_invariant) |inv| {
                 try writer.print(" failed_invariant={q}", .{inv});
             }
@@ -235,6 +300,28 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             for (self.counterexample, 0..) |step, i| {
                 if (i > 0) try writer.writeByte(',');
                 try writeActionJsonLabel(Action, writer, step.action);
+            }
+            try writer.print(
+                "],\"properties_reached\":{d},\"properties_total\":{d},\"unreached_property\":",
+                .{ self.properties_reached, self.properties_total },
+            );
+            if (self.unreached_property) |prop| {
+                try trace.writeJsonString(writer, prop);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"property_witnesses\":[");
+            for (self.property_witnesses, 0..) |w, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writer.writeAll("{\"name\":");
+                try trace.writeJsonString(writer, w.name);
+                try writer.print(",\"reached\":{},\"hit_count\":{d},\"witness_depth\":", .{ w.reached, w.hit_count });
+                if (w.witness_depth) |d| {
+                    try writer.print("{d}", .{d});
+                } else {
+                    try writer.writeAll("null");
+                }
+                try writer.print(",\"witness_len\":{d}}}", .{w.steps.len});
             }
             try writer.writeAll("],\"action_coverage\":");
             try self.action_coverage.writeJson(writer);
@@ -359,6 +446,63 @@ fn hasStateInvariants(comptime Model: type) bool {
 
 fn hasTransitionInvariant(comptime Model: type) bool {
     return @hasDecl(Model, "checkTransition");
+}
+
+fn isPropertyDeclName(comptime decl_name: []const u8) bool {
+    return (decl_name.len >= "sometimes_".len and std.mem.eql(u8, decl_name[0.."sometimes_".len], "sometimes_")) or
+        (decl_name.len >= "reachable_".len and std.mem.eql(u8, decl_name[0.."reachable_".len], "reachable_"));
+}
+
+fn propertyDeclCount(comptime Model: type) usize {
+    const model_info = @typeInfo(Model);
+    if (model_info != .@"struct") return 0;
+    @setEvalBranchQuota(model_info.@"struct".decl_names.len * 32 + 1000);
+    var count: usize = 0;
+    for (model_info.@"struct".decl_names) |decl_name| {
+        if (isPropertyDeclName(decl_name)) count += 1;
+    }
+    return count;
+}
+
+fn propertyDeclNames(comptime Model: type) [propertyDeclCount(Model)][]const u8 {
+    const count = propertyDeclCount(Model);
+    var out: [count][]const u8 = undefined;
+    const model_info = @typeInfo(Model);
+    if (model_info != .@"struct") return out;
+    @setEvalBranchQuota(model_info.@"struct".decl_names.len * 32 + 1000);
+    var idx: usize = 0;
+    for (model_info.@"struct".decl_names) |decl_name| {
+        if (isPropertyDeclName(decl_name)) {
+            out[idx] = decl_name;
+            idx += 1;
+        }
+    }
+    return out;
+}
+
+fn validatePropertyDecls(comptime Model: type) void {
+    const model_info = @typeInfo(Model);
+    if (model_info != .@"struct") return;
+    @setEvalBranchQuota(model_info.@"struct".decl_names.len * 32 + 1000);
+    for (model_info.@"struct".decl_names) |decl_name| {
+        if (!isPropertyDeclName(decl_name)) continue;
+        const func = @field(Model, decl_name);
+        const fn_info = @typeInfo(@TypeOf(func));
+        if (fn_info != .@"fn") {
+            @compileError("bfs: " ++ @typeName(Model) ++ "." ++ decl_name ++ " must be a function fn(*const State) bool or fn(State) bool");
+        }
+        if (fn_info.@"fn".param_types.len != 1) {
+            @compileError("bfs: " ++ @typeName(Model) ++ "." ++ decl_name ++ " must accept 1 state parameter");
+        }
+        if (fn_info.@"fn".param_types[0]) |ParamT| {
+            if (ParamT != *const Model.State and ParamT != Model.State) {
+                @compileError("bfs: " ++ @typeName(Model) ++ "." ++ decl_name ++ " parameter must be *const State or State");
+            }
+        }
+        if (fn_info.@"fn".return_type != bool) {
+            @compileError("bfs: " ++ @typeName(Model) ++ "." ++ decl_name ++ " must return bool");
+        }
+    }
 }
 
 fn validateActionsSlice(comptime Action: type, actions: []const Action, buf: []const Action) void {
@@ -567,11 +711,15 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             @compileError("bfs: Model.State must satisfy canonicalHash (no raw pointers or unnormalized slices without canonicalView)");
         }
         validateCanonicalize(Model);
+        validatePropertyDecls(Model);
         _ = trace.TraceStep(Action);
     }
 
     const State = Model.State;
     const Step = trace.TraceStep(Action);
+    const Witness = PropertyWitness(Action);
+    const property_count = propertyDeclCount(Model);
+    const property_names = propertyDeclNames(Model);
     const has_canonicalize = hasCanonicalize(Model);
     const StateContext = BfsStateContext(Model);
     const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
@@ -875,13 +1023,81 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             };
         }
 
+        fn initWitnesses(allocator: std.mem.Allocator) error{OutOfMemory}![]Witness {
+            if (comptime property_count == 0) return &.{};
+            const out = try allocator.alloc(Witness, property_count);
+            inline for (property_names, 0..) |name, idx| {
+                out[idx] = .{ .name = name };
+            }
+            return out;
+        }
+
+        fn freeWitnesses(allocator: std.mem.Allocator, witnesses: []Witness) void {
+            if (witnesses.len == 0) return;
+            for (witnesses) |*w| {
+                w.deinit(allocator);
+            }
+            allocator.free(witnesses);
+        }
+
+        fn firstUnreachedProperty(witnesses: []const Witness) ?[]const u8 {
+            for (witnesses) |w| {
+                if (!w.reached) return w.name;
+            }
+            return null;
+        }
+
+        fn evaluateProperties(
+            allocator: std.mem.Allocator,
+            witnesses: []Witness,
+            properties_reached: *usize,
+            nodes: []const StateNode,
+            state_ptr: *const State,
+            depth: u32,
+            parent_idx: u32,
+            via_action: ?Action,
+            record_witnesses: bool,
+        ) error{OutOfMemory}!void {
+            if (comptime property_count == 0) return;
+            inline for (property_names, 0..) |decl_name, idx| {
+                if (callModelStateFn(bool, Model, decl_name, state_ptr)) {
+                    if (!witnesses[idx].reached) {
+                        const steps: []Step = if (record_witnesses and depth > 0)
+                            try buildPathTo(allocator, nodes, parent_idx, via_action)
+                        else
+                            &.{};
+                        witnesses[idx].reached = true;
+                        witnesses[idx].witness_depth = depth;
+                        witnesses[idx].steps = steps;
+                        properties_reached.* += 1;
+                    }
+                    witnesses[idx].hit_count += 1;
+                }
+            }
+        }
+
         pub fn check(allocator: std.mem.Allocator, config: Config) error{OutOfMemory}!Result {
+            const witnesses = try initWitnesses(allocator);
+            errdefer freeWitnesses(allocator, witnesses);
+            var properties_reached: usize = 0;
+
             if (config.max_states == 0) {
+                const zero_unreached = firstUnreachedProperty(witnesses);
+                const zero_status: BfsStatus = if (config.min_depth_reached > 0)
+                    .insufficient_coverage
+                else if (zero_unreached != null)
+                    .unsatisfied_property
+                else
+                    .budget_exhausted;
                 return .{
-                    .status = if (config.min_depth_reached > 0) .insufficient_coverage else .budget_exhausted,
+                    .status = zero_status,
                     .explored_states = 0,
                     .explored_transitions = 0,
                     .max_depth_reached = 0,
+                    .properties_total = property_count,
+                    .properties_reached = 0,
+                    .unreached_property = zero_unreached,
+                    .property_witnesses = witnesses,
                 };
             }
 
@@ -897,8 +1113,24 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     .failed_invariant = inv_name,
                     .failing_state = init_state,
                     .counterexample = &.{},
+                    .properties_total = property_count,
+                    .properties_reached = 0,
+                    .unreached_property = firstUnreachedProperty(witnesses),
+                    .property_witnesses = witnesses,
                 };
             }
+
+            try evaluateProperties(
+                allocator,
+                witnesses,
+                &properties_reached,
+                &.{},
+                &init_state,
+                0,
+                no_parent,
+                null,
+                config.record_property_witnesses,
+            );
 
             const stutter_enabled = (comptime hasProgressMetric(Model)) and (config.max_stutter_steps > 0);
 
@@ -995,6 +1227,10 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             .failed_invariant = inv_name,
                             .failing_state = next_state,
                             .counterexample = trace_steps,
+                            .properties_total = property_count,
+                            .properties_reached = properties_reached,
+                            .unreached_property = firstUnreachedProperty(witnesses),
+                            .property_witnesses = witnesses,
                         };
                     }
 
@@ -1014,6 +1250,10 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             .action_coverage = action_coverage,
                             .failing_state = next_state,
                             .counterexample = trace_steps,
+                            .properties_total = property_count,
+                            .properties_reached = properties_reached,
+                            .unreached_property = firstUnreachedProperty(witnesses),
+                            .property_witnesses = witnesses,
                         };
                     }
 
@@ -1049,6 +1289,10 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                                     .action_coverage = action_coverage,
                                     .failing_state = cycle.final_state,
                                     .counterexample = cycle.steps,
+                                    .properties_total = property_count,
+                                    .properties_reached = properties_reached,
+                                    .unreached_property = firstUnreachedProperty(witnesses),
+                                    .property_witnesses = witnesses,
                                 };
                             }
                             try appendUniqueSameProgressEdge(
@@ -1083,6 +1327,18 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     if (next_depth > max_depth_reached) {
                         max_depth_reached = next_depth;
                     }
+
+                    try evaluateProperties(
+                        allocator,
+                        witnesses,
+                        &properties_reached,
+                        visited.values(),
+                        &next_state,
+                        next_depth,
+                        curr_idx,
+                        action,
+                        config.record_property_witnesses,
+                    );
 
                     const new_idx: u32 = @intCast(visited.count());
                     var next_state_id: u32 = 0;
@@ -1134,12 +1390,21 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         .action_coverage = action_coverage,
                         .failing_state = curr_state,
                         .counterexample = trace_steps,
+                        .properties_total = property_count,
+                        .properties_reached = properties_reached,
+                        .unreached_property = firstUnreachedProperty(witnesses),
+                        .property_witnesses = witnesses,
                     };
                 }
             }
 
-            const final_status: BfsStatus = if (had_unexplored_successor)
-                (if (max_depth_reached < config.min_depth_reached) .insufficient_coverage else .budget_exhausted)
+            const unreached = firstUnreachedProperty(witnesses);
+            const final_status: BfsStatus = if (had_unexplored_successor and max_depth_reached < config.min_depth_reached)
+                .insufficient_coverage
+            else if (unreached != null)
+                .unsatisfied_property
+            else if (had_unexplored_successor)
+                .budget_exhausted
             else
                 .completed;
 
@@ -1151,6 +1416,10 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 .invariants_checked = invariants_checked,
                 .transitions_rejected = transitions_rejected,
                 .action_coverage = action_coverage,
+                .properties_total = property_count,
+                .properties_reached = properties_reached,
+                .unreached_property = unreached,
+                .property_witnesses = witnesses,
             };
         }
     };
@@ -2467,4 +2736,341 @@ test "bfs: static action slices > max_actions, max_actions=0 deadlock, zero inva
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("tag_1").?.integer);
     try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("tag_2").?.integer);
+}
+
+test "bfs: sometimes_* and reachable_* properties record shortest witnesses, replay cleanly, and format summary/JSON" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { slow_a = 0, slow_b = 1, fast_commit = 2, finish = 3 };
+
+    const MilestoneModel = struct {
+        pub const State = struct {
+            stage: u8 = 0, // 0=init, 1=prep_a, 2=prep_b, 3=committed, 4=done
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            return switch (state.stage) {
+                0 => {
+                    out[0] = .slow_a;
+                    out[1] = .fast_commit;
+                    return out[0..2];
+                },
+                1 => {
+                    out[0] = .slow_b;
+                    return out[0..1];
+                },
+                2 => {
+                    out[0] = .fast_commit;
+                    return out[0..1];
+                },
+                3 => {
+                    out[0] = .finish;
+                    return out[0..1];
+                },
+                else => out[0..0],
+            };
+        }
+        pub fn step(state: *State, action: Action) bool {
+            switch (action) {
+                .slow_a => if (state.stage == 0) {
+                    state.stage = 1;
+                    return true;
+                },
+                .slow_b => if (state.stage == 1) {
+                    state.stage = 2;
+                    return true;
+                },
+                .fast_commit => if (state.stage == 0 or state.stage == 2) {
+                    state.stage = 3;
+                    return true;
+                },
+                .finish => if (state.stage == 3) {
+                    state.stage = 4;
+                    return true;
+                },
+            }
+            return false;
+        }
+        pub fn isTerminal(state: *const State) bool {
+            return state.stage == 4;
+        }
+        pub fn sometimes_initial(state: *const State) bool {
+            return state.stage == 0;
+        }
+        pub fn sometimes_committed(state: *const State) bool {
+            return state.stage == 3;
+        }
+        pub fn reachable_done(state: State) bool {
+            return state.stage == 4;
+        }
+    };
+
+    const Checker = BfsModelChecker(MilestoneModel, Action);
+    var res = try Checker.check(alloc, .{ .max_states = 32, .max_depth = 8 });
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.completed, res.status);
+    try res.expectAllPropertiesReached();
+    try std.testing.expectEqual(@as(usize, 3), res.properties_total);
+    try std.testing.expectEqual(@as(usize, 3), res.properties_reached);
+    try std.testing.expectEqual(@as(?[]const u8, null), res.unreached_property);
+
+    // 1. Property satisfied at init_state has depth 0 and zero-length witness.
+    const w_init = res.propertyWitness("sometimes_initial").?;
+    try std.testing.expect(w_init.reached);
+    try std.testing.expectEqual(@as(usize, 1), w_init.hit_count);
+    try std.testing.expectEqual(@as(?u32, 0), w_init.witness_depth);
+    try std.testing.expectEqual(@as(usize, 0), w_init.steps.len);
+
+    // 2. Shortest path to stage=3 is 1 step (fast_commit), not 3 steps (slow_a -> slow_b -> fast_commit).
+    const w_commit = res.propertyWitness("sometimes_committed").?;
+    try std.testing.expect(w_commit.reached);
+    try std.testing.expectEqual(@as(?u32, 1), w_commit.witness_depth);
+    try std.testing.expectEqual(@as(usize, 1), w_commit.steps.len);
+    try std.testing.expectEqual(Action.fast_commit, w_commit.steps[0].action);
+
+    const commit_replay = replayTrace(MilestoneModel, Action, w_commit.steps, .{});
+    try std.testing.expectEqual(BfsStatus.completed, commit_replay.status);
+    try std.testing.expect(MilestoneModel.sometimes_committed(&commit_replay.final_state));
+
+    // 3. Shortest path to terminal stage=4 is 2 steps (fast_commit -> finish) and round-trips via SBTR.
+    const w_done = res.propertyWitness("reachable_done").?;
+    try std.testing.expect(w_done.reached);
+    try std.testing.expectEqual(@as(?u32, 2), w_done.witness_depth);
+    try std.testing.expectEqual(@as(usize, 2), w_done.steps.len);
+    try std.testing.expectEqual(Action.fast_commit, w_done.steps[0].action);
+    try std.testing.expectEqual(Action.finish, w_done.steps[1].action);
+
+    const sbtr_bytes = try trace.encodeTrace(Action, alloc, w_done.steps);
+    defer alloc.free(sbtr_bytes);
+    const decoded = try trace.decodeTrace(Action, alloc, sbtr_bytes);
+    defer alloc.free(decoded);
+    const done_replay = replayTrace(MilestoneModel, Action, decoded, .{});
+    try std.testing.expectEqual(BfsStatus.completed, done_replay.status);
+    try std.testing.expect(MilestoneModel.reachable_done(done_replay.final_state));
+
+    // 4. record_property_witnesses = false still tracks reachability/depth without allocating steps.
+    var no_wit = try Checker.check(alloc, .{
+        .max_states = 32,
+        .max_depth = 8,
+        .record_property_witnesses = false,
+    });
+    defer no_wit.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.completed, no_wit.status);
+    const nw_done = no_wit.propertyWitness("reachable_done").?;
+    try std.testing.expect(nw_done.reached);
+    try std.testing.expectEqual(@as(?u32, 2), nw_done.witness_depth);
+    try std.testing.expectEqual(@as(usize, 0), nw_done.steps.len);
+
+    // 5. writeSummary and writeJson include property telemetry.
+    var sum_buf: [512]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&sum_buf);
+    try res.writeSummary(&sw);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "properties=3/3") != null);
+
+    var json_buf: [1024]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try res.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("properties_reached").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("properties_total").?.integer);
+    try std.testing.expect(parsed.value.object.get("unreached_property").? == .null);
+    try std.testing.expectEqual(@as(usize, 3), parsed.value.object.get("property_witnesses").?.array.items.len);
+}
+
+test "bfs: unsatisfied sometimes_* / reachable_* properties fail closed on unreachable, under-budgeted, zero-budget, and invalid-init runs" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { inc = 0 };
+
+    const LinearModel = struct {
+        pub const State = struct { n: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .inc;
+            return out[0..1];
+        }
+        pub fn step(state: *State, _: Action) bool {
+            if (state.n >= 4) return false;
+            state.n += 1;
+            return true;
+        }
+        pub fn isTerminal(state: *const State) bool {
+            return state.n >= 4;
+        }
+        pub fn sometimes_reaches_two(state: *const State) bool {
+            return state.n == 2;
+        }
+        pub fn reachable_impossible(state: *const State) bool {
+            return state.n == 99;
+        }
+    };
+
+    const Checker = BfsModelChecker(LinearModel, Action);
+
+    // 1. Exhaustive exploration where reachable_impossible is never hit -> .unsatisfied_property.
+    var unreach = try Checker.check(alloc, .{ .max_states = 32, .max_depth = 8 });
+    defer unreach.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.unsatisfied_property, unreach.status);
+    try std.testing.expectEqual(@as(usize, 2), unreach.properties_total);
+    try std.testing.expectEqual(@as(usize, 1), unreach.properties_reached);
+    try std.testing.expectEqualStrings("reachable_impossible", unreach.unreached_property.?);
+    try std.testing.expectError(error.UnsatisfiedProperty, unreach.expectAllPropertiesReached());
+    try std.testing.expect(unreach.propertyWitness("sometimes_reaches_two").?.reached);
+    try std.testing.expect(!unreach.propertyWitness("reachable_impossible").?.reached);
+
+    var sum_buf: [512]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&sum_buf);
+    try unreach.writeSummary(&sw);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "status=unsatisfied_property") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "properties=1/2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "unreached_property=\"reachable_impossible\"") != null);
+
+    // 2. Zero-budget run returns .unsatisfied_property (or .insufficient_coverage if min_depth_reached > 0).
+    var zero = try Checker.check(alloc, .{ .max_states = 0 });
+    defer zero.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.unsatisfied_property, zero.status);
+    try std.testing.expectEqual(@as(usize, 0), zero.properties_reached);
+    try std.testing.expectEqualStrings("sometimes_reaches_two", zero.unreached_property.?);
+
+    var zero_cov = try Checker.check(alloc, .{ .max_states = 0, .min_depth_reached = 1 });
+    defer zero_cov.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.insufficient_coverage, zero_cov.status);
+
+    // 3. Under-budgeted run fails with .unsatisfied_property; reaching property with budget left returns .budget_exhausted.
+    const ReachTwoModel = struct {
+        pub const State = struct { n: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .inc;
+            return out[0..1];
+        }
+        pub fn step(state: *State, _: Action) bool {
+            if (state.n >= 10) return false;
+            state.n += 1;
+            return true;
+        }
+        pub fn isTerminal(state: *const State) bool {
+            return state.n >= 10;
+        }
+        pub fn sometimes_reaches_two(state: *const State) bool {
+            return state.n == 2;
+        }
+    };
+    const ReachTwoChecker = BfsModelChecker(ReachTwoModel, Action);
+
+    var too_shallow = try ReachTwoChecker.check(alloc, .{ .max_states = 32, .max_depth = 1 });
+    defer too_shallow.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.unsatisfied_property, too_shallow.status);
+    try std.testing.expectEqualStrings("sometimes_reaches_two", too_shallow.unreached_property.?);
+    try std.testing.expect(!too_shallow.propertyWitness("sometimes_reaches_two").?.reached);
+
+    var too_few_states = try ReachTwoChecker.check(alloc, .{ .max_states = 2, .max_depth = 8 });
+    defer too_few_states.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.unsatisfied_property, too_few_states.status);
+    try std.testing.expect(!too_few_states.propertyWitness("sometimes_reaches_two").?.reached);
+
+    var reached_bounded = try ReachTwoChecker.check(alloc, .{ .max_states = 32, .max_depth = 2 });
+    defer reached_bounded.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.budget_exhausted, reached_bounded.status);
+    try reached_bounded.expectAllPropertiesReached();
+    try std.testing.expectEqual(@as(?u32, 2), reached_bounded.propertyWitness("sometimes_reaches_two").?.witness_depth);
+
+    // 4. Invalid init_state fails safety_violation without falsely marking sometimes_* as reached.
+    const BadInitModel = struct {
+        pub const State = struct { bad: bool = true };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            return out[0..0];
+        }
+        pub fn step(_: *State, _: Action) bool {
+            return false;
+        }
+        pub fn inv_not_bad(state: *const State) bool {
+            return !state.bad;
+        }
+        pub fn sometimes_bad(state: *const State) bool {
+            return state.bad;
+        }
+    };
+    const BadInitChecker = BfsModelChecker(BadInitModel, Action);
+    var bad_init = try BadInitChecker.check(alloc, .{ .max_states = 8 });
+    defer bad_init.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.safety_violation, bad_init.status);
+    try std.testing.expectEqual(@as(usize, 0), bad_init.properties_reached);
+    try std.testing.expect(!bad_init.propertyWitness("sometimes_bad").?.reached);
+}
+
+test "bfs: reachable_* witness trace replays concretely under Model.canonicalize symmetry reduction" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { set_a = 0, set_b = 1, done = 2 };
+
+    const SymPropModel = struct {
+        pub const State = struct {
+            slots: [2]u8 = .{ 0, 0 },
+            finished: bool = false,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn canonicalize(state: *State) void {
+            if (state.slots[0] > state.slots[1]) {
+                std.mem.swap(u8, &state.slots[0], &state.slots[1]);
+            }
+        }
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            if (state.finished) return out[0..0];
+            out[0] = .set_a;
+            out[1] = .set_b;
+            out[2] = .done;
+            return out[0..3];
+        }
+        pub fn step(state: *State, action: Action) bool {
+            switch (action) {
+                .set_a => {
+                    if (state.slots[0] == 1) return false;
+                    state.slots[0] = 1;
+                    return true;
+                },
+                .set_b => {
+                    if (state.slots[1] == 1) return false;
+                    state.slots[1] = 1;
+                    return true;
+                },
+                .done => {
+                    if (state.slots[0] != 1 or state.slots[1] != 1) return false;
+                    state.finished = true;
+                    return true;
+                },
+            }
+        }
+        pub fn isTerminal(state: *const State) bool {
+            return state.finished;
+        }
+        pub fn reachable_both_and_done(state: *const State) bool {
+            return state.finished and state.slots[0] == 1 and state.slots[1] == 1;
+        }
+    };
+
+    const Checker = BfsModelChecker(SymPropModel, Action);
+    var res = try Checker.check(alloc, .{ .max_states = 32, .max_depth = 8 });
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(BfsStatus.completed, res.status);
+    try res.expectAllPropertiesReached();
+    const w = res.propertyWitness("reachable_both_and_done").?;
+    try std.testing.expect(w.reached);
+    try std.testing.expectEqual(@as(?u32, 3), w.witness_depth);
+    try std.testing.expectEqual(@as(usize, 3), w.steps.len);
+
+    const replay = replayTrace(SymPropModel, Action, w.steps, .{});
+    try std.testing.expectEqual(BfsStatus.completed, replay.status);
+    try std.testing.expect(SymPropModel.reachable_both_and_done(&replay.final_state));
 }
