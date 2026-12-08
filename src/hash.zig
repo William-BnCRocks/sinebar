@@ -473,10 +473,9 @@ fn canonicalEqlImpl(
             return true;
         },
         .vector => |vec| {
-            var i: usize = 0;
-            while (i < vec.len) : (i += 1) {
-                const ea = a_ptr.*[i];
-                const eb = b_ptr.*[i];
+            const arr_a: [vec.len]vec.child = a_ptr.*;
+            const arr_b: [vec.len]vec.child = b_ptr.*;
+            for (arr_a, arr_b) |ea, eb| {
                 if (!canonicalEqlImpl(vec.child, &ea, &eb, in_canonical_view)) return false;
             }
             return true;

@@ -162,6 +162,14 @@ pub const FaultCoverage = shadow.FaultCoverage;
 pub const RunSummary = shadow.RunSummary;
 /// Outcome of a seeded/guided `ShadowRunner` fuzzing run.
 pub const SeededRunResult = shadow.SeededRunResult;
+/// Per-field sensitivity audit outcome (`.detected`, `.undetected`, `.skipped_unperturbable`).
+pub const FieldSensitivityStatus = shadow.FieldSensitivityStatus;
+/// Per-field result entry inside `SensitivityReport`.
+pub const FieldSensitivity = shadow.FieldSensitivity;
+/// Configuration for `ShadowRunner.auditSensitivityWithConfig`.
+pub const SensitivityConfig = shadow.SensitivityConfig;
+/// Zero-allocation projection-field perturbation report returned by `ShadowRunner.auditSensitivity`.
+pub const SensitivityReport = shadow.SensitivityReport;
 
 /// Numeric comparison tolerance (`.bit_exact` or `.ulp`) for `DifferentialOracle`.
 pub const Tolerance = diff.Tolerance;
