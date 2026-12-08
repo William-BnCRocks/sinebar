@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const env = @import("env.zig");
 const hash = @import("hash.zig");
 const trace = @import("trace.zig");
+const bfs = @import("bfs.zig");
 const shrink = @import("shrink.zig");
 
 pub const FailureKind = shrink.FailureKind;
@@ -510,6 +511,232 @@ pub fn SensitivityReport(comptime StateT: type) type {
                 try field.writeJson(writer);
             }
             try writer.writeAll("]}");
+        }
+    };
+}
+
+/// Zero-allocation milestone tracker for `pub fn sometimes_*(state) bool` and
+/// `pub fn reachable_*(state) bool` predicates declared on `Model`, usable across
+/// `ShadowRunner.runTraceObserving`, `ShadowRunner.runCorpus`, or merged across
+/// multi-seed campaigns to catch vacuous-green harnesses.
+fn validateShadowPropertyDecls(comptime Model: type, comptime StateT: type) void {
+    const names = bfs.propertyDeclNames(Model);
+    for (names) |decl_name| {
+        const func = @field(Model, decl_name);
+        const fn_info = @typeInfo(@TypeOf(func));
+        if (fn_info != .@"fn") {
+            @compileError("shadow: " ++ @typeName(Model) ++ "." ++ decl_name ++ " must be a function fn(*const State) bool or fn(State) bool");
+        }
+        if (fn_info.@"fn".param_types.len != 1) {
+            @compileError("shadow: " ++ @typeName(Model) ++ "." ++ decl_name ++ " must accept 1 state parameter");
+        }
+        if (fn_info.@"fn".param_types[0]) |ParamT| {
+            if (ParamT != *const StateT and ParamT != StateT) {
+                @compileError("shadow: " ++ @typeName(Model) ++ "." ++ decl_name ++ " parameter must be *const State or State");
+            }
+        }
+        if (fn_info.@"fn".return_type != bool) {
+            @compileError("shadow: " ++ @typeName(Model) ++ "." ++ decl_name ++ " must return bool");
+        }
+    }
+}
+
+pub fn PropertyTracker(comptime Model: type) type {
+    const StateT = ModelStateType(Model);
+    comptime {
+        validateShadowPropertyDecls(Model, StateT);
+    }
+    const property_count = bfs.propertyDeclCount(Model);
+    const property_names = bfs.propertyDeclNames(Model);
+
+    return struct {
+        const Self = @This();
+
+        pub const total: usize = property_count;
+        pub const names: [property_count][]const u8 = property_names;
+
+        hit_counts: [property_count]usize = @splat(0),
+
+        pub fn observe(self: *Self, state_ptr: *const StateT) void {
+            if (comptime property_count == 0) return;
+            inline for (property_names, 0..) |decl_name, i| {
+                if (callStatePredicate(bool, Model, StateT, decl_name, state_ptr)) {
+                    self.hit_counts[i] += 1;
+                }
+            }
+        }
+
+        pub fn merge(self: *Self, other: Self) void {
+            for (0..property_count) |i| {
+                self.hit_counts[i] += other.hit_counts[i];
+            }
+        }
+
+        pub fn reachedCount(self: Self) usize {
+            var count: usize = 0;
+            for (self.hit_counts) |hits| {
+                if (hits > 0) count += 1;
+            }
+            return count;
+        }
+
+        pub fn hitCount(self: Self, name: []const u8) ?usize {
+            inline for (property_names, 0..) |decl_name, i| {
+                if (std.mem.eql(u8, decl_name, name)) return self.hit_counts[i];
+            }
+            return null;
+        }
+
+        pub fn unreachedProperty(self: Self) ?[]const u8 {
+            inline for (property_names, 0..) |decl_name, i| {
+                if (self.hit_counts[i] == 0) return decl_name;
+            }
+            return null;
+        }
+
+        pub fn expectAllReached(self: Self) error{UnsatisfiedProperty}!void {
+            if (self.unreachedProperty() != null) return error.UnsatisfiedProperty;
+        }
+
+        pub fn writeSummary(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print("properties={d}/{d}", .{ self.reachedCount(), property_count });
+            if (self.unreachedProperty()) |prop| {
+                try writer.print(" unreached_property={q}", .{prop});
+            }
+        }
+
+        pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            return self.writeSummary(writer);
+        }
+
+        pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print("{{\"reached\":{d},\"total\":{d},\"unreached_property\":", .{
+                self.reachedCount(),
+                property_count,
+            });
+            if (self.unreachedProperty()) |prop| {
+                try trace.writeJsonString(writer, prop);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"hits\":{");
+            inline for (property_names, 0..) |decl_name, i| {
+                if (i > 0) try writer.writeByte(',');
+                try trace.writeJsonString(writer, decl_name);
+                try writer.print(":{d}", .{self.hit_counts[i]});
+            }
+            try writer.writeAll("}}");
+        }
+    };
+}
+
+/// Configuration for `ShadowRunner.runCorpus` BFS witness corpus replay.
+pub const CorpusConfig = struct {
+    shadow: ShadowConfig = .{},
+    /// When `true`, sweeps `StepFaultPlan.oom_on_nth_alloc` across each step of
+    /// every witness trace (up to `max_oom_allocs_per_step`, stopping early on a
+    /// step once an OOM index is not reached).
+    sweep_oom_steps: bool = false,
+    /// Upper bound on OOM allocation indices (`0..max_oom_allocs_per_step`) swept per step.
+    max_oom_allocs_per_step: u16 = 4,
+    /// When `true`, marks the corpus run failed if any declared `sometimes_*` or
+    /// `reachable_*` property on `Model` was never satisfied across the corpus.
+    require_all_properties: bool = false,
+};
+
+/// Outcome of replaying a BFS-synthesized witness corpus through `ShadowRunner.runCorpus`.
+pub fn CorpusRunResult(comptime Model: type, comptime Action: type) type {
+    _ = Action;
+    return struct {
+        const Self = @This();
+
+        passed: bool,
+        witnesses_run: usize = 0,
+        oom_sweeps_run: usize = 0,
+        failed_witness_index: ?usize = null,
+        failed_witness_label: ?[]const u8 = null,
+        failed_oom_step: ?usize = null,
+        failed_oom_alloc: ?u16 = null,
+        failure_summary: ?RunSummary = null,
+        unreached_property: ?[]const u8 = null,
+        properties: PropertyTracker(Model) = .{},
+
+        pub fn expectAllPropertiesReached(self: Self) error{UnsatisfiedProperty}!void {
+            return self.properties.expectAllReached();
+        }
+
+        pub fn writeSummary(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print("corpus passed={any} witnesses_run={d} oom_sweeps_run={d} {f}", .{
+                self.passed,
+                self.witnesses_run,
+                self.oom_sweeps_run,
+                self.properties,
+            });
+            if (self.failed_witness_index) |idx| {
+                try writer.print(" failed_witness={d}", .{idx});
+            }
+            if (self.failed_witness_label) |lbl| {
+                try writer.print(" label={q}", .{lbl});
+            }
+            if (self.failed_oom_step) |st| {
+                try writer.print(" oom_step={d}", .{st});
+            }
+            if (self.failed_oom_alloc) |al| {
+                try writer.print(" oom_alloc={d}", .{al});
+            }
+            if (self.failure_summary) |fs| {
+                try writer.print(" failure_summary=({f})", .{fs});
+            }
+        }
+
+        pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            return self.writeSummary(writer);
+        }
+
+        pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print("{{\"passed\":{any},\"witnesses_run\":{d},\"oom_sweeps_run\":{d},\"failed_witness_index\":", .{
+                self.passed,
+                self.witnesses_run,
+                self.oom_sweeps_run,
+            });
+            if (self.failed_witness_index) |idx| {
+                try writer.print("{d}", .{idx});
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"failed_witness_label\":");
+            if (self.failed_witness_label) |lbl| {
+                try trace.writeJsonString(writer, lbl);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"failed_oom_step\":");
+            if (self.failed_oom_step) |st| {
+                try writer.print("{d}", .{st});
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"failed_oom_alloc\":");
+            if (self.failed_oom_alloc) |al| {
+                try writer.print("{d}", .{al});
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"unreached_property\":");
+            if (self.unreached_property) |prop| {
+                try trace.writeJsonString(writer, prop);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"properties\":");
+            try self.properties.writeJson(writer);
+            try writer.writeAll(",\"failure_summary\":");
+            if (self.failure_summary) |fs| {
+                try fs.writeJson(writer);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeByte('}');
         }
     };
 }
@@ -2549,10 +2776,14 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             return allocator.realloc(generated, keep_len);
         }
 
-        /// Executes `steps` against a fresh `(Env, Model, Sut)` triple, verifying
-        /// outcome parity, projected-state equality, allocation balance on
-        /// injected OOM, and all `inv_*` predicates after every step.
-        pub fn runTrace(steps: []const Step, config: ShadowConfig) RunSummary {
+        pub const Milestones = PropertyTracker(Model);
+        pub const CorpusResult = CorpusRunResult(Model, Action);
+
+        fn runTraceInternal(
+            steps: []const Step,
+            config: ShadowConfig,
+            tracker: ?*PropertyTracker(Model),
+        ) RunSummary {
             var env_inst = env.Env.init(.{
                 .seed = config.seed,
                 .backing_allocator = config.backing_allocator,
@@ -2585,6 +2816,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             if (checkInitialState(&env_inst, init_clock, &model, &sut, config)) |fail_summary| {
                 return fail_summary.withSeeds(null, config.seed);
             }
+            if (tracker) |t| t.observe(&model);
 
             var oom_injections: usize = 0;
             var expected_rejections: usize = 0;
@@ -2607,6 +2839,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 )) |fail_summary| {
                     return fail_summary.withSeeds(null, config.seed);
                 }
+                if (tracker) |t| t.observe(&model);
             }
 
             return finalizeDeinit(
@@ -2618,6 +2851,96 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 expected_rejections,
                 faults,
             ).withSeeds(null, config.seed);
+        }
+
+        /// Executes `steps` against a fresh `(Env, Model, Sut)` triple, verifying
+        /// outcome parity, projected-state equality, allocation balance on
+        /// injected OOM, and all `inv_*` predicates after every step.
+        pub fn runTrace(steps: []const Step, config: ShadowConfig) RunSummary {
+            return runTraceInternal(steps, config, null);
+        }
+
+        /// Executes `steps` like `runTrace` while observing all valid model states
+        /// into `tracker` for `sometimes_*` / `reachable_*` milestone coverage.
+        pub fn runTraceObserving(
+            steps: []const Step,
+            config: ShadowConfig,
+            tracker: *PropertyTracker(Model),
+        ) RunSummary {
+            return runTraceInternal(steps, config, tracker);
+        }
+
+        /// Replays a BFS-synthesized `WitnessEntry(Action)` corpus against `(Model, Sut)`,
+        /// optionally sweeping `StepFaultPlan.oom_on_nth_alloc` across each witness step
+        /// and enforcing `sometimes_*` / `reachable_*` milestone coverage.
+        pub fn runCorpus(
+            allocator: std.mem.Allocator,
+            entries: []const bfs.WitnessEntry(Action),
+            config: CorpusConfig,
+        ) error{OutOfMemory}!CorpusResult {
+            var tracker: PropertyTracker(Model) = .{};
+            var witnesses_run: usize = 0;
+            var oom_sweeps_run: usize = 0;
+
+            var sweep_buf: std.ArrayList(Step) = .empty;
+            defer sweep_buf.deinit(allocator);
+
+            for (entries, 0..) |entry, w_idx| {
+                witnesses_run += 1;
+                const base_summary = runTraceInternal(entry.steps, config.shadow, &tracker);
+                if (!base_summary.passed) {
+                    return .{
+                        .passed = false,
+                        .witnesses_run = witnesses_run,
+                        .oom_sweeps_run = oom_sweeps_run,
+                        .failed_witness_index = w_idx,
+                        .failed_witness_label = entry.label,
+                        .failure_summary = base_summary,
+                        .unreached_property = tracker.unreachedProperty(),
+                        .properties = tracker,
+                    };
+                }
+
+                if (config.sweep_oom_steps and entry.steps.len > 0 and config.max_oom_allocs_per_step > 0) {
+                    sweep_buf.clearRetainingCapacity();
+                    try sweep_buf.appendSlice(allocator, entry.steps);
+                    for (entry.steps, 0..) |orig_step, step_idx| {
+                        if (orig_step.fault_plan.oomIndex() != null) continue;
+                        var alloc_idx: u16 = 0;
+                        while (alloc_idx < config.max_oom_allocs_per_step) : (alloc_idx += 1) {
+                            sweep_buf.items[step_idx].fault_plan.oom_on_nth_alloc = alloc_idx;
+                            oom_sweeps_run += 1;
+                            const oom_summary = runTraceInternal(sweep_buf.items, config.shadow, &tracker);
+                            sweep_buf.items[step_idx].fault_plan = orig_step.fault_plan;
+                            if (!oom_summary.passed) {
+                                return .{
+                                    .passed = false,
+                                    .witnesses_run = witnesses_run,
+                                    .oom_sweeps_run = oom_sweeps_run,
+                                    .failed_witness_index = w_idx,
+                                    .failed_witness_label = entry.label,
+                                    .failed_oom_step = step_idx,
+                                    .failed_oom_alloc = alloc_idx,
+                                    .failure_summary = oom_summary,
+                                    .unreached_property = tracker.unreachedProperty(),
+                                    .properties = tracker,
+                                };
+                            }
+                            if (oom_summary.faults.oom_reached <= base_summary.faults.oom_reached) break;
+                        }
+                    }
+                }
+            }
+
+            const unreached = tracker.unreachedProperty();
+            const all_ok = !config.require_all_properties or (unreached == null);
+            return .{
+                .passed = all_ok,
+                .witnesses_run = witnesses_run,
+                .oom_sweeps_run = oom_sweeps_run,
+                .unreached_property = unreached,
+                .properties = tracker,
+            };
         }
 
         /// Oracle adapter suitable for passing directly to `shrink.shrinkTrace`.
@@ -3340,4 +3663,202 @@ test "ShadowRunner mismatch_detail handles print truncation without stale bytes,
 test {
     _ = @import("shadow_tests.zig");
     _ = @import("shadow_diag_tests.zig");
+}
+
+test "shadow: BFS witness corpus replays through ShadowRunner.runCorpus with OOM sweep and property tracking" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { push = 0, pop = 1, close = 2 };
+
+    const StackModel = struct {
+        pub const State = struct {
+            len: u8 = 0,
+            closed: bool = false,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            if (state.closed) return out[0..0];
+            out[0] = .push;
+            out[1] = .pop;
+            out[2] = .close;
+            return out[0..3];
+        }
+        pub fn step(state: *State, action: Action) !void {
+            if (state.closed) return error.Closed;
+            switch (action) {
+                .push => {
+                    if (state.len >= 3) return error.Full;
+                    state.len += 1;
+                },
+                .pop => {
+                    if (state.len == 0) return error.Empty;
+                    state.len -= 1;
+                },
+                .close => {
+                    state.closed = true;
+                },
+            }
+        }
+        pub fn isTerminal(state: *const State) bool {
+            return state.closed;
+        }
+        pub fn sometimes_full(state: *const State) bool {
+            return state.len == 3;
+        }
+        pub fn reachable_closed(state: *const State) bool {
+            return state.closed;
+        }
+    };
+
+    const MakeSut = struct {
+        fn build(comptime corrupt_on_oom: bool) type {
+            return struct {
+                const Self = @This();
+                alloc: std.mem.Allocator,
+                items: std.ArrayList(u8) = .empty,
+                closed: bool = false,
+
+                pub fn init(e: *env.Env) !Self {
+                    return .{ .alloc = e.allocator() };
+                }
+                pub fn deinit(self: *Self) void {
+                    self.items.deinit(self.alloc);
+                }
+                pub fn step(self: *Self, _: *env.Env, action: Action) !void {
+                    if (self.closed) return error.Closed;
+                    switch (action) {
+                        .push => {
+                            if (self.items.items.len >= 3) return error.Full;
+                            self.items.append(self.alloc, 1) catch |err| {
+                                if (comptime corrupt_on_oom) {
+                                    self.closed = true;
+                                }
+                                return err;
+                            };
+                        },
+                        .pop => {
+                            if (self.items.items.len == 0) return error.Empty;
+                            _ = self.items.pop();
+                        },
+                        .close => {
+                            self.closed = true;
+                        },
+                    }
+                }
+                pub fn projectToModel(self: *const Self) StackModel.State {
+                    return .{
+                        .len = @intCast(self.items.items.len),
+                        .closed = self.closed,
+                    };
+                }
+            };
+        }
+    };
+
+    // 1. Synthesize shortest concrete witness corpus from BFS.
+    var bfs_res = try bfs.BfsModelChecker(StackModel, Action).check(alloc, .{
+        .max_states = 32,
+        .max_depth = 8,
+        .record_witness_corpus = true,
+    });
+    defer bfs_res.deinit(alloc);
+    try std.testing.expectEqual(bfs.BfsStatus.completed, bfs_res.status);
+    try std.testing.expect(bfs_res.witness_corpus.len >= 6);
+
+    // 2. Clean SUT passes corpus replay + OOM sweep and satisfies all sometimes_*/reachable_* properties.
+    const CleanRunner = ShadowRunner(StackModel, MakeSut.build(false), Action);
+    const clean_res = try CleanRunner.runCorpus(alloc, bfs_res.witness_corpus, .{
+        .sweep_oom_steps = true,
+        .max_oom_allocs_per_step = 4,
+        .require_all_properties = true,
+    });
+    try std.testing.expect(clean_res.passed);
+    try clean_res.expectAllPropertiesReached();
+    try std.testing.expectEqual(bfs_res.witness_corpus.len, clean_res.witnesses_run);
+    try std.testing.expect(clean_res.oom_sweeps_run > 0);
+    try std.testing.expect(clean_res.properties.hitCount("sometimes_full").? > 0);
+    try std.testing.expect(clean_res.properties.hitCount("reachable_closed").? > 0);
+
+    var sum_buf: [512]u8 = undefined;
+    var sw = std.Io.Writer.fixed(&sum_buf);
+    try clean_res.writeSummary(&sw);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "corpus passed=true") != null);
+
+    var json_buf: [1024]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&json_buf);
+    try clean_res.writeJson(&jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("passed").?.bool);
+    try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("properties").?.object.get("reached").?.integer);
+
+    // 3. Buggy SUT that corrupts state on OOM is caught immediately by runCorpus OOM sweep.
+    const BuggyRunner = ShadowRunner(StackModel, MakeSut.build(true), Action);
+    const buggy_res = try BuggyRunner.runCorpus(alloc, bfs_res.witness_corpus, .{
+        .sweep_oom_steps = true,
+        .max_oom_allocs_per_step = 4,
+    });
+    try std.testing.expect(!buggy_res.passed);
+    try std.testing.expect(buggy_res.failed_witness_index != null);
+    try std.testing.expect(buggy_res.failed_oom_step != null);
+    try std.testing.expectEqual(@as(?u16, 0), buggy_res.failed_oom_alloc);
+    try std.testing.expect(buggy_res.failure_summary != null);
+    try std.testing.expect(buggy_res.failure_summary.?.failure.?.oom_injected);
+
+    // 4. Empty or partial corpus with require_all_properties = true fails closed on unreached property.
+    const partial_res = try CleanRunner.runCorpus(alloc, &.{}, .{
+        .require_all_properties = true,
+    });
+    try std.testing.expect(!partial_res.passed);
+    try std.testing.expectEqualStrings("sometimes_full", partial_res.unreached_property.?);
+    try std.testing.expectError(error.UnsatisfiedProperty, partial_res.expectAllPropertiesReached());
+
+    // 5. PropertyTracker.merge combines milestones across independent runTraceObserving calls.
+    var t1: CleanRunner.Milestones = .{};
+    var t2: CleanRunner.Milestones = .{};
+    const push3 = [_]trace.TraceStep(Action){
+        trace.TraceStep(Action).init(.push),
+        trace.TraceStep(Action).init(.push),
+        trace.TraceStep(Action).init(.push),
+    };
+    const just_close = [_]trace.TraceStep(Action){
+        trace.TraceStep(Action).init(.close),
+    };
+    try std.testing.expect(CleanRunner.runTraceObserving(&push3, .{}, &t1).passed);
+    try std.testing.expectError(error.UnsatisfiedProperty, t1.expectAllReached());
+    try std.testing.expect(CleanRunner.runTraceObserving(&just_close, .{}, &t2).passed);
+    t1.merge(t2);
+    try t1.expectAllReached();
+
+    // 6. Self-contained Model (no nested `pub const State`) compiles and tracks sometimes_* cleanly.
+    const SelfModel = struct {
+        v: u8 = 0,
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), action: Action) !void {
+            if (action == .push) self.v += 1;
+        }
+        pub fn sometimes_nonzero(self: *const @This()) bool {
+            return self.v > 0;
+        }
+    };
+    const SelfSut = struct {
+        v: u8 = 0,
+        pub fn init(_: *env.Env) !@This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), _: *env.Env, action: Action) !void {
+            if (action == .push) self.v += 1;
+        }
+        pub fn projectToModel(self: *const @This()) SelfModel {
+            return .{ .v = self.v };
+        }
+    };
+    const SelfRunner = ShadowRunner(SelfModel, SelfSut, Action);
+    var st: SelfRunner.Milestones = .{};
+    const one_push = [_]trace.TraceStep(Action){trace.TraceStep(Action).init(.push)};
+    try std.testing.expect(SelfRunner.runTraceObserving(&one_push, .{}, &st).passed);
+    try st.expectAllReached();
 }
