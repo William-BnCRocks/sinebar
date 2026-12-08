@@ -162,16 +162,10 @@ pub fn PropertyWitness(comptime Action: type) type {
         /// Shortest BFS depth at which the property was first satisfied (`null` if never reached).
         witness_depth: ?u32 = null,
         /// Shortest concrete `TraceStep(Action)` witness from `init` to the first satisfying state.
+        /// Owned by the enclosing `BfsResult` and freed by `BfsResult.deinit`.
         /// Empty when unreached, when satisfied at `init` (`witness_depth == 0`), or when
         /// `config.record_property_witnesses == false`.
-        steps: []Step = &.{},
-
-        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-            if (self.steps.len > 0) {
-                allocator.free(self.steps);
-                self.steps = &.{};
-            }
-        }
+        steps: []const Step = &.{},
     };
 }
 
@@ -201,17 +195,21 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             }
             if (self.property_witnesses.len > 0) {
                 for (self.property_witnesses) |*w| {
-                    w.deinit(allocator);
+                    if (w.steps.len > 0) {
+                        allocator.free(w.steps);
+                        w.steps = &.{};
+                    }
                 }
                 allocator.free(self.property_witnesses);
                 self.property_witnesses = &.{};
             }
         }
 
-        /// Returns the `PropertyWitness` entry matching `name`, or `null` if no such
-        /// `sometimes_*` / `reachable_*` property was declared on `Model`.
-        pub fn propertyWitness(self: @This(), name: []const u8) ?Witness {
-            for (self.property_witnesses) |w| {
+        /// Returns a borrowed pointer to the `PropertyWitness` entry matching `name`,
+        /// or `null` if no such `sometimes_*` / `reachable_*` property was declared on `Model`.
+        /// The returned witness and its `steps` slice remain owned by this `BfsResult`.
+        pub fn propertyWitness(self: *const @This(), name: []const u8) ?*const Witness {
+            for (self.property_witnesses) |*w| {
                 if (std.mem.eql(u8, w.name, name)) return w;
             }
             return null;
@@ -687,6 +685,25 @@ fn canonicalizeState(comptime Model: type, state: Model.State) Model.State {
     return copy;
 }
 
+fn checkPropertyCanonicalInvariance(
+    comptime Model: type,
+    concrete_ptr: *const Model.State,
+    canon_ptr: *const Model.State,
+) ?[]const u8 {
+    if (comptime !hasCanonicalize(Model)) return null;
+    const count = comptime propertyDeclCount(Model);
+    if (comptime count == 0) return null;
+    const names = comptime propertyDeclNames(Model);
+    inline for (names) |decl_name| {
+        if (callModelStateFn(bool, Model, decl_name, concrete_ptr) !=
+            callModelStateFn(bool, Model, decl_name, canon_ptr))
+        {
+            return decl_name;
+        }
+    }
+    return null;
+}
+
 /// Exhaustive small-scope Breadth-First Search model checker storing full canonical
 /// value states with exact equality on hash collision, `inv_*` safety checking,
 /// declared terminal states (`isTerminal`), livelock stutter-step and non-progressing
@@ -698,10 +715,13 @@ fn canonicalizeState(comptime Model: type, state: Model.State) Model.State {
 /// and never participate in same-progress livelock cycles.
 ///
 /// Optional `Model.canonicalize(*State) void` hook: must only permute or renumber
-/// interchangeable identifiers, must preserve `progressMetric`, `isTerminal`, and
-/// the transition relation (canonically equal states must have equal progress and
+/// interchangeable identifiers, must preserve `progressMetric`, `isTerminal`,
+/// `sometimes_*` / `reachable_*` property predicates, and the transition relation
+/// (canonically equal states must agree on all predicates/progress and have
 /// equivalent successors), and requires `Model.State` to own its mutable data by
-/// value (no mutable pointers or slices).
+/// value (no mutable pointers or slices). Any state where a `sometimes_*` or
+/// `reachable_*` predicate disagrees with its canonicalized representative fails
+/// loudly with `.safety_violation` naming that property.
 pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     comptime {
         if (!@hasDecl(Model, "State")) {
@@ -1035,7 +1055,10 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
         fn freeWitnesses(allocator: std.mem.Allocator, witnesses: []Witness) void {
             if (witnesses.len == 0) return;
             for (witnesses) |*w| {
-                w.deinit(allocator);
+                if (w.steps.len > 0) {
+                    allocator.free(w.steps);
+                    w.steps = &.{};
+                }
             }
             allocator.free(witnesses);
         }
@@ -1120,6 +1143,24 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 };
             }
 
+            const init_canon = canonicalizeState(Model, init_state);
+            if (checkPropertyCanonicalInvariance(Model, &init_state, &init_canon)) |prop_name| {
+                return .{
+                    .status = .safety_violation,
+                    .explored_states = 1,
+                    .explored_transitions = 0,
+                    .max_depth_reached = 0,
+                    .invariants_checked = invariants_checked,
+                    .failed_invariant = prop_name,
+                    .failing_state = init_state,
+                    .counterexample = &.{},
+                    .properties_total = property_count,
+                    .properties_reached = 0,
+                    .unreached_property = firstUnreachedProperty(witnesses),
+                    .property_witnesses = witnesses,
+                };
+            }
+
             try evaluateProperties(
                 allocator,
                 witnesses,
@@ -1151,7 +1192,6 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
             const init_is_terminal = isStateTerminal(Model, &init_state);
             const init_progress = evalProgressMetric(Model, &init_state);
-            const init_canon = canonicalizeState(Model, init_state);
             try visited.putContext(
                 allocator,
                 .{
@@ -1234,6 +1274,27 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         };
                     }
 
+                    const next_canon = canonicalizeState(Model, next_state);
+                    if (checkPropertyCanonicalInvariance(Model, &next_state, &next_canon)) |prop_name| {
+                        const trace_steps = try buildPathTo(allocator, visited.values(), curr_idx, action);
+                        return .{
+                            .status = .safety_violation,
+                            .explored_states = visited.count(),
+                            .explored_transitions = explored_transitions,
+                            .max_depth_reached = max_depth_reached,
+                            .invariants_checked = invariants_checked,
+                            .transitions_rejected = transitions_rejected,
+                            .action_coverage = action_coverage,
+                            .failed_invariant = prop_name,
+                            .failing_state = next_state,
+                            .counterexample = trace_steps,
+                            .properties_total = property_count,
+                            .properties_reached = properties_reached,
+                            .unreached_property = firstUnreachedProperty(witnesses),
+                            .property_witnesses = witnesses,
+                        };
+                    }
+
                     const next_progress = evalProgressMetric(Model, &next_state);
                     const same_progress = (comptime hasProgressMetric(Model)) and (next_progress == curr_meta.progress);
                     const next_stutter: u32 = if (same_progress) curr_meta.stutter_run +| 1 else 0;
@@ -1258,7 +1319,6 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     }
 
                     const next_is_terminal = isStateTerminal(Model, &next_state);
-                    const next_canon = canonicalizeState(Model, next_state);
                     const next_progress_key = ProgressStateKey{
                         .state = next_canon,
                         .progress = next_progress,
@@ -1472,6 +1532,15 @@ pub fn replayTrace(
             .final_state = state,
         };
     }
+    const init_canon = canonicalizeState(Model, state);
+    if (checkPropertyCanonicalInvariance(Model, &state, &init_canon)) |prop_name| {
+        return .{
+            .status = .safety_violation,
+            .failed_invariant = prop_name,
+            .failed_step_index = null,
+            .final_state = state,
+        };
+    }
 
     var curr_progress = evalProgressMetric(Model, &state);
     var stutter_run: u32 = 0;
@@ -1501,6 +1570,15 @@ pub fn replayTrace(
             return .{
                 .status = .safety_violation,
                 .failed_invariant = inv_name,
+                .failed_step_index = idx,
+                .final_state = state,
+            };
+        }
+        const next_canon = canonicalizeState(Model, state);
+        if (checkPropertyCanonicalInvariance(Model, &state, &next_canon)) |prop_name| {
+            return .{
+                .status = .safety_violation,
+                .failed_invariant = prop_name,
                 .failed_step_index = idx,
                 .final_state = state,
             };
@@ -3073,4 +3151,91 @@ test "bfs: reachable_* witness trace replays concretely under Model.canonicalize
     const replay = replayTrace(SymPropModel, Action, w.steps, .{});
     try std.testing.expectEqual(BfsStatus.completed, replay.status);
     try std.testing.expect(SymPropModel.reachable_both_and_done(&replay.final_state));
+}
+
+test "bfs: asymmetric sometimes_* predicate under Model.canonicalize fails closed regardless of action order" {
+    const alloc = std.testing.allocator;
+    const Action = enum(u8) { set_a = 0, set_b = 1 };
+
+    const MakeAsymModel = struct {
+        fn build(comptime a_first: bool) type {
+            return struct {
+                pub const State = struct {
+                    slots: [2]u8 = .{ 0, 0 },
+                };
+                pub fn init() State {
+                    return .{};
+                }
+                pub fn canonicalize(state: *State) void {
+                    if (state.slots[0] > state.slots[1]) {
+                        std.mem.swap(u8, &state.slots[0], &state.slots[1]);
+                    }
+                }
+                pub fn actions(_: *const State, out: []Action) []const Action {
+                    if (comptime a_first) {
+                        out[0] = .set_a;
+                        out[1] = .set_b;
+                    } else {
+                        out[0] = .set_b;
+                        out[1] = .set_a;
+                    }
+                    return out[0..2];
+                }
+                pub fn step(state: *State, action: Action) bool {
+                    switch (action) {
+                        .set_a => {
+                            if (state.slots[0] != 0 or state.slots[1] != 0) return false;
+                            state.slots[0] = 1;
+                            return true;
+                        },
+                        .set_b => {
+                            if (state.slots[0] != 0 or state.slots[1] != 0) return false;
+                            state.slots[1] = 1;
+                            return true;
+                        },
+                    }
+                }
+                pub fn isTerminal(state: *const State) bool {
+                    return state.slots[0] != 0 or state.slots[1] != 0;
+                }
+                // Deliberately asymmetric: distinguishes {1,0} from its canonical form {0,1}.
+                pub fn sometimes_right_only(state: *const State) bool {
+                    return state.slots[0] == 0 and state.slots[1] == 1;
+                }
+            };
+        }
+    };
+
+    var res_a_first = try BfsModelChecker(MakeAsymModel.build(true), Action).check(alloc, .{
+        .max_states = 16,
+        .max_depth = 4,
+    });
+    defer res_a_first.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.safety_violation, res_a_first.status);
+    try std.testing.expectEqualStrings("sometimes_right_only", res_a_first.failed_invariant.?);
+    try std.testing.expectEqual(@as(usize, 1), res_a_first.counterexample.len);
+    try std.testing.expectEqual(Action.set_a, res_a_first.counterexample[0].action);
+
+    var res_b_first = try BfsModelChecker(MakeAsymModel.build(false), Action).check(alloc, .{
+        .max_states = 16,
+        .max_depth = 4,
+    });
+    defer res_b_first.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.safety_violation, res_b_first.status);
+    try std.testing.expectEqualStrings("sometimes_right_only", res_b_first.failed_invariant.?);
+    try std.testing.expectEqual(@as(usize, 1), res_b_first.counterexample.len);
+    try std.testing.expectEqual(Action.set_a, res_b_first.counterexample[0].action);
+
+    const replay_a = replayTrace(MakeAsymModel.build(true), Action, res_a_first.counterexample, .{});
+    try std.testing.expectEqual(BfsStatus.safety_violation, replay_a.status);
+    try std.testing.expectEqualStrings("sometimes_right_only", replay_a.failed_invariant.?);
+    try std.testing.expectEqual(@as(?usize, 0), replay_a.failed_step_index);
+
+    const replay_b = replayTrace(MakeAsymModel.build(false), Action, res_b_first.counterexample, .{});
+    try std.testing.expectEqual(BfsStatus.safety_violation, replay_b.status);
+    try std.testing.expectEqualStrings("sometimes_right_only", replay_b.failed_invariant.?);
+    try std.testing.expectEqual(@as(?usize, 0), replay_b.failed_step_index);
+
+    // Confirm PropertyWitness is a borrowed view without a public deinit hook.
+    try std.testing.expect(!@hasDecl(PropertyWitness(Action), "deinit"));
 }
