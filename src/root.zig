@@ -122,13 +122,15 @@ pub const decodeFuzzBytes = trace.decodeFuzzBytes;
 pub const BfsModelChecker = bfs.BfsModelChecker;
 /// Convenience wrapper around `BfsModelChecker(Model, Model.Action)`.
 pub const BfsModelCheckerFor = bfs.BfsModelCheckerFor;
-/// Terminal outcome of a `BfsModelChecker` run (`.completed`, `.budget_exhausted`, `.safety_violation`, `.deadlock`, `.livelock`, `.rejected_step`).
+/// Terminal outcome of a `BfsModelChecker` run (`.completed`, `.budget_exhausted`, `.safety_violation`, `.deadlock`, `.livelock`, `.rejected_step`, `.insufficient_coverage`, `.unsatisfied_property`).
 pub const BfsStatus = bfs.BfsStatus;
 /// Exploration limits for `BfsModelChecker`.
 pub const BfsConfig = bfs.BfsConfig;
 /// Fixed-capacity per-action transition coverage counters for `BfsResult`.
 pub const ActionCoverage = bfs.ActionCoverage;
-/// Result of a `BfsModelChecker` exploration including any counterexample trace.
+/// Shortest concrete witness trace and reachability stats for a `sometimes_*` / `reachable_*` property.
+pub const PropertyWitness = bfs.PropertyWitness;
+/// Result of a `BfsModelChecker` exploration including any counterexample and property witness traces.
 pub const BfsResult = bfs.BfsResult;
 /// Replays a `TraceStep` sequence against a pure reference model.
 pub const replayTrace = bfs.replayTrace;
