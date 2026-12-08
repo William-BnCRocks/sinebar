@@ -33,14 +33,19 @@ const builtin_allowed_modules = [_][]const u8{
     "src/shadow.zig",
 };
 
-const forbidden_os_io_members = [_][]const u8{
-    "Threaded",
-    "Evented",
-    "Clock",
-    "Dir",
-    "File",
-    "Timestamp",
-    "net",
+const forbidden_std_members = [_][]const u8{
+    "process",
+    "posix",
+    "os",
+    "Thread",
+    "fs",
+    "c",
+};
+
+const allowed_pure_io_members = [_][]const u8{
+    "Writer",
+    "Reader",
+    "Limit",
 };
 
 const CollectedFile = struct {
@@ -275,6 +280,53 @@ fn containsWordIgnoreCase(haystack: []const u8, word: []const u8) bool {
     return false;
 }
 
+fn checkGapWorkaroundComments(source: []const u8, start: usize, end: usize, display_path: []const u8) !void {
+    if (start >= end) return;
+    var i: usize = start;
+    while (i + 1 < end) : (i += 1) {
+        if (source[i] != '/' or source[i + 1] != '/') continue;
+        var line_end = i + 2;
+        while (line_end < end and source[line_end] != '\n') : (line_end += 1) {}
+        const comment = source[i..line_end];
+        const is_doc = (std.mem.startsWith(u8, comment, "///") and !std.mem.startsWith(u8, comment, "////")) or
+            std.mem.startsWith(u8, comment, "//!");
+        if (!is_doc and (containsWordIgnoreCase(comment[2..], "hack") or containsWordIgnoreCase(comment[2..], "temporary"))) {
+            const line_no = std.mem.count(u8, source[0..i], "\n") + 1;
+            std.log.err("audit-boundaries: {s}:{d} contains workaround comment marker", .{ display_path, line_no });
+            return error.BoundaryViolation;
+        }
+        i = line_end;
+    }
+}
+
+fn checkStdMemberChain(
+    tree: *const std.zig.Ast,
+    alloc: std.mem.Allocator,
+    tags: []const std.zig.Token.Tag,
+    dot_tok: usize,
+    display_path: []const u8,
+) !void {
+    if (dot_tok + 1 >= tags.len or tags[dot_tok] != .period or tags[dot_tok + 1] != .identifier) return;
+    const member = try identName(alloc, tree.tokenSlice(@intCast(dot_tok + 1)));
+    if (containsString(&forbidden_std_members, member)) {
+        const loc = tree.tokenLocation(0, @intCast(dot_tok + 1));
+        std.log.err("audit-boundaries: pure module {s}:{d} references forbidden 'std.{s}'", .{ display_path, loc.line + 1, member });
+        return error.BoundaryViolation;
+    }
+    if (std.mem.eql(u8, member, "Io")) {
+        if (dot_tok + 3 < tags.len and tags[dot_tok + 2] == .period and tags[dot_tok + 3] == .identifier) {
+            const io_member = try identName(alloc, tree.tokenSlice(@intCast(dot_tok + 3)));
+            if (containsString(&allowed_pure_io_members, io_member)) return;
+            const loc = tree.tokenLocation(0, @intCast(dot_tok + 3));
+            std.log.err("audit-boundaries: pure module {s}:{d} references forbidden 'std.Io.{s}'", .{ display_path, loc.line + 1, io_member });
+            return error.BoundaryViolation;
+        }
+        const loc = tree.tokenLocation(0, @intCast(dot_tok + 1));
+        std.log.err("audit-boundaries: pure module {s}:{d} references bare 'std.Io' outside Writer/Reader/Limit", .{ display_path, loc.line + 1 });
+        return error.BoundaryViolation;
+    }
+}
+
 /// Layer 3 zero-inference token ratchet (non-semantic hygiene only; semantic OS/I/O
 /// sealing is enforced by the compiler via `zig build check-pure-freestanding`).
 fn checkHygieneRatchet(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, file: CollectedFile) !void {
@@ -293,21 +345,20 @@ fn checkHygieneRatchet(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocato
         return error.BoundaryViolation;
     }
 
-    // 1. Workaround comment ratchet across all src/ modules.
-    var line_no: usize = 1;
-    var line_it = std.mem.splitScalar(u8, source, '\n');
-    while (line_it.next()) |line| : (line_no += 1) {
-        const trimmed = std.mem.trimStart(u8, line, " \t");
-        if (!std.mem.startsWith(u8, trimmed, "//") or std.mem.startsWith(u8, trimmed, "///") or std.mem.startsWith(u8, trimmed, "//!")) continue;
-        if (containsWordIgnoreCase(trimmed[2..], "hack") or containsWordIgnoreCase(trimmed[2..], "temporary")) {
-            std.log.err("audit-boundaries: {s}:{d} contains workaround comment marker", .{ file.display_path, line_no });
-            return error.BoundaryViolation;
-        }
+    const tags = tree.tokens.items(.tag);
+    const starts = tree.tokens.items(.start);
+
+    // 1. Workaround comment ratchet across all src/ modules (token gaps exclude string literals).
+    var prev_end: usize = 0;
+    for (0..tags.len) |tok| {
+        const tok_start: usize = starts[tok];
+        try checkGapWorkaroundComments(source, prev_end, tok_start, file.display_path);
+        prev_end = tok_start + tree.tokenSlice(@intCast(tok)).len;
     }
+    try checkGapWorkaroundComments(source, prev_end, source.len, file.display_path);
 
     if (containsString(&sealed_os_modules, file.display_path)) return;
 
-    const tags = tree.tokens.items(.tag);
     const in_test = try alloc.alloc(bool, tags.len);
     @memset(in_test, false);
     for (0..tree.nodes.len) |idx| {
@@ -333,29 +384,28 @@ fn checkHygieneRatchet(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocato
             std.log.err("audit-boundaries: pure module {s}:{d} declares forbidden extern linkage", .{ file.display_path, loc.line + 1 });
             return error.BoundaryViolation;
         }
-        if (!allow_builtin and tok + 2 < tags.len and tags[tok] == .builtin and
+        if (tok + 2 < tags.len and tags[tok] == .builtin and
             tags[tok + 1] == .l_paren and tags[tok + 2] == .string_literal and
             std.mem.eql(u8, slice, "@import"))
         {
-            const import_target = std.zig.string_literal.parseAlloc(alloc, tree.tokenSlice(@intCast(tok + 2))) catch "";
-            if (std.mem.eql(u8, import_target, "builtin")) {
+            const import_target = try std.zig.string_literal.parseAlloc(alloc, tree.tokenSlice(@intCast(tok + 2)));
+            if (!allow_builtin and std.mem.eql(u8, import_target, "builtin")) {
                 const loc = tree.tokenLocation(0, @intCast(tok));
                 std.log.err("audit-boundaries: pure module {s}:{d} imports 'builtin' outside sealed modules", .{ file.display_path, loc.line + 1 });
                 return error.BoundaryViolation;
             }
-        }
-        if ((tok == 0 or tags[tok - 1] != .period) and tok + 4 < tags.len and
-            tags[tok] == .identifier and tags[tok + 1] == .period and
-            tags[tok + 2] == .identifier and tags[tok + 3] == .period and tags[tok + 4] == .identifier and
-            std.mem.eql(u8, try identName(alloc, slice), "std") and
-            std.mem.eql(u8, try identName(alloc, tree.tokenSlice(@intCast(tok + 2))), "Io"))
-        {
-            const io_member = try identName(alloc, tree.tokenSlice(@intCast(tok + 4)));
-            if (containsString(&forbidden_os_io_members, io_member)) {
-                const loc = tree.tokenLocation(0, @intCast(tok));
-                std.log.err("audit-boundaries: pure module {s}:{d} references forbidden 'std.Io.{s}'", .{ file.display_path, loc.line + 1, io_member });
-                return error.BoundaryViolation;
+            if (std.mem.eql(u8, import_target, "std")) {
+                var rp = tok + 3;
+                if (rp < tags.len and tags[rp] == .comma) rp += 1;
+                if (rp < tags.len and tags[rp] == .r_paren) {
+                    try checkStdMemberChain(&tree, alloc, tags, rp + 1, file.display_path);
+                }
             }
+        }
+        if ((tok == 0 or tags[tok - 1] != .period) and tags[tok] == .identifier and
+            std.mem.eql(u8, try identName(alloc, slice), "std"))
+        {
+            try checkStdMemberChain(&tree, alloc, tags, tok + 1, file.display_path);
         }
     }
 }

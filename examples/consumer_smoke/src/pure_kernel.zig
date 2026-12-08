@@ -20,3 +20,5 @@ pub const Counter = struct {
         self.acc +%= @as(u64, step_idx) *% 17 +% 3;
     }
 };
+
+pub var abi_revision: u32 = 1;

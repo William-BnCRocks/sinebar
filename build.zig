@@ -105,13 +105,13 @@ fn resolvedTargetsEql(a: std.Target, b: std.Target) bool {
         a.dynamic_linker.eql(b.dynamic_linker);
 }
 
-fn checkUniqueImportNames(imports: []const std.Build.Module.Import, source: []const u8) void {
+fn checkUniqueImportNames(caller: []const u8, imports: []const std.Build.Module.Import, source: []const u8) void {
     for (imports, 0..) |imp, i| {
         for (imports[i + 1 ..]) |other| {
             if (std.mem.eql(u8, imp.name, other.name)) {
                 std.debug.panic(
-                    "addAuditMatrix: duplicate import '{s}' in {s}",
-                    .{ imp.name, source },
+                    "{s}: duplicate import '{s}' in {s}",
+                    .{ caller, imp.name, source },
                 );
             }
         }
@@ -120,11 +120,14 @@ fn checkUniqueImportNames(imports: []const std.Build.Module.Import, source: []co
 
 fn validateStaticImports(
     b: *std.Build,
+    caller: []const u8,
+    source: []const u8,
     imports: []const std.Build.Module.Import,
     check_target: bool,
     native_target: ?std.Build.ResolvedTarget,
+    skip_audit_options: bool,
 ) void {
-    checkUniqueImportNames(imports, "imports");
+    checkUniqueImportNames(caller, imports, source);
     if (imports.len == 0) return;
 
     var visited: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
@@ -135,28 +138,42 @@ fn validateStaticImports(
 
     stack.appendSlice(b.allocator, imports) catch @panic("OOM");
     while (stack.pop()) |imp| {
-        if (std.mem.eql(u8, imp.name, "sinebar_audit_options")) continue;
+        if (skip_audit_options and std.mem.eql(u8, imp.name, "sinebar_audit_options")) continue;
         const gop = visited.getOrPut(b.allocator, imp.module) catch @panic("OOM");
         if (gop.found_existing) continue;
 
         if (imp.module.optimize != null) {
-            std.debug.panic(
-                "addAuditMatrix: imported module '{s}' pins .optimize; leave .optimize unset or use make_imports so each matrix leg uses its own optimize mode",
-                .{imp.name},
-            );
+            if (skip_audit_options) {
+                std.debug.panic(
+                    "{s}: imported module '{s}' pins .optimize; leave .optimize unset or use make_imports so each matrix leg uses its own optimize mode",
+                    .{ caller, imp.name },
+                );
+            } else {
+                std.debug.panic(
+                    "{s}: module '{s}' pins .optimize; leave .optimize unset so freestanding legs inherit freestanding_optimize",
+                    .{ caller, imp.name },
+                );
+            }
         }
         if (imp.module.resolved_target) |pinned_target| {
             if (check_target) {
-                std.debug.panic(
-                    "addAuditMatrix: imported module '{s}' pins .target; leave .target unset or use make_imports when cross_targets is non-empty",
-                    .{imp.name},
-                );
+                if (skip_audit_options) {
+                    std.debug.panic(
+                        "{s}: imported module '{s}' pins .target; leave .target unset or use make_imports when cross_targets is non-empty",
+                        .{ caller, imp.name },
+                    );
+                } else {
+                    std.debug.panic(
+                        "{s}: module '{s}' pins .target; leave .target unset so each freestanding target leg compiles it for freestanding",
+                        .{ caller, imp.name },
+                    );
+                }
             }
             if (native_target) |expected| {
                 if (!resolvedTargetsEql(pinned_target.result, expected.result)) {
                     std.debug.panic(
-                        "addAuditMatrix: imported module '{s}' pins a different .target than the matrix target",
-                        .{imp.name},
+                        "{s}: imported module '{s}' pins a different .target than the matrix target",
+                        .{ caller, imp.name },
                     );
                 }
             }
@@ -179,7 +196,7 @@ fn validateLegImports(
     expected_target: std.Build.ResolvedTarget,
     expected_optimize: std.builtin.Optimize,
 ) void {
-    checkUniqueImportNames(leg_imports, "make_imports");
+    checkUniqueImportNames("addAuditMatrix", leg_imports, "make_imports");
     for (leg_imports) |leg_imp| {
         for (static_imports) |static_imp| {
             if (std.mem.eql(u8, leg_imp.name, static_imp.name)) {
@@ -430,9 +447,12 @@ pub fn addAuditMatrix(
 
     validateStaticImports(
         b,
+        "addAuditMatrix",
+        "imports",
         opts.imports,
         opts.cross_targets.len > 0,
         if (opts.modes.len > 0) opts.target else null,
+        true,
     );
 
     const shared_static_imports = if (opts.make_imports == null)
@@ -533,7 +553,7 @@ pub fn addContractAudit(
         @panic("addContractAudit: freestanding_targets cannot be empty");
     }
 
-    validateStaticImports(b, opts.freestanding_modules, true, null);
+    validateStaticImports(b, "addContractAudit", "freestanding_modules", opts.freestanding_modules, true, null, false);
 
     const resolved_targets = b.allocator.alloc(
         std.Build.ResolvedTarget,
@@ -576,10 +596,9 @@ pub fn addContractAudit(
         \\            else => continue,
         \\        }
         \\        for (std.meta.declarations(T)) |decl_name| {
-        \\            const val = @field(T, decl_name);
-        \\            _ = &val;
-        \\            if (@TypeOf(val) == type) {
-        \\                const Sub = val;
+        \\            _ = &@field(T, decl_name);
+        \\            if (@TypeOf(@field(T, decl_name)) == type) {
+        \\                const Sub = @field(T, decl_name);
         \\                switch (@typeInfo(Sub)) {
         \\                    .@"struct", .@"union", .@"enum", .@"opaque" => {
         \\                        var seen = false;
@@ -589,7 +608,10 @@ pub fn addContractAudit(
         \\                                break;
         \\                            }
         \\                        }
-        \\                        if (!seen and len < worklist.len) {
+        \\                        if (!seen) {
+        \\                            if (len == worklist.len) {
+        \\                                @compileError("addContractAudit: distinct container type graph exceeds 256 entries");
+        \\                            }
         \\                            worklist[len] = Sub;
         \\                            len += 1;
         \\                        }
@@ -907,21 +929,27 @@ pub fn build(b: *std.Build) void {
     const run_audit_boundaries = b.addRunArtifact(audit_tool_exe);
     run_audit_boundaries.addArg("boundaries");
     run_audit_boundaries.addDirectoryArg(b.path("."));
-    const pure_freestanding_paths = [_]struct { name: []const u8, path: []const u8 }{
-        .{ .name = "hash", .path = "src/hash.zig" },
-        .{ .name = "poisons", .path = "src/poisons.zig" },
-        .{ .name = "trace", .path = "src/trace.zig" },
-        .{ .name = "bfs", .path = "src/bfs.zig" },
-        .{ .name = "shrink", .path = "src/shrink.zig" },
-        .{ .name = "conformance", .path = "src/conformance.zig" },
-        .{ .name = "contract", .path = "src/contract.zig" },
-        .{ .name = "fault_stream", .path = "src/fault_stream.zig" },
+    const pure_freestanding_paths = [_]struct { name: []const u8, path: []const u8, needs_opts: bool }{
+        .{ .name = "hash", .path = "src/hash.zig", .needs_opts = false },
+        .{ .name = "poisons", .path = "src/poisons.zig", .needs_opts = false },
+        .{ .name = "trace", .path = "src/trace.zig", .needs_opts = false },
+        .{ .name = "bfs", .path = "src/bfs.zig", .needs_opts = false },
+        .{ .name = "shrink", .path = "src/shrink.zig", .needs_opts = false },
+        .{ .name = "conformance", .path = "src/conformance.zig", .needs_opts = false },
+        .{ .name = "contract", .path = "src/contract.zig", .needs_opts = false },
+        .{ .name = "fault_stream", .path = "src/fault_stream.zig", .needs_opts = false },
+        .{ .name = "shadow", .path = "src/shadow.zig", .needs_opts = true },
     };
+    const default_options_mod = default_options.createModule();
     var pure_freestanding_imports: [pure_freestanding_paths.len]std.Build.Module.Import = undefined;
     for (pure_freestanding_paths, 0..) |entry, i| {
+        const mod = b.createModule(.{ .root_source_file = b.path(entry.path) });
+        if (entry.needs_opts) {
+            mod.addImport("sinebar_audit_options", default_options_mod);
+        }
         pure_freestanding_imports[i] = .{
             .name = entry.name,
-            .module = b.createModule(.{ .root_source_file = b.path(entry.path) }),
+            .module = mod,
         };
     }
     const check_pure_freestanding_step = b.step(
