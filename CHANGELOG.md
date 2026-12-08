@@ -13,7 +13,7 @@ Feature, diagnostics, security-hardening, and modularity release for **Zig 0.17.
   * First-class `sometimes_*` and `reachable_*` milestone properties on `BfsModelChecker` with shortest concrete witness traces, `PropertyWitness`, `expectAllPropertiesReached`, and canonical property-invariance enforcement (#33, #34).
   * Opt-in `BfsConfig.record_witness_corpus` / `max_witness_buckets` synthesizing `WitnessEntry` corpora across reached properties, `(ActionTag, accepted/rejected)` transitions, terminal states, and `Model.witnessBucket` buckets (#34).
 * **Shadow Testing, Corpus Replay & Projection Sensitivity (`src/shadow.zig`):**
-  * Zero-allocation `PropertyTracker(Model)`, `CorpusConfig`, `CorpusRunResult`, `ShadowRunner.runTraceObserving`, and `ShadowRunner.runCorpus` with per-step OOM sweeping and `require_all_properties` enforcement (#34).
+  * Zero-allocation `PropertyTracker(Model)`, `CorpusConfig`, `CorpusRunResult`, and `ShadowRunner.runTraceObserving`, plus `ShadowRunner.runCorpus` with per-step OOM sweeping (allocating a step-copy buffer via the caller's allocator when sweeping nonempty witnesses) and `require_all_properties` enforcement (#34).
   * Comptime projection-field perturbation audit (`ShadowRunner.auditSensitivity` / `auditSensitivityWithConfig`) with `AuditProfile.deep` nested-leaf sweeps to detect dead or unobserved projection fields (#31).
   * Model-side `StepFaultReader` and scheduled vs. reached `FaultCoverage` counters in `RunSummary` (#25).
   * Array-descending default `mismatchId`, buffer-backed `checkInvariants`/`mismatchId` scratch buffers, `fuzz_bounds` action hints, and expected vs. projected `mismatch_detail` diffs (#23, #24).
@@ -21,7 +21,7 @@ Feature, diagnostics, security-hardening, and modularity release for **Zig 0.17.
   * Zero-allocation offline `SBTR` trace conformance runner (`TraceConformanceChecker`, `checkSteps`, `checkSbtrBytes`) validating captured traces against `PureModel` (#27).
   * Checked decoded-memory budget before `SBTR` slice allocation with streaming validation preserved for inputs beyond the materialized budget (#32).
 * **Environment, `SBPP` Conformance & Diagnostics (`src/sim_io.zig`, `src/sbpp.zig`, `src/shrink.zig`):**
-  * Declarative `SimIo` `HostPolicy` for deterministic insecure-mode (`0700`/`0600`) fault injection and loopback-only bind guards (#20).
+  * Declarative `SimIo` `HostPolicy` for deterministic insecure-mode fault injection (injecting `0755`/`0644` by default to test `0700`/`0600` enforcement) and loopback-only bind guards (#20).
   * Language-neutral `SBPP` (`sinebar-pipe/1`) golden wire conformance vectors in `vectors/sbpp_v1.json` (#22).
   * Human-readable `format()`, zero-allocation `writeSummary()`, and `writeJson()` diagnostics across `bfs`, `shadow`, `shrink`, `trace`, and `conformance`, plus `action_seed`/`shadow_seed` telemetry and `ShrinkResult` alternate-failure tracking (`alternate_failures_seen`, `first_alternate_signature`) (#21, #28, #29, #30).
 
