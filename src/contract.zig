@@ -635,13 +635,15 @@ fn executeDriverRun(
             };
             defer gated_alloc.destroy(instance_ptr);
 
-            const init_res = callInitInPlace(Driver, instance_ptr, gated_alloc, use_fba);
-            if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
-            try init_res;
+            callInitInPlace(Driver, instance_ptr, gated_alloc, use_fba) catch |err| {
+                if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
+                return err;
+            };
             defer {
                 proxy.allow_alloc = true;
                 callDeinit(Driver, instance_ptr, gated_alloc);
             }
+            if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
 
             if (spec.zero_alloc_step) proxy.allow_alloc = false;
             defer proxy.allow_alloc = true;
@@ -667,13 +669,15 @@ fn executeDriverRun(
                 snap = {};
             }
         } else {
-            const init_res = callInit(Driver, Instance, gated_alloc, use_fba);
-            if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
-            var instance = try init_res;
+            var instance = callInit(Driver, Instance, gated_alloc, use_fba) catch |err| {
+                if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
+                return err;
+            };
             defer {
                 proxy.allow_alloc = true;
                 callDeinit(Driver, &instance, gated_alloc);
             }
+            if (use_fba and proxy.budget_exhausted) return error.MemoryBudgetExceeded;
 
             if (spec.zero_alloc_step) proxy.allow_alloc = false;
             defer proxy.allow_alloc = true;
@@ -1271,4 +1275,67 @@ test "contract: fails closed on default_steps == 0, unwired freestanding, and no
         error.NonDeterministicReplay,
         verifyContract(DriftMod, DriftDriver, std.testing.allocator, .{ .default_steps = 4 }),
     );
+}
+
+test "contract: deinit runs when init or initInPlace succeeds after swallowed FBA exhaustion" {
+    const Mod = struct {
+        pub const sinebar_contract = .{ .max_memory_bytes = 64 };
+    };
+
+    const InitSwallowDriver = struct {
+        var deinit_called: bool = false;
+        pub const Instance = struct { ok: bool };
+        pub fn init(allocator: std.mem.Allocator) Instance {
+            _ = allocator.alloc(u8, 128) catch {};
+            return .{ .ok = true };
+        }
+        pub fn deinit(_: *Instance) void {
+            deinit_called = true;
+        }
+        pub fn step(_: *Instance, _: usize) void {}
+    };
+    InitSwallowDriver.deinit_called = false;
+    try std.testing.expectError(
+        error.MemoryBudgetExceeded,
+        verifyContract(Mod, InitSwallowDriver, std.testing.allocator, .{ .default_steps = 1 }),
+    );
+    try std.testing.expect(InitSwallowDriver.deinit_called);
+
+    const InPlaceSwallowDriver = struct {
+        var deinit_called: bool = false;
+        pub const Instance = struct { ok: bool };
+        pub fn initInPlace(out: *Instance, allocator: std.mem.Allocator) void {
+            _ = allocator.alloc(u8, 128) catch {};
+            out.* = .{ .ok = true };
+        }
+        pub fn deinit(_: *Instance) void {
+            deinit_called = true;
+        }
+        pub fn step(_: *Instance, _: usize) void {}
+    };
+    InPlaceSwallowDriver.deinit_called = false;
+    try std.testing.expectError(
+        error.MemoryBudgetExceeded,
+        verifyContract(Mod, InPlaceSwallowDriver, std.testing.allocator, .{ .default_steps = 1 }),
+    );
+    try std.testing.expect(InPlaceSwallowDriver.deinit_called);
+
+    const InitFailDriver = struct {
+        var deinit_called: bool = false;
+        pub const Instance = struct { ok: bool };
+        pub fn init(allocator: std.mem.Allocator) !Instance {
+            _ = try allocator.alloc(u8, 128);
+            return .{ .ok = true };
+        }
+        pub fn deinit(_: *Instance) void {
+            deinit_called = true;
+        }
+        pub fn step(_: *Instance, _: usize) void {}
+    };
+    InitFailDriver.deinit_called = false;
+    try std.testing.expectError(
+        error.MemoryBudgetExceeded,
+        verifyContract(Mod, InitFailDriver, std.testing.allocator, .{ .default_steps = 1 }),
+    );
+    try std.testing.expect(!InitFailDriver.deinit_called);
 }
