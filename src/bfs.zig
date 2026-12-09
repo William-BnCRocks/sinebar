@@ -37,7 +37,7 @@ pub fn BfsConfig(comptime State: type) type {
         /// `(ActionTag, accepted)` and `(ActionTag, rejected)` transitions, the first
         /// terminal state, and optional `Model.witnessBucket(&state) ?u32` buckets.
         /// Models whose `step` returns `void` (or that encode soft rejections in state)
-        /// may declare `pub fn isRejected(before, after, action) bool` (receiving concrete
+        /// may declare `pub fn witnessIsRejected(before, after, action) bool` (receiving concrete
         /// `before`/`after` states as `*const State` or `State`, and `action` as `Action`
         /// or `*const Action`) to classify state-encoded rejections of enum/tagged-union
         /// actions as `.action_rejected`.
@@ -669,27 +669,27 @@ pub fn checkStateTransition(
     return func(before_arg, after_arg, action);
 }
 
-/// Evaluates optional `Model.isRejected(before, after, action) bool` for witness corpus classification.
+/// Evaluates optional `Model.witnessIsRejected(before, after, action) bool` for witness corpus classification.
 /// Supports `*const State` or `State` for `before` and `after`, and `Action` or `*const Action` for
-/// `action`. Returns `false` when `Model` does not declare `isRejected`.
+/// `action`. Returns `false` when `Model` does not declare `witnessIsRejected`.
 fn isStepStateRejected(
     comptime Model: type,
     before_ptr: *const Model.State,
     after_ptr: *const Model.State,
     action: anytype,
 ) bool {
-    if (!@hasDecl(Model, "isRejected")) return false;
-    const func = Model.isRejected;
+    if (!@hasDecl(Model, "witnessIsRejected")) return false;
+    const func = Model.witnessIsRejected;
     const fn_info = switch (@typeInfo(@TypeOf(func))) {
         .@"fn" => |info| info,
-        else => @compileError("bfs: " ++ @typeName(Model) ++ ".isRejected must be a function"),
+        else => @compileError("bfs: " ++ @typeName(Model) ++ ".witnessIsRejected must be a function"),
     };
     comptime {
         if (fn_info.param_types.len != 3) {
-            @compileError("bfs: " ++ @typeName(Model) ++ ".isRejected must accept 3 parameters (before, after, action)");
+            @compileError("bfs: " ++ @typeName(Model) ++ ".witnessIsRejected must accept 3 parameters (before, after, action)");
         }
         if (fn_info.return_type != bool) {
-            @compileError("bfs: " ++ @typeName(Model) ++ ".isRejected must return bool");
+            @compileError("bfs: " ++ @typeName(Model) ++ ".witnessIsRejected must return bool");
         }
     }
     const ActionT = @TypeOf(action);
@@ -701,19 +701,19 @@ fn isStepStateRejected(
     else if (BeforeT == Model.State)
         before_ptr.*
     else
-        @compileError("bfs: " ++ @typeName(Model) ++ ".isRejected `before` parameter must be *const State or State");
+        @compileError("bfs: " ++ @typeName(Model) ++ ".witnessIsRejected `before` parameter must be *const State or State");
     const after_arg = if (AfterT == *const Model.State)
         after_ptr
     else if (AfterT == Model.State)
         after_ptr.*
     else
-        @compileError("bfs: " ++ @typeName(Model) ++ ".isRejected `after` parameter must be *const State or State");
+        @compileError("bfs: " ++ @typeName(Model) ++ ".witnessIsRejected `after` parameter must be *const State or State");
     const action_arg = if (ParamActionT == ActionT)
         action
     else if (ParamActionT == *const ActionT)
         &action
     else
-        @compileError("bfs: " ++ @typeName(Model) ++ ".isRejected `action` parameter must be Action or *const Action");
+        @compileError("bfs: " ++ @typeName(Model) ++ ".witnessIsRejected `action` parameter must be Action or *const Action");
     return func(before_arg, after_arg, action_arg);
 }
 
