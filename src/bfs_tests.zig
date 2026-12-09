@@ -2037,3 +2037,184 @@ test "bfs: witness_corpus marks from_custom_initial_state when BfsConfig.initial
         try std.testing.expect(entry.from_custom_initial_state);
     }
 }
+
+test "bfs: optional Model.witnessIsRejected classifies void-step state-encoded rejections in witness_corpus" {
+    const Action = enum { produce, consume };
+    const Outcome = enum { ok, rejected_empty, rejected_full };
+    const Model = struct {
+        pub const State = struct {
+            items: u8 = 0,
+            last_outcome: Outcome = .ok,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .produce;
+            out[1] = .consume;
+            return out[0..2];
+        }
+        pub fn step(s: *State, a: Action) void {
+            switch (a) {
+                .produce => {
+                    if (s.items >= 2) {
+                        s.last_outcome = .rejected_full;
+                        return;
+                    }
+                    s.items += 1;
+                    s.last_outcome = .ok;
+                },
+                .consume => {
+                    if (s.items == 0) {
+                        s.last_outcome = .rejected_empty;
+                        return;
+                    }
+                    s.items -= 1;
+                    s.last_outcome = .ok;
+                },
+            }
+        }
+        pub fn witnessIsRejected(_: *const State, after: *const State, _: Action) bool {
+            return after.last_outcome != .ok;
+        }
+    };
+
+    const Checker = BfsModelChecker(Model, Action);
+    var res = try Checker.check(std.testing.allocator, .{
+        .max_states = 32,
+        .max_depth = 8,
+        .record_witness_corpus = true,
+    });
+    defer res.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(BfsStatus.completed, res.status);
+    try std.testing.expectEqual(@as(usize, 0), res.transitions_rejected);
+
+    var produce_accept_len: ?usize = null;
+    var produce_reject_len: ?usize = null;
+    var consume_accept_len: ?usize = null;
+    var consume_reject_len: ?usize = null;
+    for (res.witness_corpus) |entry| {
+        if (entry.kind == .action_accepted and std.mem.eql(u8, entry.label, "produce")) {
+            produce_accept_len = entry.steps.len;
+        } else if (entry.kind == .action_rejected and std.mem.eql(u8, entry.label, "produce")) {
+            produce_reject_len = entry.steps.len;
+        } else if (entry.kind == .action_accepted and std.mem.eql(u8, entry.label, "consume")) {
+            consume_accept_len = entry.steps.len;
+        } else if (entry.kind == .action_rejected and std.mem.eql(u8, entry.label, "consume")) {
+            consume_reject_len = entry.steps.len;
+        }
+    }
+
+    try std.testing.expectEqual(@as(?usize, 1), produce_accept_len);
+    try std.testing.expectEqual(@as(?usize, 3), produce_reject_len);
+    try std.testing.expectEqual(@as(?usize, 2), consume_accept_len);
+    try std.testing.expectEqual(@as(?usize, 1), consume_reject_len);
+}
+
+test "bfs: optional Model.witnessIsRejected supports by-value State and *const Action parameters" {
+    const Action = enum { inc, dec };
+    const Model = struct {
+        pub const State = struct { v: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .inc;
+            out[1] = .dec;
+            return out[0..2];
+        }
+        pub fn step(s: *State, a: Action) void {
+            switch (a) {
+                .inc => if (s.v < 1) {
+                    s.v += 1;
+                },
+                .dec => if (s.v > 0) {
+                    s.v -= 1;
+                },
+            }
+        }
+        pub fn witnessIsRejected(before: State, after: State, _: *const Action) bool {
+            return before.v == after.v;
+        }
+    };
+
+    const Checker = BfsModelChecker(Model, Action);
+    var res = try Checker.check(std.testing.allocator, .{
+        .max_states = 16,
+        .max_depth = 6,
+        .record_witness_corpus = true,
+    });
+    defer res.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(BfsStatus.completed, res.status);
+    var saw_inc_accept = false;
+    var saw_inc_reject = false;
+    var saw_dec_accept = false;
+    var saw_dec_reject = false;
+    for (res.witness_corpus) |entry| {
+        if (entry.kind == .action_accepted and std.mem.eql(u8, entry.label, "inc")) saw_inc_accept = true;
+        if (entry.kind == .action_rejected and std.mem.eql(u8, entry.label, "inc")) saw_inc_reject = true;
+        if (entry.kind == .action_accepted and std.mem.eql(u8, entry.label, "dec")) saw_dec_accept = true;
+        if (entry.kind == .action_rejected and std.mem.eql(u8, entry.label, "dec")) saw_dec_reject = true;
+    }
+    try std.testing.expect(saw_inc_accept);
+    try std.testing.expect(saw_inc_reject);
+    try std.testing.expect(saw_dec_accept);
+    try std.testing.expect(saw_dec_reject);
+}
+
+test "bfs: unrelated Model.isRejected helper does not collide with witnessIsRejected" {
+    const Action = enum { step_one };
+    const Model = struct {
+        pub const State = struct {
+            rejected: bool = false,
+            count: u8 = 0,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .step_one;
+            return out[0..1];
+        }
+        pub fn step(s: *State, _: Action) void {
+            if (s.count < 1) {
+                s.count += 1;
+            } else {
+                s.rejected = true;
+            }
+        }
+        // Unrelated domain helper with a 1-parameter signature.
+        pub fn isRejected(s: *const State) bool {
+            return s.rejected;
+        }
+    };
+
+    const Checker = BfsModelChecker(Model, Action);
+    var res_no_corpus = try Checker.check(std.testing.allocator, .{
+        .max_states = 8,
+        .max_depth = 4,
+        .record_witness_corpus = false,
+    });
+    defer res_no_corpus.deinit(std.testing.allocator);
+    try std.testing.expectEqual(BfsStatus.completed, res_no_corpus.status);
+
+    var res_with_corpus = try Checker.check(std.testing.allocator, .{
+        .max_states = 8,
+        .max_depth = 4,
+        .record_witness_corpus = true,
+    });
+    defer res_with_corpus.deinit(std.testing.allocator);
+    try std.testing.expectEqual(BfsStatus.completed, res_with_corpus.status);
+    try std.testing.expect(Model.isRejected(&.{ .rejected = true }));
+
+    var saw_accept = false;
+    var saw_reject = false;
+    for (res_with_corpus.witness_corpus) |entry| {
+        if (entry.kind == .action_accepted and std.mem.eql(u8, entry.label, "step_one")) saw_accept = true;
+        if (entry.kind == .action_rejected and std.mem.eql(u8, entry.label, "step_one")) saw_reject = true;
+    }
+    try std.testing.expect(saw_accept);
+    try std.testing.expect(!saw_reject);
+}
