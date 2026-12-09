@@ -17,10 +17,13 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-bfs", .source_path = "src/bfs_tests.zig" },
     .{ .step_name = "test-shrink", .source_path = "src/shrink.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow.zig" },
+    .{ .step_name = "test-shadow", .source_path = "src/shadow_detail.zig" },
+    .{ .step_name = "test-shadow", .source_path = "src/shadow_sensitivity.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow_tests.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow_diag_tests.zig" },
     .{ .step_name = "test-diff", .source_path = "src/diff.zig" },
     .{ .step_name = "test-sbpp", .source_path = "src/sbpp.zig" },
+    .{ .step_name = "test-sbpp", .source_path = "src/sbpp_wire.zig" },
     .{ .step_name = "test-conformance", .source_path = "src/conformance.zig" },
     .{ .step_name = "test-contract", .source_path = "src/contract.zig" },
 };
@@ -161,6 +164,7 @@ fn runMap(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator) !void {
     var files: std.ArrayList(CollectedFile) = .empty;
     try collectZigFiles(io, root_dir, alloc, "src", &files);
     try collectZigFiles(io, root_dir, alloc, "examples", &files);
+    try collectZigFiles(io, root_dir, alloc, "tools", &files);
     std.mem.sort(CollectedFile, files.items, {}, fileLessThan);
 
     var buf: [4096]u8 = undefined;
@@ -721,4 +725,13 @@ test "checkPureFreestandingRatchet allows exempt files and rejects missing pure 
         error.BoundaryViolation,
         checkPureFreestandingRatchet(&freestanding_paths, &unregistered_test_src_files, false),
     );
+}
+
+test "targetForFile maps split submodules, tools, and consumer smoke" {
+    try std.testing.expectEqualStrings("test-sbpp", targetForFile("src/sbpp_wire.zig"));
+    try std.testing.expectEqualStrings("test-shadow", targetForFile("src/shadow_detail.zig"));
+    try std.testing.expectEqualStrings("test-shadow", targetForFile("src/shadow_sensitivity.zig"));
+    try std.testing.expectEqualStrings("test", targetForFile("tools/audit_tool.zig"));
+    try std.testing.expectEqualStrings("test", targetForFile("tools/no_comments_tool.zig"));
+    try std.testing.expectEqualStrings("audit", targetForFile("examples/consumer_smoke/src/root.zig"));
 }
