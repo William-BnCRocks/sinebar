@@ -951,6 +951,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "contract", .path = "src/contract.zig", .needs_opts = false },
         .{ .name = "fault_stream", .path = "src/fault_stream.zig", .needs_opts = false },
         .{ .name = "shadow", .path = "src/shadow.zig", .needs_opts = true },
+        .{ .name = "shadow_detail", .path = "src/shadow_detail.zig", .needs_opts = false },
+        .{ .name = "shadow_sensitivity", .path = "src/shadow_sensitivity.zig", .needs_opts = true },
+        .{ .name = "sbpp_wire", .path = "src/sbpp_wire.zig", .needs_opts = false },
     };
     const default_options_mod = default_options.createModule();
     var pure_freestanding_imports: [pure_freestanding_paths.len]std.Build.Module.Import = undefined;
