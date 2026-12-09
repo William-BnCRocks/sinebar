@@ -10,58 +10,22 @@ pub const FailureKind = shrink.FailureKind;
 pub const FailureOrigin = shrink.FailureOrigin;
 pub const FailureSignature = shrink.FailureSignature;
 
-/// Configuration for `ShadowRunner` executions.
 pub const ShadowConfig = struct {
     seed: u64 = 0x517e_ba70_54ad_0001,
     initial_mono_ns: u64 = 0,
     initial_wall_ns: i64 = 0,
-    /// When set, invokes paired `Model.initNearLimit(cfg)` and
-    /// `Sut.initNearLimit(&env, cfg)` (or `Sut.initNearLimit(allocator, cfg)`)
-    /// to test counter wraparound and fixed-capacity boundaries immediately.
     near_limit: ?env.NearLimitConfig = null,
-    /// Optional backing allocator for `Env` (SUT allocations). Defaults to
-    /// `std.testing.allocator` inside `zig test` binaries.
     backing_allocator: ?std.mem.Allocator = null,
-    /// Optional unarmed allocator for allocator-aware `Model.init(allocator)` /
-    /// `Model.initNearLimit(allocator, cfg)` and model teardown. When `null`,
-    /// falls back to `backing_allocator` (or `std.testing.allocator` in tests).
-    /// Supply an independent `model_allocator` when `backing_allocator` is a
-    /// bounded/bump allocator (such as `FixedBufferAllocator`) so model
-    /// allocations do not consume or strand SUT replay/shrink storage.
     model_allocator: ?std.mem.Allocator = null,
-    /// Upper bound on steps decoded by `runFuzzBytes` / `runFuzzSmith`.
     max_fuzz_steps: usize = 64,
-    /// Upper bound on raw bytes pulled from `*std.testing.Smith` per fuzz iteration.
     max_fuzz_bytes: u32 = 4096,
-    /// Verify initial `SUT.projectToModel() == Model` and all `inv_*` predicates
-    /// before executing step 0.
     check_initial_state: bool = true,
-    /// Optional caller-owned scratch buffer passed to buffer-backed
-    /// `Model.checkInvariants(state, buf)`, `Sut.checkInvariants(sut, buf)`,
-    /// and `Model.mismatchId(expected, actual, buf)` hooks. When `null`,
-    /// `ShadowRunner` supplies a thread-local `default_id_buffer_len`-byte
-    /// buffer valid until the next `ShadowRunner` run on the same thread
-    /// (call `FailureSignature.dupe` to retain across runs).
     id_buffer: ?[]u8 = null,
-    /// Optional caller-owned scratch buffer for formatting human-readable
-    /// expected vs. projected field value diffs into `FailureInfo.mismatch_detail`
-    /// on projection mismatches. Must be disjoint from `id_buffer` (if a
-    /// non-empty `detail_buffer` overlaps `id_buffer`, `ShadowRunner` falls
-    /// back to `default_detail_buffer` so `failed_invariant_id` is never
-    /// overwritten). Pass a zero-length slice (`&.{}`) to
-    /// disable detail formatting. When `null`, `ShadowRunner` supplies a
-    /// thread-local `default_detail_buffer_len`-byte buffer valid until the
-    /// next `ShadowRunner` run on the same thread.
     detail_buffer: ?[]u8 = null,
 };
 
-/// Default byte capacity of the thread-local scratch buffer supplied to
-/// buffer-backed `checkInvariants(..., buf)` and `mismatchId(..., buf)` hooks
-/// when `ShadowConfig.id_buffer` is `null`.
 pub const default_id_buffer_len: usize = 256;
 
-/// Default byte capacity of the thread-local scratch buffer used to format
-/// `FailureInfo.mismatch_detail` when `ShadowConfig.detail_buffer` is `null`.
 pub const default_detail_buffer_len: usize = 512;
 
 threadlocal var default_id_buffer: [default_id_buffer_len]u8 = undefined;
@@ -94,21 +58,9 @@ pub const FailureInfo = struct {
     initial_state_failure: bool = false,
     signature: FailureSignature,
     oom_injected: bool = false,
-    /// Set when this failure came directly from a `canonicalEql(projected, model)`
-    /// mismatch (initial state, post-step, or post-OOM), distinguishing projection
-    /// mismatches from allocation leaks or invariant violations without matching strings.
     projection_mismatch: bool = false,
-    /// Concise human-readable diff of the first differing field's expected
-    /// (Model) vs. projected (SUT) value on projection mismatches (e.g.,
-    /// `"shots[3].tombstoned: expected=false projected=true"`).
-    ///
-    /// Backed by `ShadowConfig.detail_buffer` or a thread-local scratch buffer
-    /// valid until the next `ShadowRunner` run on the same thread. Excluded
-    /// from `FailureSignature` so signature-locked shrinking remains
-    /// independent of concrete field values and element indices.
     mismatch_detail: []const u8 = "",
 
-    /// Writes a human-readable summary of this failure with zero allocation.
     pub fn writeSummary(self: FailureInfo, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("step={d} initial={any} oom_injected={any} signature=({f})", .{
             self.step_index,
@@ -121,12 +73,10 @@ pub const FailureInfo = struct {
         }
     }
 
-    /// Formats a human-readable summary of this failure for `{f}`.
     pub fn format(self: FailureInfo, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         return self.writeSummary(writer);
     }
 
-    /// Writes this failure report as a compact JSON object with zero allocation.
     pub fn writeJson(self: FailureInfo, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print(
             "{{\"step_index\":{d},\"initial_state_failure\":{any},\"oom_injected\":{any},\"mismatch_detail\":",
@@ -143,11 +93,6 @@ pub const FailureInfo = struct {
     }
 };
 
-/// Cumulative scheduled vs. reached fault counts across a `ShadowRunner` run.
-///
-/// Counts steps whose `StepFaultPlan` armed an OOM, stream, or disk fault
-/// alongside how many of those scheduled faults were actually reached by the
-/// SUT and (when `Model.step` accepts `*env.StepFaultReader`) by the Model.
 pub const FaultCoverage = struct {
     oom_scheduled: usize = 0,
     oom_reached: usize = 0,
@@ -158,7 +103,6 @@ pub const FaultCoverage = struct {
     sut_disk_reached: usize = 0,
     model_disk_reached: usize = 0,
 
-    /// Writes a human-readable summary of scheduled vs. reached faults with zero allocation.
     pub fn writeSummary(self: FaultCoverage, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("oom={d}/{d} stream=(sut={d}/{d} model={d}/{d}) disk=(sut={d}/{d} model={d}/{d})", .{
             self.oom_reached,
@@ -174,12 +118,10 @@ pub const FaultCoverage = struct {
         });
     }
 
-    /// Formats a human-readable summary of scheduled vs. reached faults for `{f}`.
     pub fn format(self: FaultCoverage, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         return self.writeSummary(writer);
     }
 
-    /// Writes fault coverage counts as a compact JSON object with zero allocation.
     pub fn writeJson(self: FaultCoverage, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print(
             "{{\"oom_scheduled\":{d},\"oom_reached\":{d},\"stream_scheduled\":{d},\"sut_stream_reached\":{d},\"model_stream_reached\":{d},\"disk_scheduled\":{d},\"sut_disk_reached\":{d},\"model_disk_reached\":{d}}}",
@@ -202,9 +144,7 @@ pub const RunSummary = struct {
     steps_executed: usize,
     oom_injections: usize,
     expected_rejections: usize,
-    /// Action-generator seed passed to `runSeeded` / `runGuided` (`null` for `runTrace`).
     action_seed: ?u64 = null,
-    /// `ShadowConfig.seed` used to initialize `Env` for this run (`null` when constructed manually).
     shadow_seed: ?u64 = null,
     faults: FaultCoverage = .{},
     failure: ?FailureInfo = null,
@@ -221,7 +161,6 @@ pub const RunSummary = struct {
         return copy;
     }
 
-    /// Writes a human-readable summary of this run with zero allocation.
     pub fn writeSummary(self: RunSummary, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("passed={any} steps_executed={d} oom_injections={d} expected_rejections={d}", .{
             self.passed,
@@ -240,7 +179,6 @@ pub const RunSummary = struct {
         }
     }
 
-    /// Formats a human-readable summary of this run for `{f}`.
     pub fn format(self: RunSummary, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         return self.writeSummary(writer);
     }
@@ -253,9 +191,6 @@ pub const RunSummary = struct {
         }
     }
 
-    /// Writes this run summary as a compact JSON object with zero allocation.
-    /// Present `u64` seeds are emitted as quoted decimal strings to preserve
-    /// full 64-bit precision across IEEE-754 JSON parsers.
     pub fn writeJson(self: RunSummary, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print(
             "{{\"passed\":{any},\"steps_executed\":{d},\"oom_injections\":{d},\"expected_rejections\":{d},\"action_seed\":",
@@ -287,9 +222,7 @@ pub fn SeededRunResult(comptime Action: type) type {
 
         summary: RunSummary,
         steps: []trace.TraceStep(Action),
-        /// Action-generator seed passed to `runSeeded` / `runGuided`.
         action_seed: u64 = 0,
-        /// `ShadowConfig.seed` used to initialize `Env`.
         shadow_seed: u64 = 0,
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
@@ -306,10 +239,6 @@ pub fn SeededRunResult(comptime Action: type) type {
             return self.writeSummary(writer);
         }
 
-        /// Writes this seeded run result as a compact JSON object with zero allocation.
-        /// Top-level `action_seed` and `shadow_seed` are derived from `self.summary`
-        /// and emitted as quoted decimal strings (or `null`) so both levels always
-        /// agree and preserve full 64-bit seed precision.
         pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.writeAll("{\"action_seed\":");
             try RunSummary.writeJsonOptSeed(writer, self.summary.action_seed);
@@ -322,25 +251,13 @@ pub fn SeededRunResult(comptime Action: type) type {
     };
 }
 
-/// Outcome of perturbing a single top-level `Model.State` field during
-/// `ShadowRunner.auditSensitivity`.
 pub const FieldSensitivityStatus = enum(u8) {
-    /// Perturbing the projected field caused `ShadowRunner.runTrace` to fail with a
-    /// projection mismatch as expected.
     detected = 0,
-    /// Perturbing the projected field went unnoticed (dead/unobserved projection field
-    /// or `projectToModel` was never checked during the trace).
     undetected = 1,
-    /// The field type or runtime value had no safe perturbable value (e.g. `void`,
-    /// `u0`, empty array, single-variant enum, `comptime` field, opaque pointer/slice,
-    /// or a custom `canonicalView()` type without `perturbForSensitivity` / opt-in).
     skipped_unperturbable = 2,
-    /// Field perturbation was not completed (baseline failed or an unrelated rerun
-    /// error occurred before a projection check could confirm sensitivity).
     not_run = 3,
 };
 
-/// Per-field result recorded by `ShadowRunner.auditSensitivity`.
 pub const FieldSensitivity = struct {
     pub const max_detected_id_len: usize = 64;
 
@@ -350,8 +267,6 @@ pub const FieldSensitivity = struct {
     detected_id_buf: [max_detected_id_len]u8 = @splat(0),
     detected_id_len: usize = 0,
 
-    /// Returns the `failed_invariant_id` captured when the perturbation was detected
-    /// (copied into inline storage so subsequent runs never alias or overwrite it).
     pub fn detectedId(self: *const FieldSensitivity) []const u8 {
         return self.detected_id_buf[0..self.detected_id_len];
     }
@@ -394,15 +309,8 @@ pub const FieldSensitivity = struct {
     }
 };
 
-/// Configuration for `ShadowRunner.auditSensitivityWithConfig`.
 pub const SensitivityConfig = struct {
-    /// When `true`, sweeps every perturbable leaf inside each top-level nested struct/array
-    /// field (up to `max_deep_leaves_per_field`) and marks the top-level field `.undetected`
-    /// if any nested leaf goes unnoticed. Defaults to `true` under `AuditProfile.deep` and
-    /// `false` under `AuditProfile.smoke`.
     deep_nested: bool = @import("sinebar_audit_options").audit_profile == .deep,
-    /// Upper bound on nested leaf perturbations tested per top-level field when `deep_nested`
-    /// is enabled.
     max_deep_leaves_per_field: usize = 16,
 };
 
@@ -413,7 +321,6 @@ fn sensitivityFieldCount(comptime StateT: type) usize {
     };
 }
 
-/// Zero-allocation report returned by `ShadowRunner.auditSensitivity`.
 pub fn SensitivityReport(comptime StateT: type) type {
     const field_count = comptime sensitivityFieldCount(StateT);
     return struct {
@@ -421,13 +328,7 @@ pub fn SensitivityReport(comptime StateT: type) type {
 
         baseline_passed: bool,
         baseline_failure: ?FailureInfo = null,
-        /// Set when an audit could not exhaustively verify all fields (e.g. a
-        /// `canonicalView()` type without `perturbForSensitivity` / opt-in, a deep
-        /// leaf sweep truncated by `max_deep_leaves_per_field`, an unrelated rerun
-        /// error, or zero perturbable fields).
         incomplete: bool = false,
-        /// First non-projection failure encountered during a perturbation rerun
-        /// (for example `OutOfMemory` when reusing an exhausted allocator).
         rerun_error: ?FailureInfo = null,
         total_fields: usize = field_count,
         checked_fields: usize = 0,
@@ -515,10 +416,6 @@ pub fn SensitivityReport(comptime StateT: type) type {
     };
 }
 
-/// Zero-allocation milestone tracker for `pub fn sometimes_*(state) bool` and
-/// `pub fn reachable_*(state) bool` predicates declared on `Model`, usable across
-/// `ShadowRunner.runTraceObserving`, `ShadowRunner.runCorpus`, or merged across
-/// multi-seed campaigns to catch vacuous-green harnesses.
 fn validateShadowPropertyDecls(comptime Model: type, comptime StateT: type) void {
     const names = bfs.propertyDeclNames(Model);
     for (names) |decl_name| {
@@ -630,21 +527,13 @@ pub fn PropertyTracker(comptime Model: type) type {
     };
 }
 
-/// Configuration for `ShadowRunner.runCorpus` BFS witness corpus replay.
 pub const CorpusConfig = struct {
     shadow: ShadowConfig = .{},
-    /// When `true`, sweeps `StepFaultPlan.oom_on_nth_alloc` across each step of
-    /// every witness trace (up to `max_oom_allocs_per_step`, stopping early on a
-    /// step once an OOM index is not reached).
     sweep_oom_steps: bool = false,
-    /// Upper bound on OOM allocation indices (`0..max_oom_allocs_per_step`) swept per step.
     max_oom_allocs_per_step: u16 = 4,
-    /// When `true`, marks the corpus run failed if any declared `sometimes_*` or
-    /// `reachable_*` property on `Model` was never satisfied across the corpus.
     require_all_properties: bool = false,
 };
 
-/// Outcome of replaying a BFS-synthesized witness corpus through `ShadowRunner.runCorpus`.
 pub fn CorpusRunResult(comptime Model: type, comptime Action: type) type {
     _ = Action;
     return struct {
@@ -889,8 +778,6 @@ fn sensitivityDefaultValue(comptime T: type) ?T {
     };
 }
 
-/// Comptime-stable leaf slot count for `T` so sibling fields never shift leaf
-/// indices across steps when an optional toggles or a tagged union changes variant.
 fn comptimeLeafCount(comptime T: type, deep_all_elements: bool) usize {
     if (comptime typeIsUnauditedCustomView(T)) return 0;
     if (comptime typeHasCustomPerturbHook(T)) return customPerturbLeafCount(T);
@@ -1455,15 +1342,6 @@ fn findStructMismatchPath(
     }
 }
 
-/// Computes a stable, step-index-independent discriminator for a projection
-/// mismatch between `expected` (Model) and `actual` (SUT projection).
-///
-/// Uses `Model.mismatchId(expected, actual)` or
-/// `Model.mismatchId(expected, actual, buf)` when declared; otherwise, for
-/// canonical struct states without a custom `canonicalView`, recurses at
-/// comptime through nested structs, fixed-size arrays (omitting element
-/// indices), and non-null optionals to return the static dotted path of the
-/// first differing field (e.g., `"nested.b"` or `"slots.tombstoned"`).
 fn projectionMismatchId(
     comptime Model: type,
     comptime StateT: type,
@@ -2031,12 +1909,6 @@ fn deinitModelManagedNoAlloc(
     }
 }
 
-/// Releases runner-owned model state when either (a) the model was initialized
-/// via an allocator-taking constructor (`Model.init(allocator)` or
-/// `Model.initNearLimit(allocator, cfg)`), or (b) a non-allocator model
-/// explicitly opted in via `pub const managed_model_deinit = true;`.
-/// Legacy non-allocator models without `managed_model_deinit = true` are left
-/// untouched so unrelated `deinit` helpers or borrowed handles are unaffected.
 fn deinitModel(
     comptime Model: type,
     comptime StateT: type,
@@ -2197,39 +2069,6 @@ fn callModelOnOom(comptime Model: type, comptime StateT: type, comptime Action: 
     }
 }
 
-/// Two-tier verification runner that steps a pure reference `Model` alongside a
-/// mutable `Sut` under a deterministic `Env` seam.
-///
-/// Enforces:
-/// - Paired `init` / `initNearLimit` construction (supporting optional `std.mem.Allocator`
-///   injection for growable reference models and optional `Model.deinit` / `State.deinit` teardown).
-/// - Model-driven rejection atomicity: invalid actions are fed to both `Model`
-///   and `Sut` (never filtered out), asserting identical error names and
-///   `canonicalEql(sut.projectToModel(), model)` after every step.
-/// - Step-scoped OOM, stream, disk, and dual-clock fault injection via
-///   `Env.beginStep` / `Env.endStep`, verifying allocation balance (zero
-///   leaked bytes on injected OOM) and valid post-OOM domain state.
-/// - Direct integration with `shrink.shrinkTrace` and `std.testing.fuzz`.
-///
-/// Execution boundary: `ShadowRunner` executes `Sut` in-process, so Zig safety
-/// panics (`@panic`, `unreachable`, integer overflow, or bounds checks) abort
-/// the test process rather than returning a `RunSummary`. When panic-, signal-,
-/// or hang-safe capture (`FailureKind.crash` / `FailureKind.timeout`) is
-/// required, run the SUT out-of-process through `diff.SbppDriver(Action)`
-/// (`runTrace` / `compareChildren` and `shrinkChildFailure` /
-/// `shrinkCrossBinaryFailure`) over SBPP.
-///
-/// Lifetime contract: 1-arg `checkInvariants(state)` and 2-arg
-/// `mismatchId(expected, actual)` hooks must return static string literals (or
-/// slices that outlive `RunSummary` after `Sut.deinit` runs), matching
-/// `@errorName` and comptime `inv_*` declaration names. Buffer-backed 2-arg
-/// `checkInvariants(state, buf: []u8)` and 3-arg
-/// `mismatchId(expected, actual, buf: []u8)` hooks write into a runner-owned
-/// scratch buffer (`ShadowConfig.id_buffer` or a thread-local buffer) valid
-/// until the next `ShadowRunner` run on the same thread; callers retaining a
-/// `FailureSignature` across runs should duplicate it via
-/// `FailureSignature.dupe` (done automatically by `shrink.shrinkTrace` and
-/// `ShadowRunner.shrinkFailure`).
 pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: type) type {
     const StateT = ModelStateType(Model);
     comptime {
@@ -2264,18 +2103,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
         pub const FuzzContext = struct {
             allocator: std.mem.Allocator,
             config: ShadowConfig = .{},
-            /// When true, `fuzzTestOne` logs the failing `FailureInfo` and
-            /// formatted failing trace prefix via `std.log.err` before
-            /// returning `error.ShadowVerificationFailed`. Set to `false` in
-            /// negative tests that deliberately catch `error.ShadowVerificationFailed`,
-            /// since Zig's default test runner treats `std.log.err` output as a
-            /// test-run failure.
             log_failures: bool = true,
-            /// Optional callback invoked on failure before `fuzzTestOne`
-            /// returns `error.ShadowVerificationFailed`. Receives the
-            /// `RunSummary` and the exact failing prefix slice
-            /// (`steps[0..summary.steps_executed]`), which is valid for the
-            /// duration of the callback.
             on_failure: ?*const fn (
                 ctx: ?*anyopaque,
                 summary: RunSummary,
@@ -2425,8 +2253,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             const pre_live_bytes = env_inst.alloc.liveBytes();
             env_inst.beginStep(step.fault_plan);
-            // Snapshot the planned clock after beginStep and before the SUT
-            // runs; any SUT-side clock mutation is a SUT-origin violation.
             const step_clock = env_inst.clock;
             const sut_err = callSutStep(Sut, Action, sut, env_inst, step.action);
             const clock_mutated = env_inst.clock.mono_ns != step_clock.mono_ns or
@@ -2471,9 +2297,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 std.mem.eql(u8, sut_err.?, "OutOfMemory");
 
             if (is_injected_oom) {
-                // Check allocation balance independently of projection parity so
-                // partial allocations leaked before an injected OOM fail in
-                // RunSummary and are visible to shrinkOracle.
                 if (env_inst.alloc.liveBytes() > pre_live_bytes) {
                     return .{
                         .passed = false,
@@ -2865,15 +2688,10 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             ).withSeeds(null, config.seed);
         }
 
-        /// Executes `steps` against a fresh `(Env, Model, Sut)` triple, verifying
-        /// outcome parity, projected-state equality, allocation balance on
-        /// injected OOM, and all `inv_*` predicates after every step.
         pub fn runTrace(steps: []const Step, config: ShadowConfig) RunSummary {
             return runTraceInternal(steps, config, null, null);
         }
 
-        /// Executes `steps` like `runTrace` while observing all valid model states
-        /// into `tracker` for `sometimes_*` / `reachable_*` milestone coverage.
         pub fn runTraceObserving(
             steps: []const Step,
             config: ShadowConfig,
@@ -2882,9 +2700,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             return runTraceInternal(steps, config, tracker, null);
         }
 
-        /// Replays a BFS-synthesized `WitnessEntry(Action)` corpus against `(Model, Sut)`,
-        /// optionally sweeping `StepFaultPlan.oom_on_nth_alloc` across each witness step
-        /// and enforcing `sometimes_*` / `reachable_*` milestone coverage.
         pub fn runCorpus(
             allocator: std.mem.Allocator,
             entries: []const bfs.WitnessEntry(Action),
@@ -2983,15 +2798,12 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             };
         }
 
-        /// Oracle adapter suitable for passing directly to `shrink.shrinkTrace`.
         pub fn shrinkOracle(config: ShadowConfig, steps: []const Step) ?FailureSignature {
             var oracle_cfg = config;
             oracle_cfg.detail_buffer = &.{};
             return runTrace(steps, oracle_cfg).signature();
         }
 
-        /// Convenience wrapper that shrinks a failing trace while locking onto
-        /// the original `FailureSignature`.
         pub fn shrinkFailure(
             allocator: std.mem.Allocator,
             original_steps: []const Step,
@@ -3010,10 +2822,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             );
         }
 
-        /// Generates a deterministic `SplitMix64`-driven trace of `step_count`
-        /// steps via `nextStep(gen_ctx, &prng, step_idx)` and executes it under
-        /// `runTrace`. On failure, the returned `steps` slice is trimmed to the
-        /// exact failing prefix (`0..summary.steps_executed`).
         pub fn runSeeded(
             allocator: std.mem.Allocator,
             seed: u64,
@@ -3048,21 +2856,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             };
         }
 
-        /// Generates a deterministic `SplitMix64`-driven trace of up to
-        /// `step_count` steps, passing the live reference `*const State` into
-        /// `nextStep(gen_ctx, &prng, &model, step_idx)` before each step.
-        ///
-        /// Because `nextStep` observes the evolving model state (including
-        /// after expected rejections and injected OOM rollbacks via `onOom`),
-        /// generators can target valid live handles, keys, or deep
-        /// state-dependent transitions without blind guessing.
-        ///
-        /// Every executed step is recorded in the returned `steps` slice so
-        /// failures can be replayed identically with `runTrace` and minimized
-        /// with `shrinkFailure`. On failure, `steps` is trimmed to the exact
-        /// failing prefix (`0..summary.steps_executed`). When using a bounded
-        /// `config.backing_allocator`, pass an independent trace `allocator` so
-        /// trace storage does not compete with the SUT's memory budget.
         pub fn runGuided(
             allocator: std.mem.Allocator,
             seed: u64,
@@ -3192,9 +2985,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             };
         }
 
-        /// Formats a human-readable diagnostic report containing the failing
-        /// `FailureInfo` metadata and the formatted failing trace prefix from
-        /// `trace.formatTraceAlloc`.
         pub fn formatFailureAlloc(
             allocator: std.mem.Allocator,
             summary: RunSummary,
@@ -3241,10 +3031,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             return list.toOwnedSlice(allocator);
         }
 
-        /// `std.testing.fuzz` byte bridge: decodes arbitrary fuzz bytes via
-        /// `trace.decodeFuzzBytes` (which is total and infallible for any byte
-        /// slice) into a bounded `TraceStep(Action)` buffer and runs `runTrace`.
-        /// Allocating the step buffer may fail with `error.OutOfMemory`.
         pub fn runFuzzBytes(
             allocator: std.mem.Allocator,
             fuzz_bytes: []const u8,
@@ -3256,8 +3042,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             return runTrace(steps, config);
         }
 
-        /// Bridges Zig 0.17's `*std.testing.Smith` fuzzer handle into
-        /// `runFuzzBytes` using a bounded byte slice.
         pub fn runFuzzSmith(
             allocator: std.mem.Allocator,
             smith: *std.testing.Smith,
@@ -3270,12 +3054,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             return runFuzzBytes(allocator, buf[0..len], config);
         }
 
-        /// Direct callback for `std.testing.fuzz(Runner.FuzzContext{ ... }, Runner.fuzzTestOne, .{})`.
-        ///
-        /// On failure, invokes `ctx.on_failure` (if set) and/or logs the
-        /// `FailureInfo` and formatted failing trace prefix via `std.log.err`
-        /// (when `ctx.log_failures` is true) before returning
-        /// `error.ShadowVerificationFailed`.
         pub fn fuzzTestOne(ctx: FuzzContext, smith: *std.testing.Smith) anyerror!void {
             const raw_buf = try ctx.allocator.alloc(u8, ctx.config.max_fuzz_bytes);
             defer ctx.allocator.free(raw_buf);
@@ -3290,10 +3068,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             if (!summary.passed) {
                 const prefix_len = @min(summary.steps_executed, steps.len);
                 const failing_prefix = steps[0..prefix_len];
-                // Pre-format the failure report before invoking `ctx.on_failure`
-                // so a re-entrant `runTrace`/`shrinkFailure` inside the callback
-                // cannot overwrite a shared `default_id_buffer` / `default_detail_buffer`
-                // or `ctx.config.id_buffer` / `ctx.config.detail_buffer` before logging.
                 const preformatted_report: ?[]u8 = if (ctx.log_failures)
                     formatFailureAlloc(ctx.allocator, summary, failing_prefix) catch null
                 else
@@ -3363,21 +3137,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             }
         };
 
-        /// Audits projection sensitivity by perturbing each top-level `Model.State` field
-        /// via a comptime SUT proxy and asserting `runTrace` detects every perturbable field.
-        ///
-        /// Flags dead or unobserved projection fields (for example fields accidentally omitted
-        /// by a custom `State.canonicalView()`, or vacuous harnesses where `projectToModel` is
-        /// never checked). Deeper nested-leaf sweeps are automatically enabled when
-        /// `AuditProfile.deep` is active.
-        ///
-        /// Safety contract for `canonicalView()`: types declaring `canonicalView()` may have
-        /// cross-field invariants (e.g. `items[0..self.len]`) where raw field mutation would
-        /// panic or read out of bounds. Such types are never blindly mutated; implement
-        /// `pub fn perturbForSensitivity(self: *Self, field_index: usize) bool` for
-        /// validity-preserving mutations, or declare
-        /// `pub const sensitivity_allow_raw_perturbation = true;` if `canonicalView()` is
-        /// total over arbitrary raw field values. Otherwise the report is marked `incomplete`.
         pub fn auditSensitivity(
             steps: []const Step,
             config: ShadowConfig,
@@ -3385,8 +3144,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             return auditSensitivityWithConfig(steps, config, .{});
         }
 
-        /// Configurable variant of `auditSensitivity`, allowing explicit control over
-        /// `SensitivityConfig.deep_nested` and `max_deep_leaves_per_field`.
         pub fn auditSensitivityWithConfig(
             steps: []const Step,
             config: ShadowConfig,
@@ -3474,8 +3231,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
                         if (proxy_summary.passed) {
                             if (sensitivity_tls.perturbed_calls == 0) {
-                                // This structural leaf was inactive (e.g. null optional or void union
-                                // variant); continue so sibling leaves with fixed indices are still tested.
                                 continue;
                             }
                             any_leaf_perturbed = true;
@@ -3487,8 +3242,6 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                             else
                                 false;
                             if (sensitivity_tls.perturbed_calls == 0 or !is_proj_mismatch) {
-                                // Unrelated rerun error (e.g. stateful allocator exhaustion) must not
-                                // be misclassified as field detection.
                                 any_rerun_error = true;
                                 report.incomplete = true;
                                 if (report.rerun_error == null) report.rerun_error = proxy_summary.failure;
@@ -3515,10 +3268,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         report.fields[fi].status = .skipped_unperturbable;
                         report.skipped_fields += 1;
                     } else if (leaf_limit == 0) {
-                        // Deep leaf budget was 0 for a perturbable field; leave .not_run and incomplete.
                         report.fields[fi].status = .not_run;
                     } else if (!any_proj_calls) {
-                        // projectToModel was never checked during the trace.
                         report.fields[fi].status = .undetected;
                         report.checked_fields += 1;
                         report.undetected_fields += 1;
@@ -3615,17 +3366,14 @@ test "default projectionMismatchId descends into fixed-size arrays and optionals
 }
 
 test "ShadowRunner mismatch_detail handles print truncation without stale bytes, canonicalView error_union slices, and distinct NaN bit patterns" {
-    // 1. Sentinel-filled detail_buffer ensures print truncation never leaks stale/uninitialized bytes.
     var sentinel_buf: [24]u8 = @splat(0xAA);
     var dbuf: DetailBuf = .{ .buf = &sentinel_buf };
     dbuf.appendSlice("x: ");
-    // Force a single formatted print that overflows remaining 21 bytes.
     dbuf.print("{s}", .{"012345678901234567890123456789"});
     const out = dbuf.finish();
     try std.testing.expect(std.mem.endsWith(u8, out, "..."));
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, out, 0xAA));
 
-    // 2. canonicalView returning an error_union over a slice (and error-vs-payload diff).
     const ErrViewAction = enum(u8) { wrong_elem, become_err };
     const ErrViewState = struct {
         buf: [2]u8 = .{ 10, 20 },
@@ -3669,7 +3417,6 @@ test "ShadowRunner mismatch_detail handles print truncation without stale bytes,
     try std.testing.expect(!r_ev_err.passed);
     try std.testing.expect(std.mem.endsWith(u8, r_ev_err.failure.?.mismatch_detail, " projected=error.Bad"));
 
-    // 3. Distinct NaN bit patterns render hex bits so expected != projected is visible.
     const NanAction = enum(u8) { flip_nan };
     const NanState = struct {
         val: f32 = @bitCast(@as(u32, 0x7fc0_0001)),
@@ -3796,7 +3543,6 @@ test "shadow: BFS witness corpus replays through ShadowRunner.runCorpus with OOM
         }
     };
 
-    // 1. Synthesize shortest concrete witness corpus from BFS.
     var bfs_res = try bfs.BfsModelChecker(StackModel, Action).check(alloc, .{
         .max_states = 32,
         .max_depth = 8,
@@ -3806,7 +3552,6 @@ test "shadow: BFS witness corpus replays through ShadowRunner.runCorpus with OOM
     try std.testing.expectEqual(bfs.BfsStatus.completed, bfs_res.status);
     try std.testing.expect(bfs_res.witness_corpus.len >= 6);
 
-    // 2. Clean SUT passes corpus replay + OOM sweep and satisfies all sometimes_*/reachable_* properties.
     const CleanRunner = ShadowRunner(StackModel, MakeSut.build(false), Action);
     const clean_res = try CleanRunner.runCorpus(alloc, bfs_res.witness_corpus, .{
         .sweep_oom_steps = true,
@@ -3833,7 +3578,6 @@ test "shadow: BFS witness corpus replays through ShadowRunner.runCorpus with OOM
     try std.testing.expect(parsed.value.object.get("passed").?.bool);
     try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("properties").?.object.get("reached").?.integer);
 
-    // 3. Buggy SUT that corrupts state on OOM is caught immediately by runCorpus OOM sweep.
     const BuggyRunner = ShadowRunner(StackModel, MakeSut.build(true), Action);
     const buggy_res = try BuggyRunner.runCorpus(alloc, bfs_res.witness_corpus, .{
         .sweep_oom_steps = true,
@@ -3846,7 +3590,6 @@ test "shadow: BFS witness corpus replays through ShadowRunner.runCorpus with OOM
     try std.testing.expect(buggy_res.failure_summary != null);
     try std.testing.expect(buggy_res.failure_summary.?.failure.?.oom_injected);
 
-    // 4. Empty or partial corpus with require_all_properties = true fails closed on unreached property.
     const partial_res = try CleanRunner.runCorpus(alloc, &.{}, .{
         .require_all_properties = true,
     });
@@ -3854,7 +3597,6 @@ test "shadow: BFS witness corpus replays through ShadowRunner.runCorpus with OOM
     try std.testing.expectEqualStrings("sometimes_full", partial_res.unreached_property.?);
     try std.testing.expectError(error.UnsatisfiedProperty, partial_res.expectAllPropertiesReached());
 
-    // 5. PropertyTracker.merge combines milestones across independent runTraceObserving calls.
     var t1: CleanRunner.Milestones = .{};
     var t2: CleanRunner.Milestones = .{};
     const push3 = [_]trace.TraceStep(Action){
@@ -3871,7 +3613,6 @@ test "shadow: BFS witness corpus replays through ShadowRunner.runCorpus with OOM
     t1.merge(t2);
     try t1.expectAllReached();
 
-    // 6. Self-contained Model (no nested `pub const State`) compiles and tracks sometimes_* cleanly.
     const SelfModel = struct {
         v: u8 = 0,
         pub fn init() @This() {
@@ -3981,8 +3722,6 @@ test "shadow: runCorpus OOM sweep probes alloc1 even when alloc0 suppresses a la
                 .prepare => {
                     if (self.prepared) return error.AlreadyPrepared;
                     const first = try self.alloc.alloc(u8, 8);
-                    // Seeded bug: on second allocation OOM, leak-free cleanup runs
-                    // but self.prepared is erroneously set true before returning OutOfMemory!
                     const second = self.alloc.alloc(u8, 8) catch |err| {
                         self.alloc.free(first);
                         self.prepared = true;
