@@ -1,13 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Dual-clock deterministic time source tracking monotonic nanoseconds (`u64`)
-/// and signed wall-clock nanoseconds (`i64`, supporting backward NTP/clock jumps).
-///
-/// Under `ShadowRunner`, `Sut.init` and `Sut.step` must treat `env.clock` as read-only
-/// (`sut_clock_mutation` invariant): drive all monotonic advances and wall-clock
-/// jumps declaratively via `TraceStep.fault_plan` (`StepFaultPlan.withClock` /
-/// `andClock`) rather than mutating `env.clock` directly inside the SUT.
 pub const VirtualClock = struct {
     mono_ns: u64 = 0,
     wall_ns: i64 = 0,
@@ -19,8 +12,6 @@ pub const VirtualClock = struct {
         };
     }
 
-    /// Advances the monotonic clock forward (saturating at `maxInt(u64)`) and
-    /// adjusts the wall clock by a signed nanosecond delta (saturating at `i64` bounds).
     pub fn advance(self: *VirtualClock, mono_delta_ns: u64, wall_delta_ns: i64) void {
         self.mono_ns = self.mono_ns +| mono_delta_ns;
         self.wall_ns = self.wall_ns +| wall_delta_ns;
@@ -43,18 +34,12 @@ pub const VirtualClock = struct {
     }
 };
 
-/// Direction/channel selector for stream fault injection.
 pub const StreamChannel = enum(u8) {
-    /// Matches any stream operation using the global per-step stream counter.
     any = 0,
-    /// Matches read-side stream operations using the read-channel counter.
     read = 1,
-    /// Matches write-side stream operations using the write-channel counter.
     write = 2,
 };
 
-/// Step-local odometer recording faultable operations, reached fault-point
-/// bitmasks (indices `0..63`), and whether an armed step-scoped OOM fired.
 pub const StepOdometer = struct {
     alloc_ops: u32 = 0,
     stream_ops: u32 = 0,
@@ -166,15 +151,11 @@ pub const StepOdometer = struct {
         return @as(u32, idx) < self.disk_ops;
     }
 
-    /// Returns `true` iff `plan` armed a stream fault and this odometer reached
-    /// its target operation index on its configured channel.
     pub fn reachedPlannedStreamFault(self: StepOdometer, plan: StepFaultPlan) bool {
         if (plan.streamKind() == .none) return false;
         return self.reachedStreamOn(plan.streamChannel(), plan.stream_target_op);
     }
 
-    /// Returns `true` iff `plan` armed a disk fault and this odometer reached
-    /// its target operation index.
     pub fn reachedPlannedDiskFault(self: StepOdometer, plan: StepFaultPlan) bool {
         if (plan.diskKind() == .none) return false;
         return self.reachedDisk(plan.disk_target_op);
@@ -183,9 +164,6 @@ pub const StepOdometer = struct {
 
 pub const StreamFaultKind = enum(u8) {
     none = 0,
-    /// Caps the operation to `max_bytes`. When `max_bytes == 0`, adapters
-    /// (`FaultReader` / `FaultWriter`) return a 0-byte short transfer without
-    /// signaling EOF or error (equivalent to `.would_block` for one op).
     partial = 1,
     would_block = 2,
     peer_eof = 3,
@@ -215,7 +193,6 @@ pub const DiskOpOutcome = union(enum) {
     crash_now,
 };
 
-/// Fixed-width, SBTR-serializable step-scoped fault directive.
 pub const StepFaultPlan = extern struct {
     pub const no_oom: u16 = std.math.maxInt(u16);
 
@@ -285,12 +262,10 @@ pub const StepFaultPlan = extern struct {
         };
     }
 
-    /// Alias for `withClock` emphasizing independent monotonic and wall deltas.
     pub fn withClockDeltas(mono_delta_ns: u64, wall_delta_ns: i64) StepFaultPlan {
         return withClock(mono_delta_ns, wall_delta_ns);
     }
 
-    /// Returns a copy of `self` with both clock deltas updated.
     pub fn andClock(self: StepFaultPlan, mono_delta_ns: u64, wall_delta_ns: i64) StepFaultPlan {
         var out = self;
         out.mono_delta_ns = mono_delta_ns;
@@ -298,28 +273,24 @@ pub const StepFaultPlan = extern struct {
         return out;
     }
 
-    /// Returns a copy of `self` with `mono_delta_ns` updated.
     pub fn andMonoDelta(self: StepFaultPlan, mono_delta_ns: u64) StepFaultPlan {
         var out = self;
         out.mono_delta_ns = mono_delta_ns;
         return out;
     }
 
-    /// Returns a copy of `self` with `wall_delta_ns` updated.
     pub fn andWallDelta(self: StepFaultPlan, wall_delta_ns: i64) StepFaultPlan {
         var out = self;
         out.wall_delta_ns = wall_delta_ns;
         return out;
     }
 
-    /// Returns a copy of `self` with step-scoped OOM fault targeting updated.
     pub fn andOom(self: StepFaultPlan, nth_alloc: ?u16) StepFaultPlan {
         var out = self;
         out.oom_on_nth_alloc = nth_alloc orelse no_oom;
         return out;
     }
 
-    /// Returns a copy of `self` with a stream fault on `.any` channel updated.
     pub fn andStreamFault(
         self: StepFaultPlan,
         kind: StreamFaultKind,
@@ -329,7 +300,6 @@ pub const StepFaultPlan = extern struct {
         return self.andChannelStreamFault(.any, kind, target_op, max_bytes);
     }
 
-    /// Returns a copy of `self` with a channel-scoped stream fault updated.
     pub fn andChannelStreamFault(
         self: StepFaultPlan,
         channel: StreamChannel,
@@ -345,7 +315,6 @@ pub const StepFaultPlan = extern struct {
         return out;
     }
 
-    /// Returns a copy of `self` with a disk fault updated.
     pub fn andDiskFault(
         self: StepFaultPlan,
         kind: DiskFaultKind,
@@ -394,8 +363,6 @@ pub const StepFaultPlan = extern struct {
         };
     }
 
-    /// Strips fault directives that were not reached according to `odometer`,
-    /// normalizing unknown fault tags and reserved bytes in O(1).
     pub fn stripUnreached(self: StepFaultPlan, odometer: StepOdometer) StepFaultPlan {
         var out = self;
         out._reserved = 0;
@@ -423,7 +390,6 @@ pub const StepFaultPlan = extern struct {
         return out;
     }
 
-    /// Encodes the 32-byte plan in explicit little-endian wire order for portable SBTR storage.
     pub fn toBytes(self: StepFaultPlan) [32]u8 {
         var out: [32]u8 = @splat(0);
         std.mem.writeInt(u64, out[0..8], self.mono_delta_ns, .little);
@@ -440,7 +406,6 @@ pub const StepFaultPlan = extern struct {
         return out;
     }
 
-    /// Decodes a 32-byte little-endian SBTR fault plan.
     pub fn fromBytes(bytes: [32]u8) StepFaultPlan {
         return .{
             .mono_delta_ns = std.mem.readInt(u64, bytes[0..8], .little),
@@ -458,16 +423,11 @@ pub const StepFaultPlan = extern struct {
     }
 };
 
-/// Additional step-scoped directional stream fault rule attached via
-/// `StepFaultCursor.addStreamFaultRule` / `Env.addStreamFaultRule` to inject
-/// multiple distinct or repeated stream faults within a single step.
 pub const StreamFaultRule = struct {
     channel: StreamChannel = .any,
     kind: StreamFaultKind = .none,
     target_op: u16 = 0,
     max_bytes: u32 = std.math.maxInt(u32),
-    /// Number of additional consecutive operations after `target_op` on
-    /// `channel` that also trigger this fault (`0` = fire on `target_op` only).
     repeat_extra: u8 = 0,
 };
 
@@ -481,7 +441,6 @@ fn streamOutcomeFor(kind: StreamFaultKind, max_bytes: u32) StreamOpOutcome {
     };
 }
 
-/// Step-local cursor evaluating pure stream and disk fault decisions.
 pub const StepFaultCursor = struct {
     pub const max_extra_stream_rules = 8;
 
@@ -557,11 +516,6 @@ pub const StepFaultCursor = struct {
     }
 };
 
-/// Step-local fault reader pairing a `StepFaultCursor` with its own
-/// `StepOdometer`. Pure `Model.step` implementations can accept
-/// `*StepFaultReader` to evaluate stream and disk faults without manually
-/// managing an odometer, while runners can inspect `odometer` after the step
-/// to track model-tier fault reachability.
 pub const StepFaultReader = struct {
     cursor: StepFaultCursor = .{},
     odometer: StepOdometer = .{},
@@ -624,9 +578,6 @@ pub const StepFaultReader = struct {
     }
 };
 
-/// Step-scoped wrapper over `std.testing.FailingAllocator` that resets its
-/// per-step allocation attempt counter via `armStep(?u16)` / `disarm()` while
-/// preserving cumulative allocation/deallocation byte accounting across the run.
 pub const StepFailingAllocator = struct {
     inner: std.testing.FailingAllocator,
     odometer: ?*StepOdometer = null,
@@ -647,11 +598,6 @@ pub const StepFailingAllocator = struct {
         self.odometer = null;
     }
 
-    /// Arms a 0-based allocation failure from allocation attempt `fail_on_nth_alloc`
-    /// onward for the current step (sticky until `disarm()` or the next `armStep()`,
-    /// matching `std.testing.FailingAllocator`). Growing `resize`/`remap` calls always
-    /// return `false`/`null` (armed or unarmed) so `StepOdometer.alloc_ops` and replay
-    /// remain identical across armed, unarmed, and shrunken runs.
     pub fn armStep(self: *StepFailingAllocator, fail_on_nth_alloc: ?u16) void {
         const normalized: ?u16 = if (fail_on_nth_alloc) |idx|
             (if (idx == StepFaultPlan.no_oom) null else idx)
@@ -667,9 +613,6 @@ pub const StepFailingAllocator = struct {
         self.inner.resize_fail_index = std.math.maxInt(usize);
     }
 
-    /// Disarms step-scoped allocation failures for subsequent allocations without
-    /// clearing `hasInducedFailure()` from the completed step (which is reset by
-    /// the next `armStep()`).
     pub fn disarm(self: *StepFailingAllocator) void {
         self.step_armed_fail_index = null;
         self.step_alloc_attempts = 0;
@@ -774,9 +717,6 @@ pub const StepFailingAllocator = struct {
     }
 };
 
-/// High-watermark configuration for paired `Model.initNearLimit(cfg)` and
-/// `SUT.initNearLimit(cfg)` constructors to exercise counter wraparound and
-/// table-capacity boundaries within a few steps.
 pub const NearLimitConfig = struct {
     u32_id_start: u32 = std.math.maxInt(u32) - 2,
     u64_incarnation_start: u64 = std.math.maxInt(u64) - 2,
@@ -795,9 +735,6 @@ pub const NearLimitConfig = struct {
     }
 };
 
-/// Concrete, zero-heap deterministic environment seam owning `VirtualClock`,
-/// `std.Random.SplitMix64`, `StepFailingAllocator`, `StepFaultCursor`, and
-/// `StepOdometer`. Keep `Env` pinned in place once `allocator()` is handed out.
 pub const Env = struct {
     clock: VirtualClock = .{},
     prng: std.Random.SplitMix64,
@@ -807,9 +744,6 @@ pub const Env = struct {
 
     pub const Config = struct {
         seed: u64 = 0x517e_ba70_d37e_5eed,
-        /// Defaults to `std.testing.allocator` inside `zig test` binaries when `null`.
-        /// Non-test executables (such as standalone fuzzer or child replay runners)
-        /// must supply an explicit backing allocator.
         backing_allocator: ?std.mem.Allocator = null,
         initial_mono_ns: u64 = 0,
         initial_wall_ns: i64 = 0,
@@ -833,8 +767,6 @@ pub const Env = struct {
         return init(.{ .seed = seed });
     }
 
-    /// Resets the step-local odometer, advances the dual clock by `plan`'s
-    /// deltas, and arms the step-scoped allocator and I/O fault cursor.
     pub fn beginStep(self: *Env, plan: StepFaultPlan) void {
         self.odometer.reset();
         self.clock.advance(plan.mono_delta_ns, plan.wall_delta_ns);
@@ -843,8 +775,6 @@ pub const Env = struct {
         self.alloc.armStep(plan.oomIndex());
     }
 
-    /// Disarms the step-scoped allocator after a step completes and returns
-    /// the recorded `StepOdometer` snapshot (including `oom_injected`) for that step.
     pub fn endStep(self: *Env) StepOdometer {
         if (self.alloc.hasInducedFailure()) {
             self.odometer.oom_injected = true;
@@ -891,10 +821,6 @@ pub const Env = struct {
         return self.faults.nextDiskOp(&self.odometer);
     }
 
-    /// Returns a `SimIo` adapter bound to this `Env`'s `VirtualClock`.
-    /// Note: inside `ShadowRunner`, `Sut.step` must not mutate `env.clock`
-    /// directly (`sut_clock_mutation` invariant); use a standalone `VirtualClock`
-    /// with `SimIo.init(&clock)` when driving `std.Io.sleep` retry loops.
     pub fn simIo(self: *Env) SimIo {
         return SimIo.init(&self.clock);
     }
@@ -909,8 +835,6 @@ pub const HostPolicyCounters = sim_io.HostPolicyCounters;
 pub const isLoopbackIp = sim_io.isLoopbackIp;
 pub const SimIo = sim_io.SimIo;
 
-/// Re-exports `std.testing.checkAllAllocationFailures` for exhaustive
-/// allocation-failure testing over deterministic test functions.
 pub const checkAllAllocationFailures = std.testing.checkAllAllocationFailures;
 
 test "VirtualClock forward monotonic and signed wall-clock jumps" {
@@ -919,7 +843,6 @@ test "VirtualClock forward monotonic and signed wall-clock jumps" {
     try std.testing.expectEqual(@as(u64, 1_500), clock.nowMonoNs());
     try std.testing.expectEqual(@as(i64, 1_699_999_998_000_000_000), clock.nowWallNs());
 
-    // Saturating bounds on extreme jumps
     clock.advance(std.math.maxInt(u64), std.math.minInt(i64));
     clock.jumpWall(std.math.minInt(i64));
     try std.testing.expectEqual(std.math.maxInt(u64), clock.nowMonoNs());
@@ -953,18 +876,14 @@ test "Env step-scoped OOM, stream/disk faults, and StepOdometer stripUnreached" 
     const first_buf = try a.alloc(u8, 16);
     defer a.free(first_buf);
 
-    // Growing resize fails when armed
     try std.testing.expect(!a.resize(first_buf, 32));
 
-    // Second allocation in this step must fail with OutOfMemory
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 32));
     try std.testing.expect(env.alloc.hasInducedFailure());
 
-    // Stream op 0 hits partial(7); stream op 1 is allowed
     try std.testing.expectEqual(StreamOpOutcome{ .allow = 7 }, env.nextStreamOp());
     try std.testing.expectEqual(StreamOpOutcome{ .allow = std.math.maxInt(usize) }, env.nextStreamOp());
 
-    // Disk op 0 is allowed; disk op 1 hits fsync_err
     try std.testing.expectEqual(DiskOpOutcome.allow, env.nextDiskOp());
     try std.testing.expectEqual(DiskOpOutcome.fsync_err, env.nextDiskOp());
 
@@ -981,7 +900,6 @@ test "Env step-scoped OOM, stream/disk faults, and StepOdometer stripUnreached" 
     try std.testing.expectEqual(plan, plan.stripUnreached(odo1));
     try std.testing.expectEqual(plan, StepFaultPlan.fromBytes(plan.toBytes()));
 
-    // Unreached fault targets and unknown fault tags get normalized cleanly
     const unreached_plan = StepFaultPlan{
         .oom_on_nth_alloc = 5,
         .stream_fault_kind = 99,
@@ -1013,13 +931,10 @@ test "StepFailingAllocator counts failed backing allocations toward armed op ind
     env.beginStep(plan);
     const a = env.allocator();
 
-    // Op 0 exceeds backing FBA capacity and fails in the backing allocator (not induced).
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 64));
     try std.testing.expect(!env.alloc.hasInducedFailure());
     try std.testing.expect(!env.odometer.oom_injected);
 
-    // Op 1 fits in backing FBA capacity (8 bytes <= 32 bytes), so it must fail due to
-    // the armed fault at op 1 rather than shifting the armed failure to op 2.
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 8));
     try std.testing.expect(env.alloc.hasInducedFailure());
 
@@ -1092,28 +1007,20 @@ test "StepFailingAllocator blocks growing resize when armed while allowing shrin
 test "StepFaultPlan directional channels and multi-fault StreamFaultRule evaluation" {
     var env = Env.initSeeded(0x1111_2222);
 
-    // 1. Channel-scoped StepFaultPlan round-trips through toBytes/fromBytes and isolates read vs write.
     const plan = StepFaultPlan.withChannelStreamFault(.read, .rst, 1, 0);
     try std.testing.expectEqual(StreamChannel.read, plan.streamChannel());
     try std.testing.expectEqual(plan, StepFaultPlan.fromBytes(plan.toBytes()));
 
-    // Attach extra directional rules: write op 0 partial(3), read op 0..1 would_block
-    // (overlaps primary plan on read op 1, where primary plan .rst must take precedence).
     try env.beginStepWithStreamRules(plan, &.{
         .{ .channel = .write, .kind = .partial, .target_op = 0, .max_bytes = 3 },
         .{ .channel = .read, .kind = .would_block, .target_op = 0, .repeat_extra = 1 },
         .{ .channel = .write, .kind = .peer_eof, .target_op = 2 },
     });
 
-    // Write op 0 hits partial(3) without disturbing read op counter.
     try std.testing.expectEqual(StreamOpOutcome{ .allow = 3 }, env.nextStreamOpOn(.write));
-    // Read op 0 hits extra rule would_block.
     try std.testing.expectEqual(StreamOpOutcome.would_block, env.nextStreamOpOn(.read));
-    // Write op 1 is allowed.
     try std.testing.expectEqual(StreamOpOutcome{ .allow = std.math.maxInt(usize) }, env.nextStreamOpOn(.write));
-    // Read op 1 hits primary plan .rst.
     try std.testing.expectEqual(StreamOpOutcome.rst, env.nextStreamOpOn(.read));
-    // Write op 2 hits extra rule .peer_eof.
     try std.testing.expectEqual(StreamOpOutcome.peer_eof, env.nextStreamOpOn(.write));
 
     const odo = env.endStep();
@@ -1125,7 +1032,6 @@ test "StepFaultPlan directional channels and multi-fault StreamFaultRule evaluat
     try std.testing.expect(odo.reachedStreamOn(.write, 2));
     try std.testing.expectEqual(plan, plan.stripUnreached(odo));
 
-    // Unreached read fault gets stripped cleanly (including resetting stream_channel to .any).
     const unreached_read = StepFaultPlan.withChannelStreamFault(.read, .rst, 5, 0);
     const stripped = unreached_read.stripUnreached(odo);
     try std.testing.expectEqual(StreamFaultKind.none, stripped.streamKind());
@@ -1144,7 +1050,6 @@ test "Env.beginStepWithStreamRules is atomic on RuleCapacityExceeded" {
         error.RuleCapacityExceeded,
         env.beginStepWithStreamRules(.{ .mono_delta_ns = 999 }, &too_many),
     );
-    // Clock and odometer must remain untouched after error.
     try std.testing.expectEqual(@as(u64, 42), env.clock.nowMonoNs());
     try std.testing.expectEqual(@as(u32, 1), env.odometer.stream_read_ops);
 }
@@ -1166,7 +1071,6 @@ test "StepFaultPlan chainable builders combine clock, OOM, stream, and disk dire
     try std.testing.expectEqual(@as(u16, 3), combined.disk_target_op);
     try std.testing.expectEqual(@as(u16, 128), combined.disk_max_bytes);
 
-    // Chaining overrides only the targeted fields and leaves all others intact.
     const updated = combined
         .andMonoDelta(5_000)
         .andWallDelta(500)
@@ -1183,13 +1087,11 @@ test "StepFaultPlan chainable builders combine clock, OOM, stream, and disk dire
     try std.testing.expectEqual(@as(u16, 3), updated.disk_target_op);
     try std.testing.expectEqual(@as(u16, 128), updated.disk_max_bytes);
 
-    // andClock updates both deltas on an existing fault plan.
     const oom_with_clock = StepFaultPlan.withOom(0).andClock(42, -7);
     try std.testing.expectEqual(@as(u64, 42), oom_with_clock.mono_delta_ns);
     try std.testing.expectEqual(@as(i64, -7), oom_with_clock.wall_delta_ns);
     try std.testing.expectEqual(@as(?u16, 0), oom_with_clock.oomIndex());
 
-    // Round-trip through SBTR 32-byte wire representation.
     try std.testing.expectEqual(combined, StepFaultPlan.fromBytes(combined.toBytes()));
 }
 
@@ -1201,11 +1103,9 @@ test "StepFaultReader owns per-step odometer and tracks planned stream/disk faul
     try std.testing.expect(!reader.reachedPlannedStreamFault());
     try std.testing.expect(!reader.reachedPlannedDiskFault());
 
-    // Write-channel op does not advance read-channel target or reach the read fault.
     try std.testing.expectEqual(StreamOpOutcome{ .allow = std.math.maxInt(usize) }, reader.nextStreamOpOn(.write));
     try std.testing.expect(!reader.reachedPlannedStreamFault());
 
-    // Read op 0 allowed; read op 1 hits .rst and marks the planned stream fault reached.
     try std.testing.expectEqual(StreamOpOutcome{ .allow = std.math.maxInt(usize) }, reader.nextStreamOpOn(.read));
     try std.testing.expect(!reader.reachedPlannedStreamFault());
     try std.testing.expectEqual(StreamOpOutcome.rst, reader.nextStreamOpOn(.read));
@@ -1214,11 +1114,9 @@ test "StepFaultReader owns per-step odometer and tracks planned stream/disk faul
     try std.testing.expectEqual(@as(u32, 2), reader.odometer.stream_read_ops);
     try std.testing.expectEqual(@as(u32, 1), reader.odometer.stream_write_ops);
 
-    // Disk op 0 hits .fsync_err and marks planned disk fault reached.
     try std.testing.expectEqual(DiskOpOutcome.fsync_err, reader.nextDiskOp());
     try std.testing.expect(reader.reachedPlannedDiskFault());
 
-    // Reset clears both cursor and odometer state.
     reader.reset(.none);
     try std.testing.expectEqual(@as(u32, 0), reader.odometer.stream_ops);
     try std.testing.expectEqual(@as(u32, 0), reader.odometer.disk_ops);

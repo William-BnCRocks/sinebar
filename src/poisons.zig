@@ -1,8 +1,5 @@
 const std = @import("std");
 
-/// Deterministic byte cursor for total, infallible mapping of fuzz or PRNG bytes
-/// into hostile domain values. When input bytes are exhausted, draws deterministic
-/// fallback bytes from a SplitMix64 mixer seeded by the input length.
 pub const ByteCursor = struct {
     bytes: []const u8,
     pos: usize = 0,
@@ -30,7 +27,6 @@ pub const ByteCursor = struct {
         return @truncate(self.fallback.next());
     }
 
-    /// Reads any integer type `T` (including non-byte-aligned bit widths such as `u1`..`u128`).
     pub fn nextInt(self: *ByteCursor, comptime T: type) T {
         const info = @typeInfo(T);
         comptime std.debug.assert(info == .int);
@@ -57,8 +53,6 @@ pub const ByteCursor = struct {
     }
 };
 
-/// Canonical hostile `f32` pool covering `NaN` (quiet + payload), `±Inf`, `±0.0`,
-/// subnormals, sub-pixel geometry edges, and finite extremes.
 pub const f32_poisons = [_]f32{
     0.0,
     -0.0,
@@ -79,11 +73,9 @@ pub const f32_poisons = [_]f32{
     std.math.inf(f32),
     -std.math.inf(f32),
     std.math.nan(f32),
-    @bitCast(@as(u32, 0xffc0_0001)), // negative quiet NaN with payload
+    @bitCast(@as(u32, 0xffc0_0001)),
 };
 
-/// Canonical hostile `f64` pool covering `NaN` (quiet + payload), `±Inf`, `±0.0`,
-/// subnormals, precision-boundary integers (`2^53 ± 1`), and finite extremes.
 pub const f64_poisons = [_]f64{
     0.0,
     -0.0,
@@ -93,8 +85,8 @@ pub const f64_poisons = [_]f64{
     -0.5,
     1.5,
     2.0,
-    9007199254740991.0, // 2^53 - 1
-    9007199254740992.0, // 2^53
+    9007199254740991.0,
+    9007199254740992.0,
     -9007199254740992.0,
     std.math.floatTrueMin(f64),
     -std.math.floatTrueMin(f64),
@@ -107,7 +99,7 @@ pub const f64_poisons = [_]f64{
     std.math.inf(f64),
     -std.math.inf(f64),
     std.math.nan(f64),
-    @bitCast(@as(u64, 0xfff8_0000_0000_0001)), // negative quiet NaN with payload
+    @bitCast(@as(u64, 0xfff8_0000_0000_0001)),
 };
 
 fn clampToInt(comptime T: type, comptime val: comptime_int) T {
@@ -118,10 +110,6 @@ fn clampToInt(comptime T: type, comptime val: comptime_int) T {
     return @intCast(val);
 }
 
-/// Returns a deterministic hostile boundary pool for any integer type `T`
-/// (`0`, `1`, `2`, `maxInt - 2`, `maxInt - 1`, `maxInt`, plus signed `minInt`,
-/// `minInt + 1`, `-2`, `-1` or unsigned half-range wraparound pivots).
-/// Safely clamps values for narrow integer widths (e.g. `u1`, `i2`, `u8`, `i8`).
 pub fn intPoisons(comptime T: type) [10]T {
     const info = @typeInfo(T);
     comptime std.debug.assert(info == .int);
@@ -157,37 +145,31 @@ pub fn intPoisons(comptime T: type) [10]T {
     }
 }
 
-/// Hostile UTF-8 and raw byte-frame slices: empty, NUL-embedded, non-ASCII
-/// whitespace/control/unassigned codepoints (`U+0085` NEL, `U+200B` ZWSP,
-/// `U+0378` unassigned), overlong encodings, lone continuations, surrogate halves,
-/// truncated multi-byte sequences, and 255/256/257-byte boundary frames.
 pub const utf8_and_frame_poisons = [_][]const u8{
     "",
     "\x00",
     "a\x00b",
-    "\xc2\x85", // U+0085 (NEXT LINE)
-    "\xe2\x80\x8b", // U+200B (ZERO WIDTH SPACE)
-    "\xcd\xb8", // U+0378 (unassigned codepoint)
-    "\xef\xbb\xbf", // UTF-8 BOM
-    "\x80", // lone continuation byte
-    "\xc0\xaf", // overlong '/'
-    "\xe0\x80\xaf", // 3-byte overlong '/'
-    "\xed\xa0\x80", // UTF-16 high surrogate half U+D800
-    "\xed\xbf\xbf", // UTF-16 low surrogate half U+DFFF
-    "\xc2", // truncated 2-byte sequence
-    "\xe2\x82", // truncated 3-byte sequence
-    "\xf0\x9f\x92", // truncated 4-byte sequence
-    "\xf4\x90\x80\x80", // above U+10FFFF
-    "\xff\xfe\xfd\xfc", // invalid 0xFF..0xFC header bytes
+    "\xc2\x85",
+    "\xe2\x80\x8b",
+    "\xcd\xb8",
+    "\xef\xbb\xbf",
+    "\x80",
+    "\xc0\xaf",
+    "\xe0\x80\xaf",
+    "\xed\xa0\x80",
+    "\xed\xbf\xbf",
+    "\xc2",
+    "\xe2\x82",
+    "\xf0\x9f\x92",
+    "\xf4\x90\x80\x80",
+    "\xff\xfe\xfd\xfc",
     &@as([255]u8, @splat('a')),
     &@as([256]u8, @splat('a')),
     &@as([257]u8, @splat('a')),
-    (&@as([255]u8, @splat('a'))) ++ "\xc3\xa9", // 257-byte valid UTF-8 crossing 256-byte boundary
-    (&@as([255]u8, @splat('a'))) ++ "\xc3", // 256-byte truncated UTF-8 at exact 256-byte boundary
+    (&@as([255]u8, @splat('a'))) ++ "\xc3\xa9",
+    (&@as([255]u8, @splat('a'))) ++ "\xc3",
 };
 
-/// Boundary frame lengths (`0`, `1`, `2`, `63..65`, `127..129`, `255..257`,
-/// `1023..1025`, `4095..4097`, `16383..16385`, `65535..65536`).
 pub const boundary_lengths = [_]usize{
     0,     1,     2,
     63,    64,    65,
@@ -199,8 +181,6 @@ pub const boundary_lengths = [_]usize{
     65535, 65536,
 };
 
-/// Infallibly decodes a hostile or arbitrary `f32` from `cursor` (biasing 75%
-/// toward `f32_poisons` and 25% toward raw bit patterns).
 pub fn decodeF32(cursor: *ByteCursor) f32 {
     const selector = cursor.nextU8();
     if ((selector & 0x3) != 0) {
@@ -209,8 +189,6 @@ pub fn decodeF32(cursor: *ByteCursor) f32 {
     return @bitCast(cursor.nextInt(u32));
 }
 
-/// Infallibly decodes a hostile or arbitrary `f64` from `cursor` (biasing 75%
-/// toward `f64_poisons` and 25% toward raw bit patterns).
 pub fn decodeF64(cursor: *ByteCursor) f64 {
     const selector = cursor.nextU8();
     if ((selector & 0x3) != 0) {
@@ -219,8 +197,6 @@ pub fn decodeF64(cursor: *ByteCursor) f64 {
     return @bitCast(cursor.nextInt(u64));
 }
 
-/// Infallibly decodes an integer of type `T` from `cursor` (biasing 75% toward
-/// `intPoisons(T)` and 25% toward full-width decoded integers).
 pub fn decodeInt(comptime T: type, cursor: *ByteCursor) T {
     const pool = comptime intPoisons(T);
     const selector = cursor.nextU8();
@@ -230,8 +206,6 @@ pub fn decodeInt(comptime T: type, cursor: *ByteCursor) T {
     return cursor.nextInt(T);
 }
 
-/// Selects a hostile UTF-8 or boundary-length frame slice from `utf8_and_frame_poisons`,
-/// or copies a bounded hostile byte frame into `out_buf`.
 pub fn decodeFrame(cursor: *ByteCursor, out_buf: []u8) []const u8 {
     const selector = cursor.nextU8();
     if ((selector & 0x1) == 0 or out_buf.len == 0) {

@@ -1,8 +1,6 @@
 const std = @import("std");
 const sinebar = @import("sinebar");
 
-/// Generic allocator-backed key-value store with a bounded byte budget and
-/// transactional `put` rollback under multi-allocation OOMs.
 pub const BoundedKvStore = struct {
     pub const Entry = struct {
         key: []u8,
@@ -31,9 +29,6 @@ pub const BoundedKvStore = struct {
         self.* = undefined;
     }
 
-    /// Inserts or replaces `key -> value` atomically. Performs up to 3 allocations
-    /// (backing slice growth, cloned key, cloned value); if any allocation fails,
-    /// frees partial allocations and leaves existing entries and byte accounting intact.
     pub fn put(self: *BoundedKvStore, key: []const u8, value: []const u8) !void {
         const entry_bytes = std.math.add(usize, key.len, value.len) catch return error.PayloadTooLarge;
         if (entry_bytes > self.max_payload_bytes) return error.PayloadTooLarge;
@@ -124,7 +119,6 @@ fn checkStoreWorkload(allocator: std.mem.Allocator) !void {
     try store.put("beta", "two-hundred");
     try store.verifyInvariant();
 
-    // Replace existing key
     try store.put("alpha", "updated-alpha-payload");
     try store.verifyInvariant();
 
@@ -150,14 +144,12 @@ test "alloc_store step-scoped OOM preserves pre-step state and odometer counts" 
     var store = BoundedKvStore.init(env.allocator(), 128);
     defer store.deinit();
 
-    // Step 0: clean insert
     env.beginStep(.none);
     try store.put("k1", "v1");
     const odo0 = env.endStep();
     try std.testing.expect(odo0.alloc_ops >= 3);
     try store.verifyInvariant();
 
-    // Step 1: fail on the 2nd allocation inside put("k2", "v2")
     env.beginStep(sinebar.env.StepFaultPlan.withOom(1));
     try std.testing.expectError(error.OutOfMemory, store.put("k2", "v2"));
     const odo1 = env.endStep();
@@ -167,7 +159,6 @@ test "alloc_store step-scoped OOM preserves pre-step state and odometer counts" 
     try std.testing.expect(store.get("k2") == null);
     try store.verifyInvariant();
 
-    // Step 2: subsequent step succeeds cleanly once OOM is disarmed
     env.beginStep(.none);
     try store.put("k2", "v2");
     _ = env.endStep();

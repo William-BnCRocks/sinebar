@@ -3,7 +3,6 @@ const env = @import("env.zig");
 const trace = @import("trace.zig");
 const bfs = @import("bfs.zig");
 
-/// Terminal outcome of an offline trace-conformance check.
 pub const ConformanceStatus = enum {
     passed,
     decode_error,
@@ -15,38 +14,22 @@ pub const ConformanceStatus = enum {
     transition_violation,
 };
 
-/// Optional compile-time override for `Model.step` parameter ordering when a
-/// generic or overlapping signature cannot be disambiguated automatically.
-/// Declare `pub const conformance_step_order = .bfs;` (or `.shadow`) on `Model`
-/// to override `.auto`.
 pub const StepOrder = enum {
     auto,
     bfs,
     shadow,
 };
 
-/// Configuration for offline `.sbtr` / step-stream conformance checking.
 pub fn ConformanceConfig(comptime State: type) type {
     return struct {
-        /// Optional override for the model's initial state (`Model.init()` is used when `null`).
         initial_state: ?State = null,
-        /// Initial monotonic clock in nanoseconds for models that inspect `VirtualClock`.
         initial_mono_ns: u64 = 0,
-        /// Initial signed wall clock in nanoseconds for models that inspect `VirtualClock`.
         initial_wall_ns: i64 = 0,
-        /// When `true`, any event observed after `Model.isTerminal(&state)` returns `true`
-        /// fails with `.after_terminal`.
         reject_after_terminal: bool = true,
-        /// Optional upper bound on how many steps to validate from the trace (`null` = all steps).
         max_steps: ?usize = null,
     };
 }
 
-/// Diagnostic result returned by `checkSbtrBytes`, `checkSteps`, and `TraceConformanceChecker`.
-///
-/// Lifetime note: `failed_invariant` and `error_name` follow the same static-slice
-/// contract as `bfs.zig` (`inv_*` declaration names, `@errorName(...)`, or static
-/// strings returned by `Model.checkInvariants` / `Model.checkTransition`).
 pub fn ConformanceResult(comptime State: type, comptime Action: type) type {
     const Step = trace.TraceStep(Action);
     return struct {
@@ -243,9 +226,6 @@ fn invokeModelStep(
     } else if (comptime fn_info.param_types.len == 3) {
         const raw1 = fn_info.param_types[1];
         const raw2 = fn_info.param_types[2];
-        // Inspect raw optional param types before defaulting any `anytype` (`null`) slots so
-        // both BFS `(state, action, ctx)` and ShadowRunner `(state, ctx, action)` dispatch cleanly,
-        // while failing closed at compile time when a signature matches both orders.
         const bfs_ok = comptime (raw1 == null or raw1 == ActionT) and (raw2 == null or isContextParamType(raw2));
         const shadow_ok = comptime (raw1 == null or isContextParamType(raw1)) and (raw2 == null or raw2 == ActionT);
         const use_bfs = comptime switch (explicit_order) {
@@ -281,9 +261,6 @@ fn invokeModelStep(
         const raw1 = fn_info.param_types[1];
         const raw2 = fn_info.param_types[2];
         const raw3 = fn_info.param_types[3];
-        // Inspect raw optional param types first:
-        // - BFS order: `(state, action, clock, faults)`
-        // - ShadowRunner order: `(state, clock, faults, action)`
         const bfs_ok = comptime (raw1 == null or raw1 == ActionT) and
             (raw2 == null or isClockParamType(raw2)) and
             (raw3 == null or isFaultParamType(raw3));
@@ -328,14 +305,6 @@ fn invokeModelStep(
     }
 }
 
-/// Incremental, zero-allocation offline trace-conformance observer.
-///
-/// Validates each observed `TraceStep(Action)` against `Model.step`,
-/// `Model.inv_*` / `Model.checkInvariants`, `Model.checkTransition`, and
-/// `Model.isTerminal` without requiring `Model.actions` or a live `SUT`.
-///
-/// `Model.State` must be a pure value type without mutable pointers or slices
-/// so tentative transitions and pre-step snapshots are strictly isolated.
 pub fn TraceConformanceChecker(comptime Model: type, comptime Action: type) type {
     comptime {
         if (!@hasDecl(Model, "State")) {
@@ -389,19 +358,14 @@ pub fn TraceConformanceChecker(comptime Model: type, comptime Action: type) type
             return self;
         }
 
-        /// Returns `true` when `max_steps` is configured and `steps_validated` has reached it.
         pub fn stepLimitReached(self: @This()) bool {
             return if (self.max_steps) |limit| self.steps_validated >= limit else false;
         }
 
-        /// Observes a single trace step. Returns `true` if the step conformed
-        /// and checking may continue, or `false` if this step (or an earlier
-        /// step) diverged from the model or `max_steps` has been reached.
         pub fn observeStep(self: *@This(), step: Step) bool {
             return self.observeStepAtOffset(step, null);
         }
 
-        /// Same as `observeStep`, recording `byte_offset` on failure for `.sbtr` streams.
         pub fn observeStepAtOffset(self: *@This(), step: Step, byte_offset: ?usize) bool {
             if (self.status != .passed) return false;
             if (self.stepLimitReached()) return false;
@@ -482,8 +446,6 @@ pub fn TraceConformanceChecker(comptime Model: type, comptime Action: type) type
     };
 }
 
-/// Validates an in-memory slice of `TraceStep(Action)` against `Model` without
-/// heap allocation or `Model.actions`.
 pub fn checkSteps(
     comptime Model: type,
     comptime Action: type,
@@ -503,8 +465,6 @@ pub fn checkSteps(
     return checker.result(total_steps);
 }
 
-/// Streams a binary `SBTR` trace buffer (`sbtr_bytes`) record-by-record with
-/// zero heap allocation and validates every transition against `Model`.
 pub fn checkSbtrBytes(
     comptime Model: type,
     comptime Action: type,
@@ -525,8 +485,6 @@ pub fn checkSbtrBytes(
     }
 
     while (true) {
-        // Stop early on `max_steps` only when declared records remain unread; if the cap
-        // covers every declared record, let `iter.next()` run its EOF / trailing-byte check.
         if (config.max_steps) |limit| {
             if (checker.steps_validated >= limit and checker.steps_validated < iter.header.step_count) break;
         }
@@ -556,7 +514,6 @@ test "conformance: checkSbtrBytes validates production SBTR stream with zero hea
         close: void,
     };
 
-    // Intentionally omits `actions()` — pure passive PObserve model.
     const SessionModel = struct {
         pub const State = struct {
             opened: bool = false,
@@ -578,7 +535,7 @@ test "conformance: checkSbtrBytes validates production SBTR stream with zero hea
                 .open => |ep| {
                     if (state.opened) return false;
                     if (ep == 0) {
-                        state.epoch = 999; // tentative mutation must roll back on error
+                        state.epoch = 999;
                         return error.InvalidEpoch;
                     }
                     state.opened = true;
@@ -588,7 +545,7 @@ test "conformance: checkSbtrBytes validates production SBTR stream with zero hea
                 .commit => |ep| {
                     if (!state.opened) return error.NotOpen;
                     if (ep < state.epoch) {
-                        state.epoch = ep; // tentative mutation must roll back on false
+                        state.epoch = ep;
                         return false;
                     }
                     state.epoch = ep;
@@ -636,7 +593,6 @@ test "conformance: checkSbtrBytes validates production SBTR stream with zero hea
     const ok_str = try std.fmt.bufPrint(&fmt_buf, "{f}", .{ok});
     try std.testing.expectEqualStrings("conformance passed (steps=4)", ok_str);
 
-    // Step after terminal fails with .after_terminal at step 2.
     const after_term_steps = [_]Step{
         Step.init(.{ .open = 1 }),
         Step.init(.close),
@@ -649,7 +605,6 @@ test "conformance: checkSbtrBytes validates production SBTR stream with zero hea
     try std.testing.expect(term_res.failed_byte_offset != null);
     try std.testing.expectEqual(@as(usize, 2), term_res.steps_validated);
 
-    // Rejected transition (bool false) rolls back tentative state and clock deltas.
     var rej_checker = TraceConformanceChecker(SessionModel, Action).init(.{
         .initial_mono_ns = 100,
         .initial_wall_ns = 500,
@@ -663,7 +618,6 @@ test "conformance: checkSbtrBytes validates production SBTR stream with zero hea
     try std.testing.expectEqual(@as(u64, 125), rej_checker.clock.mono_ns);
     try std.testing.expectEqual(@as(i64, 510), rej_checker.clock.wall_ns);
 
-    // Step error (!bool error.InvalidEpoch) also rolls back tentative state and clock deltas.
     var err_checker = TraceConformanceChecker(SessionModel, Action).init(.{
         .initial_mono_ns = 200,
         .initial_wall_ns = 600,
@@ -713,7 +667,6 @@ test "conformance: distinguishes initial_invariant_violation, invariant_violatio
 
     const Step = trace.TraceStep(Action);
 
-    // 1. Initial invariant violation
     const init_bad = checkSteps(CounterModel, Action, &.{Step.init(.inc)}, .{
         .initial_state = .{ .count = 0, .bad_flag = true },
     });
@@ -721,7 +674,6 @@ test "conformance: distinguishes initial_invariant_violation, invariant_violatio
     try std.testing.expectEqualStrings("inv_not_corrupt", init_bad.failed_invariant.?);
     try std.testing.expectEqual(@as(?usize, null), init_bad.failed_step_index);
 
-    // 2. State invariant violation at step 1
     const inv_bad = checkSteps(CounterModel, Action, &.{
         Step.init(.inc),
         Step.init(.corrupt_state),
@@ -732,7 +684,6 @@ test "conformance: distinguishes initial_invariant_violation, invariant_violatio
     try std.testing.expectEqualStrings("inv_not_corrupt", inv_bad.failed_invariant.?);
     try std.testing.expect(inv_bad.final_state.?.bad_flag);
 
-    // 3. Two-state transition invariant violation at step 2
     const trans_bad = checkSteps(CounterModel, Action, &.{
         Step.init(.inc),
         Step.init(.inc),
@@ -795,7 +746,6 @@ test "conformance: supports 4-arg clock + StepFaultReader Model.step and max_ste
     try std.testing.expectEqual(@as(u32, 2), prefix.total_steps);
     try std.testing.expectEqual(@as(u64, 1_100), prefix.final_state.?.last_mono_ns);
 
-    // Incremental TraceConformanceChecker enforces max_steps and reports stepLimitReached().
     var inc = TraceConformanceChecker(TimedModel, Action).init(.{
         .initial_mono_ns = 1_000,
         .initial_wall_ns = 5_000,
@@ -822,22 +772,18 @@ test "conformance: checkSbtrBytes reports exact step index and byte offset on de
         }
     };
 
-    // 1. Bad header magic
     const bad_magic = checkSbtrBytes(SimpleModel, Action, "NOPE0000000000000000", .{});
     try std.testing.expectEqual(ConformanceStatus.decode_error, bad_magic.status);
     try std.testing.expectEqual(@as(?trace.TraceError, error.InvalidTraceMagic), bad_magic.decode_error);
     try std.testing.expectEqual(@as(?usize, 0), bad_magic.failed_byte_offset);
     try std.testing.expectEqual(@as(?SimpleModel.State, null), bad_magic.final_state);
 
-    // 2. Corrupt second record payload
     const Step = trace.TraceStep(Action);
     const steps = [_]Step{ Step.init(.a), Step.init(.b) };
     var buf: [256]u8 = undefined;
     const encoded = try trace.encodeTraceInto(Action, &steps, &buf);
     var corrupt_buf: [256]u8 = undefined;
     @memcpy(corrupt_buf[0..encoded.len], encoded);
-    // Record 0 is 4 (len) + 32 (fault_plan) + 2 (enum) = 38 bytes starting at offset 18.
-    // Record 1 starts at offset 56; corrupt its reserved fault_plan byte at 56 + 4 + 31 = 91.
     const rec1_offset: usize = trace.header_byte_len + 4 + trace.fault_plan_byte_len + 2;
     corrupt_buf[rec1_offset + 4 + 31] = 0xff;
 
@@ -849,7 +795,6 @@ test "conformance: checkSbtrBytes reports exact step index and byte offset on de
     try std.testing.expectEqual(@as(usize, 1), bad_rec.steps_validated);
     try std.testing.expectEqual(@as(u32, 1), bad_rec.final_state.?.n);
 
-    // 3. Trailing bytes after valid trace (both unlimited and exact max_steps == total_steps)
     var trailing_buf: [260]u8 = undefined;
     @memcpy(trailing_buf[0..encoded.len], encoded);
     trailing_buf[encoded.len] = 0x42;
@@ -864,12 +809,10 @@ test "conformance: checkSbtrBytes reports exact step index and byte offset on de
     try std.testing.expectEqual(@as(?trace.TraceError, error.TrailingTraceBytes), trailing_exact.decode_error);
     try std.testing.expectEqual(@as(?usize, encoded.len), trailing_exact.failed_byte_offset);
 
-    // Strict prefix (max_steps = 1 < 2) leaves record 1 and trailing bytes unread.
     const trailing_prefix = checkSbtrBytes(SimpleModel, Action, trailing_buf[0 .. encoded.len + 1], .{ .max_steps = 1 });
     try std.testing.expect(trailing_prefix.passed());
     try std.testing.expectEqual(@as(usize, 1), trailing_prefix.steps_validated);
 
-    // 4. 0-step trace with trailing byte and max_steps = 0 still checks EOF.
     const empty_steps = [_]Step{};
     const empty_encoded = try trace.encodeTraceInto(Action, &empty_steps, &buf);
     var empty_trailing: [64]u8 = undefined;
@@ -1036,7 +979,6 @@ test "conformance: supports generic anytype parameters, overlapping action types
     try std.testing.expectEqual(@as(u64, 50), g5.final_state.?.mono_ns);
     try std.testing.expect(g5.final_state.?.saw_rst);
 
-    // Overlapping Action == env.VirtualClock in ShadowRunner 4-arg order does not swap clock and action.
     const ClockActionModel = struct {
         pub const State = struct {
             seen_clock_mono: u64 = 0,
@@ -1061,7 +1003,6 @@ test "conformance: supports generic anytype parameters, overlapping action types
     try std.testing.expectEqual(@as(u64, 15), clk_res.final_state.?.seen_clock_mono);
     try std.testing.expectEqual(@as(u64, 99), clk_res.final_state.?.seen_action_mono);
 
-    // Explicit `conformance_step_order = .bfs` disambiguates `Action == env.StepFaultPlan` with `action: anytype`.
     const PlanActionBfsModel = struct {
         pub const conformance_step_order = .bfs;
         pub const State = struct {

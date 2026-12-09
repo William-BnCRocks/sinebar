@@ -84,7 +84,6 @@ pub fn JobQueueModel(comptime seeded_bugs: bool) type {
                         return error.SlotEmpty;
                     }
                     if (seeded_bugs and s.easy_guard_armed) {
-                        // Seeded Bug 1 (trivial): fires whenever promote runs while easy_guard_armed.
                         s.easy_bug_tripped = true;
                     }
                     s.promoted[slot] = true;
@@ -95,7 +94,6 @@ pub fn JobQueueModel(comptime seeded_bugs: bool) type {
                     s.last_mono_ns = now;
                     if (seeded_bugs and elapsed >= 100) {
                         for (0..max_slots) |i| {
-                            // Seeded Bug 2 (deep): requires submit(priority >= 10) -> promote -> tick(mono >= 100ns).
                             if (s.active[i] and s.promoted[i] and s.priority[i] >= 15) {
                                 s.priority_corrupted = true;
                                 break;
@@ -231,8 +229,6 @@ pub fn JobQueueSut(comptime seeded_bugs: bool) type {
                         self.rejections +|= 1;
                         return error.SlotEmpty;
                     };
-                    // Allocate replacement before freeing old entry so an injected OOM
-                    // leaves the existing job intact with zero leaks.
                     const updated = self.allocator.create(JobEntry) catch |err| {
                         self.oom_rollbacks +|= 1;
                         return err;
@@ -302,9 +298,9 @@ test "M3 exit gate: healthy JobQueueSut passes OOM-injected transitions with zer
         .{ .fault_plan = sinebar.StepFaultPlan.withOom(0), .action = .{ .promote = 7 } },
         .{ .action = .{ .promote = 7 } },
         .{ .fault_plan = .{ .mono_delta_ns = 250, .wall_delta_ns = -500 }, .action = .tick },
-        .{ .action = .{ .submit = .{ .slot = 99, .priority = 1 } } }, // expected InvalidSlot rejection
+        .{ .action = .{ .submit = .{ .slot = 99, .priority = 1 } } },
         .{ .action = .{ .cancel = 7 } },
-        .{ .action = .{ .cancel = 7 } }, // expected SlotEmpty rejection
+        .{ .action = .{ .cancel = 7 } },
     };
 
     const summary = Runner.runTrace(&steps, .{
@@ -315,7 +311,6 @@ test "M3 exit gate: healthy JobQueueSut passes OOM-injected transitions with zer
     try std.testing.expectEqual(@as(usize, 2), summary.oom_injections);
     try std.testing.expectEqual(@as(usize, 2), summary.expected_rejections);
 
-    // Also prove exhaustive allocation-failure safety via checkAllAllocationFailures.
     const alloc_probe = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var sut = try Sut.initNearLimit(allocator, .{});
@@ -346,8 +341,6 @@ test "M3 exit gate: two-bug 400-step trace shrinks to <= 5 steps preserving sign
         };
     }
 
-    // Plant an armed-and-disarmed Bug 1 trap so any shrink candidate that drops
-    // disarm_easy_guard alone collapses into inv_easy_guard instead of Bug 2.
     steps[30] = .{ .action = .arm_easy_guard };
     steps[95] = .{ .action = .{ .submit = .{ .slot = 5, .priority = 420 } } };
     steps[160] = .{ .action = .disarm_easy_guard };
@@ -369,12 +362,9 @@ test "M3 exit gate: two-bug 400-step trace shrinks to <= 5 steps preserving sign
     try std.testing.expect(shrunk.signature.eql(original_sig));
     try std.testing.expect(shrunk.shrunk_len <= 5);
     try std.testing.expectEqual(@as(usize, 3), shrunk.shrunk_len);
-    // Verify payload and clock-delta shrinking converged to minimal trigger thresholds.
     try std.testing.expectEqual(@as(u16, 10), shrunk.steps[0].action.submit.priority);
     try std.testing.expectEqual(@as(u64, 100), shrunk.steps[2].fault_plan.mono_delta_ns);
 
-    // Emit a runnable .zig regression test embedding the shrunken .sbtr trace
-    // (executed below via `zig test` with the `sinebar` and `fixture` module mappings).
     const replay_body =
         \\    const std = @import("std");
         \\    const sinebar = @import("sinebar");
@@ -406,7 +396,6 @@ test "M3 exit gate: two-bug 400-step trace shrinks to <= 5 steps preserving sign
     );
     defer alloc.free(emitted_zig);
 
-    // Skip spawning a nested native compiler when cross-compiling under an outer emulator.
     if (!shrink_options.is_native_target) return;
 
     var tmp = std.testing.tmpDir(.{});

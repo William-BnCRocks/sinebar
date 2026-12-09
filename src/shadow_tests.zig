@@ -129,8 +129,6 @@ test "ShadowRunner verifies paired initNearLimit, rejection projections, and OOM
                         self.rejections +|= 1;
                         return error.InvalidSlot;
                     }
-                    // Allocate replacement before freeing old slot so OOM leaves
-                    // the existing slot untouched and leaks zero bytes.
                     const fresh = self.allocator.create(u32) catch |err| {
                         self.oom_rollbacks +|= 1;
                         return err;
@@ -177,17 +175,12 @@ test "ShadowRunner verifies paired initNearLimit, rejection projections, and OOM
 
     const Runner = ShadowRunner(StoreModel, HeapSut, Action);
     const steps = [_]Runner.Step{
-        // Wrap u32_id_start (maxInt - 2) across maxInt -> 0.
         .{ .action = .bump_id },
         .{ .action = .bump_id },
         .{ .action = .bump_id },
-        // Invalid slot rejection must match both error and rejection counter.
         .{ .action = .{ .insert = .{ .slot = 99, .val = 42 } } },
-        // Removing empty slot 3 (near-limit filled 0..3) returns SlotEmpty.
         .{ .action = .{ .remove = 3 } },
-        // Inject OOM on first allocation during insert: must roll back cleanly with zero leaks.
         .{ .fault_plan = env.StepFaultPlan.withOom(0), .action = .{ .insert = .{ .slot = 0, .val = 777 } } },
-        // Subsequent unarmed insert succeeds and matches model.
         .{ .action = .{ .insert = .{ .slot = 3, .val = 55 } } },
         .{ .action = .{ .remove = 0 } },
     };
@@ -247,8 +240,6 @@ test "ShadowRunner detects OOM domain corruption, OOM allocation leaks, clock dr
         pub fn step(self: *Self, env_inst: *env.Env, action: Action) error{ WrongErr, OutOfMemory }!void {
             switch (action) {
                 .two_allocs => |v| {
-                    // Intentional leak bug: alloc 0 succeeds, alloc 1 fails with OOM,
-                    // and alloc 0 is never freed even though projected state stays unchanged.
                     const first = try self.allocator.create(u64);
                     first.* = v;
                     const second = try self.allocator.create(u64);
@@ -257,14 +248,12 @@ test "ShadowRunner detects OOM domain corruption, OOM allocation leaks, clock dr
                     self.a = v;
                 },
                 .fallback_alloc => |v| {
-                    // Gracefully recovers from injected OOM via allocation-free path.
                     if (self.allocator.create(u32)) |tmp| {
                         self.allocator.destroy(tmp);
                     } else |_| {}
                     self.b = v;
                 },
                 .record_time => {
-                    // Intentional bug: SUT illegally advances env_inst.clock by +1ns.
                     env_inst.clock.advance(1, 0);
                     self.ts = env_inst.clock.nowMonoNs();
                 },
@@ -280,7 +269,6 @@ test "ShadowRunner detects OOM domain corruption, OOM allocation leaks, clock dr
 
     const Runner = ShadowRunner(Model, Sut, Action);
 
-    // 1. Partial-allocation OOM leak caught directly in RunSummary despite unchanged projection.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const leak_steps = [_]Runner.Step{
@@ -291,7 +279,6 @@ test "ShadowRunner detects OOM domain corruption, OOM allocation leaks, clock dr
     try std.testing.expectEqual(FailureKind.oom_corruption, leak_res.signature().?.failure_kind);
     try std.testing.expectEqualStrings("oom_allocation_leak", leak_res.signature().?.failed_invariant_id);
 
-    // 2. OOM injection counted even when SUT recovers via allocation-free fallback.
     const fb_steps = [_]Runner.Step{
         .{ .fault_plan = env.StepFaultPlan.withOom(0), .action = .{ .fallback_alloc = 5 } },
     };
@@ -299,7 +286,6 @@ test "ShadowRunner detects OOM domain corruption, OOM allocation leaks, clock dr
     try std.testing.expect(fb_res.passed);
     try std.testing.expectEqual(@as(usize, 1), fb_res.oom_injections);
 
-    // 3. Runner catches illegal SUT clock mutation directly as a SUT-origin violation.
     const clk_steps = [_]Runner.Step{
         .{ .fault_plan = .{ .mono_delta_ns = 10 }, .action = .record_time },
     };
@@ -309,14 +295,12 @@ test "ShadowRunner detects OOM domain corruption, OOM allocation leaks, clock dr
     try std.testing.expectEqual(FailureOrigin.sut, clk_res.signature().?.origin);
     try std.testing.expectEqualStrings("sut_clock_mutation", clk_res.signature().?.failed_invariant_id);
 
-    // 4. Error-mismatch signatures distinguish expected model errors (ErrA vs ErrB).
     const err_a = Runner.runTrace(&.{.{ .action = .reject_a }}, .{}).signature().?;
     const err_b = Runner.runTrace(&.{.{ .action = .reject_b }}, .{}).signature().?;
     try std.testing.expect(!err_a.eql(err_b));
     try std.testing.expectEqualStrings("ErrA", err_a.expected_error_code);
     try std.testing.expectEqualStrings("ErrB", err_b.expected_error_code);
 
-    // 5. Projection-mismatch signatures distinguish differing struct fields (a vs b).
     const mis_a = Runner.runTrace(&.{.{ .action = .corrupt_a }}, .{}).signature().?;
     const mis_b = Runner.runTrace(&.{.{ .action = .corrupt_b }}, .{}).signature().?;
     try std.testing.expect(!mis_a.eql(mis_b));
@@ -361,7 +345,6 @@ test "ShadowRunner std.testing.fuzz bridge and runSeeded" {
 
     const Runner = ShadowRunner(CounterModel, CounterSut, Action);
 
-    // 1. Direct std.testing.fuzz bridge with corpus input.
     try std.testing.fuzz(
         Runner.FuzzContext{
             .allocator = std.testing.allocator,
@@ -371,7 +354,6 @@ test "ShadowRunner std.testing.fuzz bridge and runSeeded" {
         .{ .corpus = &.{&.{ 4, 0, 0, 0, 0x00, 0x05, 0x01, 0x03 }} },
     );
 
-    // 2. Seeded SplitMix64 generator run.
     const Gen = struct {
         fn next(_: void, prng: *std.Random.SplitMix64, _: usize) Runner.Step {
             const raw = prng.next();
@@ -476,9 +458,7 @@ test "ShadowRunner preserves oom_injected and model/SUT origin in FailureSignatu
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{ .allocator = allocator };
         }
-        pub fn deinit(_: *Self) void {
-            // Intentionally does not free `leaked_ptr` to exercise post-deinit leak detection.
-        }
+        pub fn deinit(_: *Self) void {}
         pub fn step(self: *Self, _: *env.Env, a: Action) error{Boom}!void {
             switch (a) {
                 .trigger_model_inv => self.model_broken = true,
@@ -489,7 +469,6 @@ test "ShadowRunner preserves oom_injected and model/SUT origin in FailureSignatu
                     } else |_| {}
                 },
                 .oom_or_plain_error => {
-                    // Attempts an allocation (triggering OOM when armed) and returns Boom either way.
                     if (self.allocator.create(u32)) |tmp| {
                         self.allocator.destroy(tmp);
                     } else |_| {}
@@ -510,7 +489,6 @@ test "ShadowRunner preserves oom_injected and model/SUT origin in FailureSignatu
                 .leaked = self.leaked,
             };
         }
-        // Non-function inv_* constant must be ignored by inv_* predicate discovery.
         pub const inv_ignored_const: u32 = 42;
 
         pub fn inv_shared(self: *const Self) bool {
@@ -520,7 +498,6 @@ test "ShadowRunner preserves oom_injected and model/SUT origin in FailureSignatu
 
     const Runner = ShadowRunner(Model, Sut, Action);
 
-    // 1. SUT-side inv_* is discovered and distinguished from identically-named Model inv_* via origin.
     const model_res = Runner.runTrace(&.{.{ .action = .trigger_model_inv }}, .{});
     const sut_res = Runner.runTrace(&.{.{ .action = .trigger_sut_inv }}, .{});
     try std.testing.expect(!model_res.passed);
@@ -533,8 +510,6 @@ test "ShadowRunner preserves oom_injected and model/SUT origin in FailureSignatu
     try std.testing.expectEqualStrings("inv_shared", sut_sig.failed_invariant_id);
     try std.testing.expect(!model_sig.eql(sut_sig));
 
-    // 2. Shrinking locks on oom_injected so Pass 4 cannot strip the OOM fault plan
-    //    when a non-OOM run produces the same error name.
     const oom_steps = [_]Runner.Step{
         .{ .fault_plan = env.StepFaultPlan.withOom(0), .action = .oom_or_plain_error },
     };
@@ -550,8 +525,6 @@ test "ShadowRunner preserves oom_injected and model/SUT origin in FailureSignatu
     try std.testing.expectEqual(@as(u16, 0), shrunk_oom.steps[0].fault_plan.oom_on_nth_alloc);
     try std.testing.expect(shrunk_oom.signature.oom_injected);
 
-    // 3. Earlier cleanly recovered OOM does not mislabel an unrelated post-deinit leak,
-    //    allowing shrinking to drop the irrelevant OOM step.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const leak_steps = [_]Runner.Step{
@@ -610,7 +583,6 @@ test "ShadowRunner detects silent SUT clock mutations and distinguishes nested s
         pub fn step(self: *Self, env_inst: *env.Env, action: Action) void {
             switch (action) {
                 .silent_clock_mutate => {
-                    // Mutates env_inst.clock without writing it to projected state.
                     env_inst.clock.advance(1000, -500);
                 },
                 .noop => {},
@@ -626,7 +598,6 @@ test "ShadowRunner detects silent SUT clock mutations and distinguishes nested s
 
     const Runner = ShadowRunner(Model, Sut, Action);
 
-    // 1. Silent SUT clock mutation is caught on step 0 even when projection is unchanged.
     const clk_steps = [_]Runner.Step{
         .{ .action = .silent_clock_mutate },
         .{ .action = .noop },
@@ -639,7 +610,6 @@ test "ShadowRunner detects silent SUT clock mutations and distinguishes nested s
     try std.testing.expectEqual(FailureOrigin.sut, clk_sig.origin);
     try std.testing.expectEqualStrings("sut_clock_mutation", clk_sig.failed_invariant_id);
 
-    // 2. Nested struct subfields emit distinct dotted mismatch IDs and do not collapse during shrinking.
     const sig_a = Runner.runTrace(&.{.{ .action = .corrupt_nested_a }}, .{}).signature().?;
     const sig_b = Runner.runTrace(&.{.{ .action = .corrupt_nested_b }}, .{}).signature().?;
     try std.testing.expectEqualStrings("nested.a", sig_a.failed_invariant_id);
@@ -704,8 +674,6 @@ test "ShadowRunner detects SUT clock mutations during init and initNearLimit" {
 
     const Runner = ShadowRunner(Model, InitClockMutatingSut, Action);
 
-    // 1. Default init(*Env) mutating mono_ns is caught even on an empty trace
-    //    and with check_initial_state = false, while deinit cleans up allocations.
     const init_res = Runner.runTrace(&.{}, .{
         .backing_allocator = std.testing.allocator,
         .check_initial_state = false,
@@ -719,7 +687,6 @@ test "ShadowRunner detects SUT clock mutations during init and initNearLimit" {
     try std.testing.expectEqual(FailureOrigin.sut, init_fail.signature.origin);
     try std.testing.expectEqualStrings("sut_clock_mutation", init_fail.signature.failed_invariant_id);
 
-    // 2. initNearLimit(*Env, NearLimitConfig) mutating wall_ns is also caught.
     const near_res = Runner.runTrace(&.{}, .{
         .backing_allocator = std.testing.allocator,
         .near_limit = .{},
@@ -838,7 +805,6 @@ test "ShadowRunner.runGuided observes live model state across OOMs, trims failin
                     for (self.slots) |slot| {
                         if (slot) |ptr| {
                             if (ptr.* == id) {
-                                // Intentional deep bug: on the 3rd valid use, miscount by +2.
                                 self.uses +|= if (self.uses == 2) 2 else 1;
                                 return;
                             }
@@ -895,7 +861,6 @@ test "ShadowRunner.runGuided observes live model state across OOMs, trims failin
             if (model_state.ooms > 0) {
                 ctx.observed_oom_in_state = true;
             }
-            // Pick an existing live handle from the live model state when present.
             for (0..HandleModel.max_handles) |i| {
                 if (model_state.live[i]) {
                     return .{ .action = .{ .use = model_state.ids[i] } };
@@ -923,9 +888,6 @@ test "ShadowRunner.runGuided observes live model state across OOMs, trims failin
     );
     defer guided.deinit(std.testing.allocator);
 
-    // Step 0: open with OOM (rolled back, ooms becomes 1).
-    // Step 1: observes ooms == 1 and opens a live handle.
-    // Steps 2, 3, 4: uses that exact live handle; step 4 triggers the bug (uses=2 -> +2).
     try std.testing.expect(gen_ctx.observed_oom_in_state);
     try std.testing.expect(!guided.summary.passed);
     try std.testing.expectEqual(@as(usize, 1), guided.summary.oom_injections);
@@ -935,13 +897,11 @@ test "ShadowRunner.runGuided observes live model state across OOMs, trims failin
     try std.testing.expectEqual(FailureKind.state_mismatch, orig_sig.failure_kind);
     try std.testing.expectEqualStrings("uses", orig_sig.failed_invariant_id);
 
-    // Exact replay parity under runTrace.
     const replay = Runner.runTrace(guided.steps, .{});
     try std.testing.expect(!replay.passed);
     try std.testing.expectEqual(guided.summary.steps_executed, replay.steps_executed);
     try std.testing.expect(orig_sig.eql(replay.signature().?));
 
-    // Shrinks cleanly: drops the initial OOM open step, leaving 1 open + 3 uses = 4 steps.
     var shrunk = try Runner.shrinkFailure(std.testing.allocator, guided.steps, orig_sig, .{}, .{});
     defer shrunk.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 4), shrunk.shrunk_len);
@@ -1037,7 +997,6 @@ test "ShadowRunner.fuzzTestOne invokes on_failure with exact failing prefix and 
     var capture: Capture = .{};
     defer if (capture.report) |buf| std.testing.allocator.free(buf);
 
-    // Deterministic fuzz bytes that decode at least one `.trigger_bug` step.
     const fuzz_seed: [64]u8 = @splat(0x01);
     var smith: std.testing.Smith = .{ .in = &fuzz_seed };
 
@@ -1089,7 +1048,6 @@ test "ShadowRunner.runGuided trims failing prefix in place under a tight FixedBu
         pub fn step(self: *@This(), action: Action) void {
             switch (action) {
                 .ok => self.v +|= 1,
-                // Bug: succeeds instead of returning error.MustReject.
                 .expect_reject => {},
             }
         }
@@ -1105,7 +1063,6 @@ test "ShadowRunner.runGuided trims failing prefix in place under a tight FixedBu
         }
     }.call;
 
-    // Buffer sized to hold only the initial 4-step slice (no room for a second prefix copy).
     var buf: [4 * @sizeOf(Runner.Step) + 64]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
 
@@ -1240,22 +1197,19 @@ test "ShadowRunner supports Model.init(allocator), Model.initNearLimit(allocator
 
     const Runner = ShadowRunner(GrowableModel, GrowableSut, Action);
 
-    // 1. runTrace with step-scoped OOM: Model uses unarmed backing allocator while SUT sees OOM,
-    //    and std.testing.allocator verifies zero leaks on Model.deinit.
     const trace_steps = [_]Runner.Step{
         .{ .fault_plan = env.StepFaultPlan.withOom(0), .action = .{ .push = 10 } },
         .{ .action = .{ .push = 20 } },
         .{ .action = .{ .push = 30 } },
         .{ .action = .pop },
         .{ .action = .pop },
-        .{ .action = .pop }, // expected Empty rejection
+        .{ .action = .pop },
     };
     const res1 = Runner.runTrace(&trace_steps, .{});
     try std.testing.expect(res1.passed);
     try std.testing.expectEqual(@as(usize, 1), res1.oom_injections);
     try std.testing.expectEqual(@as(usize, 1), res1.expected_rejections);
 
-    // 2. Paired initNearLimit(allocator, cfg) + runGuided cleans up Model without leaking.
     const Gen = struct {
         fn next(_: void, prng: *std.Random.SplitMix64, model_state: *const GrowableModel.State, idx: usize) Runner.Step {
             if (model_state.items.items.len > 0 and (prng.next() & 1) == 0) {
@@ -1280,7 +1234,6 @@ test "ShadowRunner supports Model.init(allocator), Model.initNearLimit(allocator
 test "ShadowRunner supports State.deinit(allocator) and reports Model.init errors with origin .model" {
     const Action = enum(u8) { nop };
 
-    // 1. State.deinit(*State, std.mem.Allocator) 2-arg teardown hook.
     const TwoArgDeinitModel = struct {
         pub const State = struct {
             buf: []u8,
@@ -1319,7 +1272,6 @@ test "ShadowRunner supports State.deinit(allocator) and reports Model.init error
     const r2 = Runner2.runTrace(&steps, .{});
     try std.testing.expect(r2.passed);
 
-    // 2. Failing Model.init reports startup_error with origin == .model.
     const FailingModel = struct {
         pub const State = struct { v: u8 = 0 };
         pub fn init(_: std.mem.Allocator) error{ModelInitBoom}!State {
@@ -1415,7 +1367,6 @@ test "ShadowRunner: independent model_allocator preserves bounded FixedBufferAll
                     }
                 },
                 .bug_trigger => |v| {
-                    // Intentional divergence on bug_trigger with value >= 10
                     if (self.len < self.buf.len) {
                         self.buf[self.len] = if (v >= 10) v ^ 0xff else v;
                         self.len += 1;
@@ -1435,9 +1386,6 @@ test "ShadowRunner: independent model_allocator preserves bounded FixedBufferAll
     const Runner = ShadowRunner(HeapModel, BoundedSut, Action);
     const Step = Runner.Step;
 
-    // Tight FixedBufferAllocator that fits exactly one 16-byte SUT buffer.
-    // With an independent model_allocator, repeated runs and shrinkFailure
-    // reclaim the SUT buffer cleanly every time without stranding bytes.
     var sut_storage: [16]u8 = undefined;
     var sut_fba = std.heap.FixedBufferAllocator.init(&sut_storage);
     var model_storage: [256]u8 = undefined;
@@ -1482,7 +1430,6 @@ test "ShadowRunner: legacy non-allocator models with unrelated deinit and generi
         pub const State = struct {
             count: u32,
 
-            // By-value deinit that must NOT be implicitly dispatched for legacy 0-arg models.
             pub fn deinit(_: State) void {}
         };
 
@@ -1490,7 +1437,6 @@ test "ShadowRunner: legacy non-allocator models with unrelated deinit and generi
             return .{ .count = 0 };
         }
 
-        // Generic anytype initNearLimit must compile cleanly.
         pub fn initNearLimit(cfg: anytype) State {
             return .{ .count = cfg.u32_id_start };
         }
@@ -1525,7 +1471,6 @@ test "ShadowRunner: legacy non-allocator models with unrelated deinit and generi
     try std.testing.expect(Runner.runTrace(&steps, .{}).passed);
     try std.testing.expect(Runner.runTrace(&steps, .{ .near_limit = .{} }).passed);
 
-    // Explicit opt-in managed_model_deinit = true dispatches 1-arg Model.deinit(*State).
     const OptInTracker = struct {
         var deinit_count: usize = 0;
     };
@@ -1603,9 +1548,6 @@ test "ShadowRunner: runGuided releases model before trimGeneratedSteps on failur
         }
     }.next;
 
-    // Shared FixedBufferAllocator for generated trace and model_allocator:
-    // because model is released before trimGeneratedSteps, freeing the 0-step
-    // trace reclaims the full FBA back to end_index == 0.
     var shared_buf: [512]u8 align(@alignOf(Step)) = undefined;
     var shared_fba = std.heap.FixedBufferAllocator.init(&shared_buf);
     var res = try Runner.runGuided(

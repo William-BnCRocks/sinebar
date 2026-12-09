@@ -29,7 +29,6 @@ pub const FaultScenario = enum {
 
 pub const lease_ttl_ns: u64 = 100;
 
-/// Canonical value state shared by `LeaseModel` and `LeaseCoordinator.projectToModel()`.
 pub const LeaseState = struct {
     mono_ns: u64 = 0,
     wall_ns: i64 = 1_000,
@@ -42,7 +41,6 @@ pub const LeaseState = struct {
     epoch_completed: bool = false,
 };
 
-/// Zero-heap concrete system under test driven by `sinebar.Env` (`VirtualClock`).
 pub const LeaseCoordinator = struct {
     scenario: FaultScenario,
     owner: ?NodeId = null,
@@ -157,7 +155,6 @@ pub const LeaseCoordinator = struct {
     }
 };
 
-/// Parameterized zero-heap reference model for `BfsModelChecker`.
 pub fn LeaseModel(comptime scenario: FaultScenario) type {
     return struct {
         pub const State = LeaseState;
@@ -183,9 +180,6 @@ pub fn LeaseModel(comptime scenario: FaultScenario) type {
             return h.final();
         }
 
-        // Clock jumps are carried directly by `.advance_mono_ns` / `.jump_wall_ns`
-        // actions, so `traceFaultPlan` emits `.none` to avoid double-applying them
-        // when a runner invokes `Env.beginStep(step.fault_plan)` before `step()`.
         pub fn traceFaultPlan(_: LeaseAction) sinebar.StepFaultPlan {
             return .none;
         }
@@ -249,8 +243,6 @@ pub fn LeaseModel(comptime scenario: FaultScenario) type {
                         return true;
                     }
                     if (scenario == .seeded_deadlock and state.owner.? != node) {
-                        // Seeded deadlock: contested acquire locks down the coordinator
-                        // in a non-terminal state with zero enabled actions.
                         state.fencing_lockdown = true;
                         return true;
                     }
@@ -288,8 +280,6 @@ pub fn LeaseModel(comptime scenario: FaultScenario) type {
                     if (holder == challenger) return false;
 
                     if (scenario == .seeded_safety_violation) {
-                        // Seeded safety bug: checks wall-clock time instead of monotonic time
-                        // after a forward NTP wall jump and fails to clear the prior owner bit.
                         const wall_expired = state.wall_ns >= 1_100;
                         if (!wall_expired and state.mono_ns < state.expires_mono_ns) return false;
                         state.owner = challenger;
@@ -302,8 +292,6 @@ pub fn LeaseModel(comptime scenario: FaultScenario) type {
                     if (state.mono_ns < state.expires_mono_ns) return false;
 
                     if (scenario == .seeded_livelock) {
-                        // Seeded livelock bug: spins on expiry poll without transferring the lease
-                        // or advancing the fencing token (progressMetric stays constant).
                         state.reclaim_attempts +%= 1;
                         return true;
                     }
@@ -350,7 +338,6 @@ test "LeaseModel healthy scenario completes exhaustive BFS with dual-clock jumps
     try std.testing.expectEqual(sinebar.BfsStatus.completed, res.status);
     try std.testing.expect(res.explored_states > 10);
 
-    // Verify concrete LeaseCoordinator SUT matches HealthyModel across a dual-clock expiry trace
     var sim_env = sinebar.Env.init(.{
         .initial_mono_ns = 0,
         .initial_wall_ns = 1_000,
@@ -378,7 +365,6 @@ test "LeaseModel healthy scenario completes exhaustive BFS with dual-clock jumps
 }
 
 test "LeaseModel Exit Gate 4: seeded safety violation, seeded deadlock, and seeded livelock" {
-    // 1. Seeded safety violation (split-brain lease ownership after wall-clock jump)
     {
         const SafetyModel = LeaseModel(.seeded_safety_violation);
         const Checker = sinebar.bfs.BfsModelChecker(SafetyModel, LeaseAction);
@@ -393,7 +379,6 @@ test "LeaseModel Exit Gate 4: seeded safety violation, seeded deadlock, and seed
         try std.testing.expect(res.counterexample.len > 0);
     }
 
-    // 2. Seeded deadlock (contested acquire enters non-terminal fencing_lockdown)
     {
         const DeadlockModel = LeaseModel(.seeded_deadlock);
         const Checker = sinebar.bfs.BfsModelChecker(DeadlockModel, LeaseAction);
@@ -410,7 +395,6 @@ test "LeaseModel Exit Gate 4: seeded safety violation, seeded deadlock, and seed
         try std.testing.expectEqual(sinebar.BfsStatus.deadlock, replay.status);
     }
 
-    // 3. Seeded livelock (reclaim_expired spins without advancing progressMetric)
     {
         const LivelockModel = LeaseModel(.seeded_livelock);
         const Checker = sinebar.bfs.BfsModelChecker(LivelockModel, LeaseAction);
@@ -453,12 +437,11 @@ test "LeaseModel Exit Gate 5: saved .sbtr trace reproduces exact failure in a fr
     );
     defer std.testing.allocator.free(sbtr_bytes);
 
-    // Schema mismatch check: decoding against an altered Action union must fail loudly.
     const IncompatibleLeaseAction = union(enum) {
         acquire: NodeId,
         renew: NodeId,
         release: NodeId,
-        advance_mono_ns: u32, // altered payload type (u64 -> u32)
+        advance_mono_ns: u32,
         jump_wall_ns: i64,
         reclaim_expired: NodeId,
         complete_epoch,
@@ -468,8 +451,6 @@ test "LeaseModel Exit Gate 5: saved .sbtr trace reproduces exact failure in a fr
         sinebar.trace.decodeTrace(IncompatibleLeaseAction, std.testing.allocator, sbtr_bytes),
     );
 
-    // Foreign targets launched under an outer emulator (e.g. -fqemu) cannot directly
-    // exec a nested foreign binary without binfmt_misc; skip only the nested spawn there.
     if (!replay_options.is_native_target) return;
 
     var tmp = std.testing.tmpDir(.{});

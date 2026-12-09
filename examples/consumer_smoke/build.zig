@@ -36,6 +36,11 @@ pub fn build(b: *std.Build) !void {
     const pure_kernel_mod = b.createModule(.{
         .root_source_file = b.path("src/pure_kernel.zig"),
     });
+    sinebar_build.addNoCommentsAudit(b, audit_step, .{
+        .name = "consumer-no-comments",
+        .paths = &.{ b.path("src"), b.path("build.zig") },
+    });
+
     sinebar_build.addContractAudit(b, audit_step, .{
         .name = "consumer-pure-kernel",
         .freestanding_modules = &.{.{ .name = "pure_kernel", .module = pure_kernel_mod }},
@@ -53,8 +58,6 @@ pub fn build(b: *std.Build) !void {
         .profile = .smoke,
     });
 
-    // Compile a non-test object targeting 32-bit x86-linux-musl to catch any
-    // accidental std.testing leaks in library code or 64-bit-only assumptions.
     const x86_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86,
         .os_tag = .linux,

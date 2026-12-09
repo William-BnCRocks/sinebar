@@ -10,36 +10,15 @@ pub const AuditMatrixOptions = struct {
     name: []const u8 = "sinebar-audit",
     root_source_file: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
-    /// Optimization modes to compile and run on `target`.
-    /// Defaults to Debug, ReleaseSafe, and ReleaseFast.
-    /// May be empty only when `cross_targets` is non-empty.
     modes: []const std.builtin.Optimize = &.{ .debug, .safe, .fast },
-    /// Optional test name filters forwarded to `b.addTest`.
     filters: []const []const u8 = &.{},
-    /// Optional `link_libc` setting applied to every matrix root module.
     link_libc: ?bool = null,
-    /// Static imported modules shared across all matrix legs.
-    /// Modules passed here (and their transitive imports) must leave `.optimize`
-    /// unset (and `.target` unset when `cross_targets` is non-empty) so each
-    /// matrix leg inherits its own optimization mode and target.
-    /// For dependencies that pin `.optimize` or `.target` (such as
-    /// `b.dependency(..., .{ .target = target, .optimize = optimize })`), use
-    /// `make_imports` instead.
     imports: []const std.Build.Module.Import = &.{},
-    /// Optional per-leg import factory invoked for each native mode leg and
-    /// each `cross_targets` compile-check leg. Modules returned here may pin
-    /// `.optimize` to the leg's `optimize` mode and `.target` to `target`.
     make_imports: ?*const fn (
         b: *std.Build,
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.Optimize,
     ) []const std.Build.Module.Import = null,
-    /// Optional per-leg root module customizer invoked after creating each
-    /// leg's root module and before `b.addTest` (e.g. `linkSystemLibrary`,
-    /// `addCSourceFiles`, `addOptions`, or non-sinebar `addAnonymousImport`).
-    /// Imports that depend on `sinebar` or `sinebar_audit_options` must be
-    /// provided via `imports` or `make_imports` so `addAuditMatrix` can wire
-    /// `sinebar_audit_options` consistently and preserve module identity.
     configure_module: ?*const fn (
         b: *std.Build,
         mod: *std.Build.Module,
@@ -47,7 +26,6 @@ pub const AuditMatrixOptions = struct {
         optimize: std.builtin.Optimize,
     ) void = null,
     cross_targets: []const std.Target.Query = &.{},
-    /// Optimization mode used for `cross_targets` compile-only legs.
     cross_optimize: std.builtin.Optimize = .safe,
     profile: AuditProfile = .smoke,
     fmt_paths: []const std.Build.LazyPath = &.{},
@@ -526,21 +504,11 @@ pub const default_freestanding_targets = [_]std.Target.Query{
 
 pub const ContractAuditOptions = struct {
     name: []const u8 = "sinebar-contract",
-    /// Pure modules compiled against `freestanding_targets` with
-    /// `comptime std.testing.refAllDecls(...)`. Each module (and its transitive
-    /// imports) must leave `.target` and `.optimize` unset.
     freestanding_modules: []const std.Build.Module.Import = &.{},
-    /// Freestanding targets used to compile-check `freestanding_modules`.
-    /// Defaults to `x86_64-freestanding-none` and `aarch64-freestanding-none`.
     freestanding_targets: []const std.Target.Query = &default_freestanding_targets,
-    /// Optimization mode used for freestanding compile-check legs.
     freestanding_optimize: std.builtin.Optimize = .safe,
 };
 
-/// Attaches compiler-native freestanding compile checks (`refAllDecls`) for every
-/// module in `opts.freestanding_modules` across `opts.freestanding_targets` to
-/// `parent_step`. Fails closed at configure time if any target is non-freestanding
-/// or if any module pins `.target` or `.optimize`.
 pub fn addContractAudit(
     b: *std.Build,
     parent_step: *std.Build.Step,
@@ -735,6 +703,38 @@ fn configureRasterDiffModule(
     mod.addOptions("sbpp_worker_options", mode_worker_opts);
 }
 
+pub const NoCommentsAuditOptions = struct {
+    name: []const u8 = "no-comments",
+    paths: []const std.Build.LazyPath,
+};
+
+pub fn addNoCommentsAudit(
+    b: *std.Build,
+    parent_step: *std.Build.Step,
+    opts: NoCommentsAuditOptions,
+) void {
+    if (opts.paths.len == 0) {
+        @panic("addNoCommentsAudit: paths cannot be empty");
+    }
+
+    const wf = b.addWriteFiles();
+    const tool_src = wf.add("no_comments_tool.zig", @embedFile("tools/no_comments_tool.zig"));
+    const tool_mod = b.createModule(.{
+        .root_source_file = tool_src,
+        .target = b.graph.host,
+        .optimize = .debug,
+    });
+    const tool_exe = b.addExecutable(.{
+        .name = b.fmt("{s}-tool", .{opts.name}),
+        .root_module = tool_mod,
+    });
+    const run_tool = b.addRunArtifact(tool_exe);
+    for (opts.paths) |p| {
+        run_tool.addDirectoryArg(p);
+    }
+    parent_step.dependOn(&run_tool.step);
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -890,6 +890,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_example_sbpp_conformance_tests = b.addRunArtifact(example_sbpp_conformance_tests);
 
+    const no_comments_test_mod = b.createModule(.{
+        .root_source_file = b.path("tools/no_comments_tool.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const no_comments_tests = b.addTest(.{
+        .name = "sinebar-no-comments-test",
+        .root_module = no_comments_test_mod,
+    });
+    const run_no_comments_tests = b.addRunArtifact(no_comments_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_example_alloc_tests.step);
@@ -897,6 +908,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_example_shadow_tests.step);
     test_step.dependOn(&run_example_raster_tests.step);
     test_step.dependOn(&run_example_sbpp_conformance_tests.step);
+    test_step.dependOn(&run_no_comments_tests.step);
 
     const fmt_paths = [_]std.Build.LazyPath{
         b.path("build.zig"),
@@ -965,6 +977,7 @@ pub fn build(b: *std.Build) void {
     audit_boundaries_step.dependOn(&boundaries_fmt.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
     audit_boundaries_step.dependOn(check_pure_freestanding_step);
+    addNoCommentsAudit(b, audit_boundaries_step, .{ .name = "sinebar-no-comments", .paths = &fmt_paths });
 
     const consumer_cache_dir = std.Build.LazyPath.cache_root.path(b, "consumer-smoke-cache");
     const consumer_plain_cmd = b.addSystemCommand(&.{
@@ -987,9 +1000,6 @@ pub fn build(b: *std.Build) void {
     consumer_audit_cmd.setCwd(b.path("examples/consumer_smoke"));
     consumer_audit_cmd.step.dependOn(&consumer_plain_cmd.step);
 
-    // Prove offline zero-fetch behavior when the lazy Sinebar dependency is
-    // completely unavailable by reusing consumer_smoke's build.zig with an
-    // unreachable lazy URL manifest inside a generated temporary package.
     const offline_lazy_files = b.addWriteFiles();
     _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/build.zig"), "build.zig");
     _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/src/plain_test.zig"), "src/plain_test.zig");

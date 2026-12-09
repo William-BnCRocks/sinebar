@@ -6,21 +6,6 @@ const StreamOpOutcome = env_mod.StreamOpOutcome;
 const StepFaultPlan = env_mod.StepFaultPlan;
 const StreamFaultRule = env_mod.StreamFaultRule;
 
-/// `std.Io.Reader` adapter gating reads through `Env.nextStreamOpOn(channel)`
-/// (default `.read`).
-///
-/// Fault mapping:
-/// - `.allow(max_bytes)`: streams up to `max_bytes` bytes from the backing
-///   slice or inner `*std.Io.Reader`. Note that `StreamFaultKind.partial` with
-///   `max_bytes == 0` returns `0` bytes without `error.EndOfStream` (equivalent
-///   to `.would_block` for one read operation).
-/// - `.would_block`: returns `0` bytes.
-/// - `.peer_eof`: returns `error.EndOfStream`.
-/// - `.rst`: returns `error.ReadFailed`.
-///
-/// Pass an empty `interface_buffer` (`&.{}`) for unbuffered per-read fault
-/// injection, or a caller-provided buffer. Keep `FaultReader` pinned in place
-/// once `&reader.interface` is handed out.
 pub const FaultReader = struct {
     env_inst: *Env,
     source: Source,
@@ -103,20 +88,6 @@ pub const FaultReader = struct {
     }
 };
 
-/// `std.Io.Writer` adapter gating writes through `Env.nextStreamOpOn(channel)`
-/// (default `.write`).
-///
-/// Fault mapping:
-/// - `.allow(max_bytes)`: writes up to `max_bytes` bytes into the backing fixed
-///   slice or inner `*std.Io.Writer`. Note that `StreamFaultKind.partial` with
-///   `max_bytes == 0` consumes `0` bytes without `error.WriteFailed` (equivalent
-///   to `.would_block` for one write operation).
-/// - `.would_block`: returns `0` bytes consumed.
-/// - `.peer_eof`, `.rst`: returns `error.WriteFailed`.
-///
-/// Pass an empty `interface_buffer` (`&.{}`) for unbuffered per-write fault
-/// injection, or a caller-provided staging buffer. Keep `FaultWriter` pinned in
-/// place once `&writer.interface` is handed out.
 pub const FaultWriter = struct {
     env_inst: *Env,
     sink: Sink,
@@ -164,7 +135,6 @@ pub const FaultWriter = struct {
         return &self.interface;
     }
 
-    /// Returns bytes committed to the backing slice when initialized via `initFixed`.
     pub fn written(self: *const FaultWriter) []const u8 {
         return switch (self.sink) {
             .fixed => |f| f.buf[0..f.len],
@@ -213,7 +183,6 @@ pub const FaultWriter = struct {
             if (space > 0) budget = @min(budget, space);
         }
 
-        // 1. Drain buffered bytes first.
         if (w.end > 0) {
             const to_send = @min(w.end, budget);
             const sent = try self.writeChunkToSink(w.buffer[0..to_send]);
@@ -228,7 +197,6 @@ pub const FaultWriter = struct {
             if (budget == 0) return 0;
         }
 
-        // 2. Drain `data` slices (with last slice repeated `splat` times).
         if (data.len == 0) return 0;
         var consumed: usize = 0;
         for (data[0 .. data.len - 1]) |slice| {
@@ -267,8 +235,6 @@ pub const FaultWriter = struct {
 test "FaultReader and FaultWriter map partial, partial(0), would_block, peer_eof, and rst cleanly" {
     var env = Env.initSeeded(0x3333_4444);
 
-    // 1. FaultReader over slice: op 0 partial(0) -> 0 bytes, op 1 would_block -> 0 bytes,
-    //    op 2 partial(4) -> "hell", op 3 allowed -> "o", op 4 peer_eof -> EndOfStream, op 5 rst -> ReadFailed.
     try env.beginStepWithStreamRules(
         StepFaultPlan.withChannelStreamFault(.read, .partial, 0, 0),
         &.{
@@ -285,23 +251,15 @@ test "FaultReader and FaultWriter map partial, partial(0), would_block, peer_eof
     var sink_buf: [16]u8 = undefined;
     var sink_w: std.Io.Writer = .fixed(&sink_buf);
 
-    // op 0: partial(0) yields 0 bytes without EndOfStream.
     try std.testing.expectEqual(@as(usize, 0), try r.stream(&sink_w, .unlimited));
-    // op 1: would_block yields 0 bytes without EndOfStream.
     try std.testing.expectEqual(@as(usize, 0), try r.stream(&sink_w, .unlimited));
-    // op 2: partial(4) yields "hell".
     try std.testing.expectEqual(@as(usize, 4), try r.stream(&sink_w, .unlimited));
     try std.testing.expectEqualStrings("hell", sink_w.buffered());
-    // op 3: allowed yields "o" (limited to 1).
     try std.testing.expectEqual(@as(usize, 1), try r.stream(&sink_w, .limited(1)));
     try std.testing.expectEqualStrings("hello", sink_w.buffered());
-    // op 4: peer_eof yields EndOfStream.
     try std.testing.expectError(error.EndOfStream, r.stream(&sink_w, .unlimited));
-    // op 5: rst yields ReadFailed.
     try std.testing.expectError(error.ReadFailed, r.stream(&sink_w, .unlimited));
 
-    // 2. FaultWriter over fixed destination: op 0 partial(0) -> 0, op 1 would_block -> 0,
-    //    op 2 partial(3) -> 3 bytes, op 3 allowed -> remainder, op 4 rst -> WriteFailed.
     try env.beginStepWithStreamRules(
         StepFaultPlan.withChannelStreamFault(.write, .partial, 0, 0),
         &.{
@@ -339,7 +297,6 @@ test "FaultWriter fixed sink overflow keeps interface buffer synchronized" {
     try std.testing.expectEqual(@as(usize, 5), fw.bytes_written);
     try std.testing.expectEqualStrings("fgh", w.buffered());
 
-    // Multi-slice writeVec reports partial fixed-sink progress before failing on a full sink.
     var vec_buf: [5]u8 = undefined;
     var fw_vec = FaultWriter.initFixed(&env, &vec_buf, &.{});
     const wv = fw_vec.writer();

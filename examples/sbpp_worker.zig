@@ -35,9 +35,6 @@ const WorkerState = struct {
             .arm => |v| {
                 if (v == 42) {
                     if (self.mode == .grandchild_hold_stdout and !self.armed) {
-                        // Spawn a short-lived helper inheriting stdout so killing the
-                        // worker alone does not close the pipe write end. Fail hard if
-                        // helper startup fails so the test cannot pass trivially.
                         _ = std.process.spawn(self.io, .{
                             .argv = &.{ self.exe_path, "--mode=silent-sleep" },
                             .stdin = .ignore,
@@ -161,7 +158,6 @@ pub fn main(init: std.process.Init) !void {
         const payload = sinebar.diff.encodeHelloPayload(sinebar.actionSchemaHash(raster.WorkerAction));
         try stdout_file.writeStreamingAll(init.io, &header);
         try stdout_file.writeStreamingAll(init.io, &payload);
-        // Read first STEP frame header + payload, send ACK_START(0), then exit 0 cleanly.
         const stdin_file = std.Io.File.stdin();
         var hdr: [5]u8 = undefined;
         var got: usize = 0;

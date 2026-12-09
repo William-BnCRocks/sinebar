@@ -7,14 +7,6 @@ pub const magic: [4]u8 = "SBTR".*;
 pub const current_format_version: u16 = 1;
 pub const header_byte_len: usize = 18;
 pub const fault_plan_byte_len: usize = 32;
-/// Default decoded-memory budget (64 MiB) enforced by `decodeTrace` and
-/// `decodeTraceWithDiag` before allocating `[]TraceStep(Action)`.
-///
-/// Traces whose materialized `step_count * @sizeOf(TraceStep(Action))` exceeds
-/// this budget fail closed with `error.DecodeBudgetExceeded` before any heap
-/// allocation. Callers can supply an explicit budget via `decodeTraceWithBudget`
-/// or validate traces beyond the materialized decode budget with zero heap
-/// allocation via `TraceIterator` or `conformance.checkSbtrBytes`.
 pub const default_max_decoded_bytes: usize = 64 * 1024 * 1024;
 
 pub const TraceError = error{
@@ -30,14 +22,10 @@ pub const TraceError = error{
     OutOfMemory,
 };
 
-/// Budget-enforcement error returned by allocator-backed `SBTR` decoders when a
-/// trace's materialized `[]TraceStep(Action)` size would exceed the configured limit.
 pub const DecodeBudgetError = error{
     DecodeBudgetExceeded,
 };
 
-/// Error set returned by allocator-backed, budget-checked `SBTR` decoders
-/// (`decodeTrace`, `decodeTraceWithDiag`, `decodeTraceWithBudget`).
 pub const TraceDecodeError = TraceError || DecodeBudgetError;
 
 pub const TraceHeader = struct {
@@ -46,15 +34,12 @@ pub const TraceHeader = struct {
     step_count: u32,
 };
 
-/// A single step in an `SBTR` trace pairing a step-scoped `StepFaultPlan`
-/// (including `mono_delta_ns` and `wall_delta_ns`) with a domain `Action`.
 pub fn TraceStep(comptime Action: type) type {
     comptime validateActionType(Action);
     return struct {
         fault_plan: env.StepFaultPlan = .none,
         action: Action,
 
-        /// Creates a trace step with `action` and no injected faults (`StepFaultPlan.none`).
         pub fn init(action: Action) @This() {
             return .{
                 .fault_plan = .none,
@@ -62,7 +47,6 @@ pub fn TraceStep(comptime Action: type) type {
             };
         }
 
-        /// Creates a trace step pairing `action` with a step-scoped `fault_plan`.
         pub fn withFault(action: Action, fault_plan: env.StepFaultPlan) @This() {
             return .{
                 .fault_plan = fault_plan,
@@ -80,8 +64,6 @@ pub fn TraceStep(comptime Action: type) type {
     };
 }
 
-/// Validates at comptime that `T` is a serializable pure-value `Action` payload
-/// (no raw pointers, slices, or `comptime` struct fields).
 pub fn isSerializableActionType(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .void, .bool => true,
@@ -160,10 +142,6 @@ fn validateActionType(comptime T: type) void {
     }
 }
 
-/// Computes a deterministic 64-bit structural fingerprint of `Action` at comptime.
-/// Any change to variant names, variant ordering, explicit enum/union tag values,
-/// array sentinels, field names, or payload types produces a distinct schema hash
-/// so `.sbtr` readers reject stale traces loudly.
 pub fn actionSchemaHash(comptime Action: type) u64 {
     comptime validateActionType(Action);
     return comptime blk: {
@@ -231,7 +209,6 @@ fn hashSchemaSentinelInto(hasher: *std.hash.Wyhash, comptime T: type, value: T) 
             }
         },
         .@"enum" => |en| {
-            // Hash the raw enum tag without invoking any canonicalView() hook.
             const tag_int: en.tag_type = @backingInt(value);
             hashSchemaSentinelInto(hasher, en.tag_type, tag_int);
         },
@@ -328,7 +305,6 @@ fn hashSchemaInto(hasher: *std.hash.Wyhash, comptime T: type) void {
     }
 }
 
-/// Returns the maximum serialized byte size of a single `Action` value at comptime.
 pub fn maxEncodedActionSize(comptime T: type) usize {
     comptime validateActionType(T);
     if (T == usize or T == isize) return 8;
@@ -548,15 +524,11 @@ fn decodeValueStrict(comptime T: type, bytes: []const u8, cursor: *usize) TraceE
     };
 }
 
-/// Maximum serialized byte size of a single `TraceStep(Action)` record payload
-/// (32-byte `StepFaultPlan` + serialized `Action` value, without framing).
 pub fn maxEncodedStepSize(comptime Action: type) usize {
     comptime validateActionType(Action);
     return fault_plan_byte_len + comptime maxEncodedActionSize(Action);
 }
 
-/// Encodes a single `TraceStep(Action)` (32-byte `StepFaultPlan` + serialized
-/// `Action`) into `out_buf`, validating fault-plan enum tags and reserved bytes.
 pub fn encodeStepInto(
     comptime Action: type,
     step: TraceStep(Action),
@@ -571,8 +543,6 @@ pub fn encodeStepInto(
     return list.items;
 }
 
-/// Strictly decodes a single `TraceStep(Action)` record payload produced by
-/// `encodeStepInto`, rejecting truncated, trailing, or invalid bytes.
 pub fn decodeStep(comptime Action: type, bytes: []const u8) TraceError!TraceStep(Action) {
     comptime validateActionType(Action);
     if (bytes.len < fault_plan_byte_len) return error.CorruptTraceRecord;
@@ -592,7 +562,6 @@ pub fn decodeStep(comptime Action: type, bytes: []const u8) TraceError!TraceStep
     };
 }
 
-/// Encodes `steps` into a caller-provided buffer `out_buf` in versioned `SBTR` binary format.
 pub fn encodeTraceInto(
     comptime Action: type,
     steps: []const TraceStep(Action),
@@ -633,7 +602,6 @@ pub fn encodeTraceInto(
     return list.items;
 }
 
-/// Allocates and returns a versioned `SBTR` binary buffer encoding `steps`.
 pub fn encodeTrace(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -667,7 +635,6 @@ fn isValidStepFaultPlanBytes(plan_bytes: [fault_plan_byte_len]u8) bool {
     return true;
 }
 
-/// Validates and decodes an `SBTR` header from `bytes`.
 pub fn decodeHeader(comptime Action: type, bytes: []const u8) TraceError!TraceHeader {
     comptime validateActionType(Action);
     if (bytes.len < header_byte_len) return error.TruncatedTrace;
@@ -687,7 +654,6 @@ pub fn decodeHeader(comptime Action: type, bytes: []const u8) TraceError!TraceHe
     };
 }
 
-/// Zero-allocation streaming iterator over records in a binary `SBTR` buffer.
 pub fn TraceIterator(comptime Action: type) type {
     comptime validateActionType(Action);
     return struct {
@@ -744,9 +710,6 @@ pub fn TraceIterator(comptime Action: type) type {
     };
 }
 
-/// Writes `s` as a JSON-escaped double-quoted string with zero heap allocation.
-/// Valid UTF-8 sequences are preserved; invalid UTF-8 bytes are emitted as `\ufffd`
-/// so output is always valid RFC 8259 JSON.
 pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     try writer.writeByte('"');
     var i: usize = 0;
@@ -785,15 +748,10 @@ pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Erro
     try writer.writeByte('"');
 }
 
-/// Structured diagnostic context populated when `SBTR` decoding fails.
 pub const DecodeDiagnostic = struct {
     err: TraceDecodeError,
-    /// Zero-based index of the failing record (`null` for header errors,
-    /// `BufferTooSmall`, or trailing bytes after the declared record count).
     record_index: ?u32 = null,
-    /// Byte offset in the input buffer where the failing header or record began.
     byte_offset: usize = 0,
-    /// Declared step count from the `SBTR` header (`null` when header decoding failed).
     declared_steps: ?u32 = null,
 
     pub fn writeSummary(self: DecodeDiagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -832,8 +790,6 @@ pub const DecodeDiagnostic = struct {
     }
 };
 
-/// Decodes a binary `SBTR` trace into caller-supplied storage `out_steps` without heap allocation,
-/// optionally populating `diag_out` with the failing record index and byte offset on error.
 pub fn decodeTraceIntoWithDiag(
     comptime Action: type,
     bytes: []const u8,
@@ -879,8 +835,6 @@ pub fn decodeTraceIntoWithDiag(
     return out_steps[0..i];
 }
 
-/// Decodes a binary `SBTR` trace into caller-supplied storage `out_steps` without heap allocation.
-/// Fails loudly with `error.ActionSchemaMismatch` if the trace was recorded against a different `Action` schema.
 pub fn decodeTraceInto(
     comptime Action: type,
     bytes: []const u8,
@@ -901,15 +855,6 @@ fn checkedDecodedBytes(
     return required;
 }
 
-/// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`,
-/// enforcing a checked decoded-memory budget (`max_decoded_bytes`) before allocation
-/// and optionally populating `diag_out` with error diagnostics.
-///
-/// If `step_count * @sizeOf(TraceStep(Action))` overflows `usize` or exceeds
-/// `max_decoded_bytes`, this function fails closed with `error.DecodeBudgetExceeded`
-/// without calling `allocator`. For traces beyond the materialized decode budget,
-/// validate them with zero heap allocation using `TraceIterator(Action)` or
-/// `conformance.checkSbtrBytes`.
 pub fn decodeTraceWithBudget(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -929,8 +874,6 @@ pub fn decodeTraceWithBudget(
     const max_possible_steps = (bytes.len - header_byte_len) / (4 + fault_plan_byte_len);
     if (hdr.step_count > max_possible_steps) {
         if (diag_out) |d| {
-            // Walk the valid prefix allocation-free so diag_out reports the exact
-            // failing record index and byte offset without allocating for hdr.step_count.
             var it = TraceIterator(Action).init(bytes) catch |err| {
                 d.* = .{
                     .err = err,
@@ -987,11 +930,6 @@ pub fn decodeTraceWithBudget(
     return steps;
 }
 
-/// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`
-/// under `default_max_decoded_bytes`, optionally populating `diag_out` on error.
-/// Fails closed with `error.DecodeBudgetExceeded` before allocation if the materialized
-/// slice would exceed `default_max_decoded_bytes`; use `decodeTraceWithBudget` for a
-/// custom limit or `TraceIterator(Action)` for zero-allocation streaming validation.
 pub fn decodeTraceWithDiag(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -1001,10 +939,6 @@ pub fn decodeTraceWithDiag(
     return decodeTraceWithBudget(Action, allocator, bytes, default_max_decoded_bytes, diag_out);
 }
 
-/// Decodes a binary `SBTR` trace into an allocator-owned slice of `TraceStep(Action)`
-/// under `default_max_decoded_bytes`. Fails loudly with `error.ActionSchemaMismatch`
-/// if `Action` changed, or `error.DecodeBudgetExceeded` if the decoded slice would
-/// exceed `default_max_decoded_bytes`.
 pub fn decodeTrace(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -1015,7 +949,6 @@ pub fn decodeTrace(
 
 fn decodeFuzzFaultPlan(cursor: *poisons.ByteCursor) env.StepFaultPlan {
     const selector = cursor.nextU8();
-    // 75% of fuzz steps execute with no injected fault or clock jump
     if ((selector & 0x03) != 0) {
         return .none;
     }
@@ -1233,15 +1166,6 @@ fn decodeFuzzValueWithBounds(
     };
 }
 
-/// Total, infallible mapper converting arbitrary fuzz input bytes (`std.testing.fuzz`)
-/// into a valid slice of `TraceStep(Action)` entries inside `out_steps`.
-/// Never feeds raw fuzz bytes into strict `.sbtr` decoding.
-///
-/// Struct and tagged-union action types may declare an optional
-/// `pub const fuzz_bounds = .{ .field = .{ .min = ..., .max = ... }, ... };`
-/// to keep integer payloads (including optional integers, integer arrays, and
-/// nested struct/union payloads) within domain bounds without changing the
-/// action's layout or SBTR wire encoding.
 pub fn decodeFuzzBytes(
     comptime Action: type,
     fuzz_bytes: []const u8,
@@ -1345,8 +1269,6 @@ fn appendFormattedValue(
     }
 }
 
-/// Formats a human-readable summary of `steps` (including header schema hash,
-/// per-step clock deltas, active fault directives, and action values).
 pub fn formatTraceAlloc(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -1404,9 +1326,6 @@ pub fn formatTraceAlloc(
     return try list.toOwnedSlice(allocator);
 }
 
-/// Emits a `.zig` regression test embedding the serialized `.sbtr` binary trace,
-/// a step-by-step action breakdown comment, and the caller-supplied `replay_body`
-/// (which decodes `regression_sbtr` and replays it against the target model or SUT).
 pub fn emitZigRegressionTestWithReplay(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -1420,21 +1339,6 @@ pub fn emitZigRegressionTestWithReplay(
 
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(allocator);
-
-    try list.print(
-        allocator,
-        "// Auto-generated regression reproducer (SBTR v{d}, schema_hash=0x{x:0>16}, steps={d})\n",
-        .{ current_format_version, actionSchemaHash(Action), steps.len },
-    );
-    for (steps, 0..) |step, idx| {
-        try list.print(
-            allocator,
-            "// step[{d}]: mono=+{d}ns wall={d}ns action=",
-            .{ idx, step.fault_plan.mono_delta_ns, step.fault_plan.wall_delta_ns },
-        );
-        try appendFormattedValue(Action, step.action, &list, allocator);
-        try list.append(allocator, '\n');
-    }
 
     try list.appendSlice(allocator, "test \"");
     for (test_name) |ch| {
@@ -1469,9 +1373,6 @@ pub fn emitZigRegressionTestWithReplay(
     return try list.toOwnedSlice(allocator);
 }
 
-/// Emits a `.zig` replay template embedding the serialized `.sbtr` binary trace and
-/// step-by-step action comments. Callers must supply a model-specific decode/replay
-/// assertion (or use `emitZigRegressionTestWithReplay`) to execute and verify the failure.
 pub fn emitZigRegressionTest(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -1483,7 +1384,7 @@ pub fn emitZigRegressionTest(
         allocator,
         test_name,
         steps,
-        "    // Decode `&regression_sbtr` with `sinebar.trace.decodeTrace` and replay against your model.\n    _ = &regression_sbtr;\n",
+        "    _ = &regression_sbtr;\n",
     );
 }
 
@@ -1502,7 +1403,7 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
 
     const SampleActionV2 = union(enum) {
         acquire: NodeId,
-        advance_clock: u32, // changed from u64 -> u32
+        advance_clock: u32,
         write_payload: struct {
             slot: u16,
             tag: [4]u8,
@@ -1546,13 +1447,11 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
         try std.testing.expectEqual(expected, actual);
     }
 
-    // Schema mismatch must fail loudly with error.ActionSchemaMismatch
     try std.testing.expectError(
         error.ActionSchemaMismatch,
         decodeTrace(SampleActionV2, std.testing.allocator, encoded),
     );
 
-    // Bad magic and unsupported version must fail loudly
     var bad_magic = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(bad_magic);
     bad_magic[0] = 'X';
@@ -1569,7 +1468,6 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
         decodeTrace(SampleActionV1, std.testing.allocator, bad_version),
     );
 
-    // Invalid StepFaultPlan tags and non-zero reserved bytes must fail loudly with CorruptTraceRecord
     const first_plan_offset = header_byte_len + 4;
     var bad_stream_kind = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(bad_stream_kind);
@@ -1603,7 +1501,6 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
         decodeTrace(SampleActionV1, std.testing.allocator, bad_reserved_1),
     );
 
-    // Encoding a StepFaultPlan with an unknown fault kind tag must fail loudly
     var bad_plan = env.StepFaultPlan.none;
     bad_plan.stream_fault_kind = 99;
     const bad_enc_steps = [_]Step{.{ .fault_plan = bad_plan, .action = .reset }};
@@ -1612,7 +1509,6 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
         encodeTrace(SampleActionV1, std.testing.allocator, &bad_enc_steps),
     );
 
-    // Human-readable trace printer and .zig regression emitter
     const printed = try formatTraceAlloc(SampleActionV1, std.testing.allocator, decoded);
     defer std.testing.allocator.free(printed);
     try std.testing.expect(std.mem.indexOf(u8, printed, "SBTR v1") != null);
@@ -1626,6 +1522,7 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     );
     defer std.testing.allocator.free(zig_src);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "const regression_sbtr = [_]u8{") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, zig_src, "//"));
 
     const replay_src = try emitZigRegressionTestWithReplay(
         SampleActionV1,
@@ -1637,7 +1534,6 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     defer std.testing.allocator.free(replay_src);
     try std.testing.expect(std.mem.indexOf(u8, replay_src, "decodeTrace(SampleActionV1") != null);
 
-    // High-bit enum(u64) values (>= 1 << 63) must hash cleanly at comptime
     const HighBitEnum = enum(u64) {
         low = 0,
         high = (@as(u64, 1) << 63) + 7,
@@ -1647,7 +1543,6 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     };
     try std.testing.expect(actionSchemaHash(HighBitAction) != 0);
 
-    // Explicit union tag values must change actionSchemaHash
     const ExplicitTagA = union(enum(u8)) {
         move: u8 = 1,
         stop: void = 2,
@@ -1658,7 +1553,6 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     };
     try std.testing.expect(actionSchemaHash(ExplicitTagA) != actionSchemaHash(ExplicitTagB));
 
-    // Sentinel arrays must distinguish schema hashes and initialize index N on decode
     const SentinelA = [2:0]u8;
     const SentinelB = [2:255]u8;
     const NonSentinel = [2]u8;
@@ -1689,14 +1583,12 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     try std.testing.expect(fuzz_sent.len > 0);
     try std.testing.expectEqual(@as(u8, 255), fuzz_sent[0].action[2]);
 
-    // Comptime struct fields must be rejected by isSerializableActionType
     const ComptimeFieldStruct = struct {
         comptime version: u8 = 1,
         value: u16,
     };
     try std.testing.expect(!isSerializableActionType(ComptimeFieldStruct));
 
-    // Special characters in test_name and enum tags must be escaped cleanly
     const NewlineTagEnum = enum(u8) {
         @"first\nsecond" = 0,
     };
@@ -1709,7 +1601,10 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     );
     defer std.testing.allocator.free(escaped_src);
     try std.testing.expect(std.mem.indexOf(u8, escaped_src, "test \"quote \\\"and\\\"\\nnewline\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, escaped_src, "action=.first\\nsecond\n") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, escaped_src, "//"));
+    const nl_printed = try formatTraceAlloc(NewlineTagEnum, std.testing.allocator, &nl_steps);
+    defer std.testing.allocator.free(nl_printed);
+    try std.testing.expect(std.mem.indexOf(u8, nl_printed, "action=.first\\nsecond\n") != null);
 }
 
 test "decodeFuzzBytes maps arbitrary fuzz inputs infallibly into valid TraceStep slices" {
@@ -1757,16 +1652,13 @@ test "encodeStepInto and decodeStep round-trip and reject invalid buffers and re
     try std.testing.expect(hash.canonicalEql(step.fault_plan, decoded.fault_plan));
     try std.testing.expect(hash.canonicalEql(step.action, decoded.action));
 
-    // Truncated payload
     try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, encoded[0 .. encoded.len - 1]));
 
-    // Trailing byte
     var extra: [max_sz + 1]u8 = undefined;
     @memcpy(extra[0..encoded.len], encoded);
     extra[encoded.len] = 0xaa;
     try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, extra[0 .. encoded.len + 1]));
 
-    // Invalid reserved fault-plan byte and invalid stream_channel tag
     var bad_plan = buf;
     bad_plan[31] = 1;
     try std.testing.expectError(error.CorruptTraceRecord, decodeStep(MiniAction, bad_plan[0..encoded.len]));
@@ -1844,7 +1736,6 @@ test "decodeFuzzBytes honors fuzz_bounds on structs, unions, signed ints, option
     try std.testing.expect(saw_neg_delta);
     try std.testing.expect(saw_pos_delta);
 
-    // Tagged union with both direct integer variant bounds and nested struct bounds.
     const UnionAction = union(enum) {
         del: u8,
         put: struct {
@@ -1910,7 +1801,6 @@ test "trace: decodeTraceIntoWithDiag and DecodeDiagnostic report record index, b
     var buf: [256]u8 = undefined;
     const encoded = try encodeTraceInto(Action, &steps, &buf);
 
-    // 1. Corrupt record 1 reserved fault_plan byte
     var corrupt: [256]u8 = undefined;
     @memcpy(corrupt[0..encoded.len], encoded);
     const rec1_offset: usize = header_byte_len + 4 + fault_plan_byte_len + 2;
@@ -1945,7 +1835,6 @@ test "trace: decodeTraceIntoWithDiag and DecodeDiagnostic report record index, b
     try std.testing.expectEqual(@as(i64, @intCast(rec1_offset)), parsed.value.object.get("byte_offset").?.integer);
     try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("declared_steps").?.integer);
 
-    // 2. Trailing bytes via decodeTraceWithDiag
     var trailing: [260]u8 = undefined;
     @memcpy(trailing[0..encoded.len], encoded);
     trailing[encoded.len] = 0x77;
@@ -1956,7 +1845,6 @@ test "trace: decodeTraceIntoWithDiag and DecodeDiagnostic report record index, b
     try std.testing.expectEqual(@as(?u32, null), diag.record_index);
     try std.testing.expectEqual(encoded.len, diag.byte_offset);
 
-    // 3. decodeTraceWithDiag populates diag_out on OutOfMemory
     try std.testing.expectError(
         error.OutOfMemory,
         decodeTraceWithDiag(Action, std.testing.failing_allocator, encoded, &diag),
@@ -1966,7 +1854,6 @@ test "trace: decodeTraceIntoWithDiag and DecodeDiagnostic report record index, b
     try std.testing.expectEqual(header_byte_len, diag.byte_offset);
     try std.testing.expectEqual(@as(?u32, 2), diag.declared_steps);
 
-    // 4. writeJsonString escapes quotes, backslashes, control chars, and invalid UTF-8 bytes
     var esc_buf: [96]u8 = undefined;
     var ew = std.Io.Writer.fixed(&esc_buf);
     try writeJsonString(&ew, "a\"b\\c\n\x01\xc3\xa9\xff");
@@ -1986,7 +1873,6 @@ test "trace: decodeTraceWithDiag preflight truncation reports exact failing reco
     const encoded = try encodeTrace(Action, alloc, &steps);
     defer alloc.free(encoded);
 
-    // Truncate right after record 0 (record 0 is complete, record 1 is missing).
     const trunc_offset = header_byte_len + (encoded.len - header_byte_len) / 2;
     const truncated = encoded[0..trunc_offset];
 
@@ -2018,8 +1904,6 @@ test "trace: decodeTrace enforces checked decoded-memory budget before allocatio
     };
     const alloc = std.testing.allocator;
 
-    // Construct a compact ~39 KiB SBTR trace of 1,025 `.noop` steps whose
-    // materialized `[]TraceStep(WideAction)` slice exceeds the 64 MiB default budget.
     const step_count: u32 = @intCast((default_max_decoded_bytes / @sizeOf(TraceStep(WideAction))) + 1);
     var one_rec_buf: [64]u8 = undefined;
     const noop_step: TraceStep(WideAction) = TraceStep(WideAction).init(.noop);
@@ -2043,7 +1927,6 @@ test "trace: decodeTrace enforces checked decoded-memory budget before allocatio
     }
     try std.testing.expectEqual(total_wire_len, cursor);
 
-    // Passing failing_allocator proves DecodeBudgetExceeded triggers before any allocation.
     var diag: DecodeDiagnostic = undefined;
     try std.testing.expectError(
         error.DecodeBudgetExceeded,
@@ -2054,7 +1937,6 @@ test "trace: decodeTrace enforces checked decoded-memory budget before allocatio
     try std.testing.expectEqual(header_byte_len, diag.byte_offset);
     try std.testing.expectEqual(@as(?u32, step_count), diag.declared_steps);
 
-    // Zero-allocation streaming validation remains available beyond the materialized decode budget.
     var iter = try TraceIterator(WideAction).init(wire);
     var streamed: u32 = 0;
     while (try iter.next()) |step| {
@@ -2087,14 +1969,12 @@ test "trace: decodeTraceWithBudget enforces exact byte boundary, zero-step trace
     defer alloc.free(decoded);
     try std.testing.expectEqual(@as(usize, 2), decoded.len);
 
-    // Empty trace succeeds even under a 0-byte budget.
     const empty_encoded = try encodeTrace(Action, alloc, &.{});
     defer alloc.free(empty_encoded);
     const empty_decoded = try decodeTraceWithBudget(Action, alloc, empty_encoded, 0, &diag);
     defer alloc.free(empty_decoded);
     try std.testing.expectEqual(@as(usize, 0), empty_decoded.len);
 
-    // Overflowing step_count * @sizeOf(TraceStep(Action)) fails closed with DecodeBudgetExceeded.
     try std.testing.expectError(
         error.DecodeBudgetExceeded,
         checkedDecodedBytes(Action, std.math.maxInt(usize), std.math.maxInt(usize)),

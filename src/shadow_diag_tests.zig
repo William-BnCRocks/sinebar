@@ -153,7 +153,6 @@ test "buffer-backed mismatchId and checkInvariants survive runTrace and shrinkFa
 
     const Runner = ShadowRunner(Model, Sut, Action);
 
-    // 1. Buffer-backed mismatchId with caller-supplied buffer and shrinkFailure.
     var custom_buf: [64]u8 = undefined;
     const trace_steps = [_]Runner.Step{
         Runner.Step.init(.noop),
@@ -175,13 +174,11 @@ test "buffer-backed mismatchId and checkInvariants survive runTrace and shrinkFa
     try std.testing.expectEqual(@as(usize, 1), shrunk.steps.len);
     try std.testing.expectEqualStrings("bucket_mismatch:4!=5", shrunk.signature.failed_invariant_id);
 
-    // 2. Buffer-backed Model.checkInvariants using default thread-local buffer.
     const res_model_inv = Runner.runTrace(&.{Runner.Step.init(.{ .trigger_model_inv = 9 })}, .{});
     try std.testing.expect(!res_model_inv.passed);
     try std.testing.expectEqual(FailureOrigin.model, res_model_inv.failure.?.signature.origin);
     try std.testing.expectEqualStrings("model_inv_bucket_9", res_model_inv.failure.?.signature.failed_invariant_id);
 
-    // 3. Buffer-backed Sut.checkInvariants using default thread-local buffer.
     const res_sut_inv = Runner.runTrace(&.{Runner.Step.init(.{ .trigger_sut_inv = 3 })}, .{});
     try std.testing.expect(!res_sut_inv.passed);
     try std.testing.expectEqual(FailureOrigin.sut, res_sut_inv.failure.?.signature.origin);
@@ -235,7 +232,6 @@ test "checkInvariants and mismatchId accept coercible mutable slice return types
         pub fn projectToModel(self: *const @This()) Model.State {
             return .{ .bucket = self.bucket, .bad_model = self.bad_model };
         }
-        // 1-arg checkInvariants returning ?[]u8 (regression for strict return-type check).
         pub fn checkInvariants(self: *const @This()) ?[]u8 {
             if (self.bad_sut) return &static_inv_buf;
             return null;
@@ -302,7 +298,6 @@ test "fuzzTestOne and shrinkFailure handle re-entrant runTrace sharing default_i
 
     const Runner = ShadowRunner(Model, Sut, Action);
 
-    // 1. Both runTrace and shrinkFailure sharing default_id_buffer (id_buffer == null).
     const trace_steps = [_]Runner.Step{
         Runner.Step.init(.noop),
         Runner.Step.init(.{ .fail_a = 10 }),
@@ -323,7 +318,6 @@ test "fuzzTestOne and shrinkFailure handle re-entrant runTrace sharing default_i
     try std.testing.expectEqual(@as(usize, 1), shrunk.steps.len);
     try std.testing.expectEqualStrings("reent:10!=11", shrunk.signature.failed_invariant_id);
 
-    // 2. fuzzTestOne where on_failure re-enters shrinkFailure and runTrace on the same thread.
     const Capture = struct {
         shrunk_id: ?[]u8 = null,
         overwrite_id: ?[]u8 = null,
@@ -342,7 +336,6 @@ test "fuzzTestOne and shrinkFailure handle re-entrant runTrace sharing default_i
                 self.shrunk_id = std.testing.allocator.dupe(u8, owned_res.signature.failed_invariant_id) catch null;
             } else |_| {}
 
-            // Explicitly overwrite default_id_buffer with a different mismatch.
             const other = Runner.runTrace(&.{Runner.Step.init(.{ .fail_b = 77 })}, .{});
             if (other.failure) |f| {
                 self.overwrite_id = std.testing.allocator.dupe(u8, f.signature.failed_invariant_id) catch null;
@@ -427,7 +420,6 @@ test "ShadowRunner populates mismatch_detail with expected and projected field v
 
     const Runner = ShadowRunner(Model, Sut, Action);
 
-    // 1. Enum mismatch detail + formatFailureAlloc + FailureInfo.format.
     const r_enum = Runner.runTrace(&.{Runner.Step.init(.bad_enum)}, .{});
     try std.testing.expect(!r_enum.passed);
     try std.testing.expectEqualStrings("mode", r_enum.failure.?.signature.failed_invariant_id);
@@ -441,20 +433,17 @@ test "ShadowRunner populates mismatch_detail with expected and projected field v
     defer std.testing.allocator.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "  mismatch: mode: expected=.idle projected=.active\n") != null);
 
-    // 2. Array element field mismatch: signature stays index-free while detail includes [3].
     const r_arr = Runner.runTrace(&.{Runner.Step.init(.bad_array_field)}, .{});
     try std.testing.expect(!r_arr.passed);
     try std.testing.expectEqualStrings("shots.tombstoned", r_arr.failure.?.signature.failed_invariant_id);
     try std.testing.expectEqualStrings("shots[3].tombstoned: expected=false projected=true", r_arr.failure.?.mismatch_detail);
 
-    // 3. Optional null vs non-null mismatch.
     const r_opt = Runner.runTrace(&.{Runner.Step.init(.bad_optional_presence)}, .{});
     try std.testing.expect(!r_opt.passed);
     try std.testing.expectEqualStrings("opt_slot", r_opt.failure.?.signature.failed_invariant_id);
     try std.testing.expect(std.mem.startsWith(u8, r_opt.failure.?.mismatch_detail, "opt_slot: expected="));
     try std.testing.expect(std.mem.endsWith(u8, r_opt.failure.?.mismatch_detail, " projected=null"));
 
-    // 4. Tagged union same-tag payload mismatch vs tag mismatch.
     const r_upay = Runner.runTrace(&.{Runner.Step.init(.bad_union_payload)}, .{});
     try std.testing.expect(!r_upay.passed);
     try std.testing.expectEqualStrings("payload.count: expected=10 projected=42", r_upay.failure.?.mismatch_detail);
@@ -463,14 +452,12 @@ test "ShadowRunner populates mismatch_detail with expected and projected field v
     try std.testing.expect(!r_utag.passed);
     try std.testing.expect(std.mem.startsWith(u8, r_utag.failure.?.mismatch_detail, "payload: expected="));
 
-    // 5. Caller-supplied tight detail_buffer truncates cleanly with "...".
     var tiny_buf: [20]u8 = undefined;
     const r_trunc = Runner.runTrace(&.{Runner.Step.init(.bad_array_field)}, .{ .detail_buffer = &tiny_buf });
     try std.testing.expect(!r_trunc.passed);
     try std.testing.expectEqual(@as(usize, 20), r_trunc.failure.?.mismatch_detail.len);
     try std.testing.expect(std.mem.endsWith(u8, r_trunc.failure.?.mismatch_detail, "..."));
 
-    // 6. Zero-length detail_buffer disables detail formatting safely without panicking.
     var empty_buf: [0]u8 = .{};
     const r_empty = Runner.runTrace(&.{Runner.Step.init(.bad_enum)}, .{ .detail_buffer = &empty_buf });
     try std.testing.expect(!r_empty.passed);
@@ -529,7 +516,6 @@ test "ShadowRunner mismatch_detail descends into canonicalView and slice length/
 }
 
 test "ShadowRunner mismatch_detail handles non-formattable canonicalView states, overlapping scratch buffers, and wide f128 floats" {
-    // 1. State with comptime fn () void field excluded by canonicalView compiles and formats canonically.
     const HiddenPayload = struct {
         ready: bool = false,
         internal_id: u32 = 332211,
@@ -569,7 +555,6 @@ test "ShadowRunner mismatch_detail handles non-formattable canonicalView states,
     try std.testing.expect(!r_cv.passed);
     try std.testing.expectEqualStrings("item: expected=true projected=null", r_cv.failure.?.mismatch_detail);
 
-    // 2. Overlapping id_buffer and detail_buffer never corrupt failed_invariant_id or break shrinkFailure.
     const AliasAction = union(enum) { noop: void, diverge: u8 };
     const AliasModel = struct {
         pub const State = struct { count: u8 = 0 };
@@ -628,7 +613,6 @@ test "ShadowRunner mismatch_detail handles non-formattable canonicalView states,
     try std.testing.expectEqual(@as(usize, 1), shrunk_alias.steps.len);
     try std.testing.expectEqualStrings("channel:4!=5", shrunk_alias.signature.failed_invariant_id);
 
-    // 3. Distinct large-exponent f128 values format distinctly via scientific notation.
     const F128Action = enum(u8) { diverge };
     const F128State = struct { n: f128 = 1e1000 };
     const F128Model = struct {
@@ -677,7 +661,6 @@ test "ShadowRunner passes StepFaultReader to 3-arg and 4-arg Model.step and trac
         oom_rollbacks: u32 = 0,
     };
 
-    // 4-arg Model.step(*State, *const VirtualClock, *StepFaultReader, Action)
     const Model4 = struct {
         pub const State = GatedState;
         pub fn init() State {
@@ -780,25 +763,18 @@ test "ShadowRunner passes StepFaultReader to 3-arg and 4-arg Model.step and trac
 
     const Runner4 = ShadowRunner(Model4, GatedSut, Action);
     const steps = [_]Runner4.Step{
-        // Step 0: gate closed -> scheduled write stream fault is NOT reached on either tier.
         Runner4.Step.withFault(.send_stream, env.StepFaultPlan.withChannelStreamFault(.write, .rst, 0, 0)),
-        // Step 1: open gate.
         Runner4.Step.init(.toggle_gate),
-        // Step 2: gate open -> scheduled write stream fault IS reached on both tiers.
         Runner4.Step.withFault(
             .send_stream,
             env.StepFaultPlan.withChannelStreamFault(.write, .rst, 0, 0).andMonoDelta(50),
         ),
-        // Step 3: scheduled read-channel stream fault does NOT match write op -> unreached on both tiers.
         Runner4.Step.withFault(.send_stream, env.StepFaultPlan.withChannelStreamFault(.read, .rst, 0, 0)),
-        // Step 4: scheduled disk fault IS reached on both tiers.
         Runner4.Step.withFault(.sync_disk, env.StepFaultPlan.withDiskFault(.fsync_err, 0, 0)),
-        // Step 5: co-scheduled OOM + stream fault: OOM fires before stream op, so OOM reached=1, stream reached=0.
         Runner4.Step.withFault(
             .alloc_and_stream,
             env.StepFaultPlan.withOom(0).andChannelStreamFault(.write, .rst, 0, 0),
         ),
-        // Step 6: scheduled OOM on step that does no allocation -> oom_scheduled += 1, oom_reached unchanged.
         Runner4.Step.withFault(.toggle_gate, env.StepFaultPlan.withOom(0)),
     };
 
@@ -820,7 +796,6 @@ test "ShadowRunner passes StepFaultReader to 3-arg and 4-arg Model.step and trac
         fmt_cov,
     );
 
-    // Partial failure preserves FaultCoverage accumulated up through the failing step.
     const fail_steps = [_]Runner4.Step{
         Runner4.Step.init(.toggle_gate),
         Runner4.Step.withFault(.send_stream, env.StepFaultPlan.withChannelStreamFault(.write, .rst, 0, 0)),
@@ -834,7 +809,6 @@ test "ShadowRunner passes StepFaultReader to 3-arg and 4-arg Model.step and trac
     try std.testing.expectEqual(@as(usize, 1), fail_res.faults.model_stream_reached);
     try std.testing.expectEqual(@as(usize, 0), fail_res.faults.disk_scheduled);
 
-    // 3-arg Model.step(*State, *StepFaultReader, Action) and legacy *StepFaultCursor both compile and work.
     const Model3Reader = struct {
         pub const State = struct { resets: u32 = 0 };
         pub fn init() State {
@@ -896,7 +870,6 @@ test "ShadowRunner passes StepFaultReader to 3-arg and 4-arg Model.step and trac
     try std.testing.expectEqual(@as(usize, 1), r3c.faults.sut_stream_reached);
     try std.testing.expectEqual(@as(usize, 0), r3c.faults.model_stream_reached);
 
-    // 4-arg generic `faults: anytype` preserves pre-StepFaultReader *StepFaultCursor dispatch.
     const Model4Generic = struct {
         pub const State = Model3Cursor.State;
         pub fn init() State {
@@ -1105,7 +1078,6 @@ test "shadow: RunSummary and SeededRunResult surface action_seed, shadow_seed, w
     try std.testing.expectEqual(@as(u64, 0x1111), try std.fmt.parseInt(u64, sum_obj.get("action_seed").?.string, 10));
     try std.testing.expectEqual(@as(u64, 0x2222), try std.fmt.parseInt(u64, sum_obj.get("shadow_seed").?.string, 10));
 
-    // Reconstructing a two-field SeededRunResult literal keeps top-level and summary JSON seeds in sync.
     const rebuilt: shadow.SeededRunResult(Action) = .{ .summary = seeded.summary, .steps = seeded.steps };
     var rebuilt_buf: [1024]u8 = undefined;
     var rw = std.Io.Writer.fixed(&rebuilt_buf);
@@ -1124,7 +1096,6 @@ test "shadow: RunSummary and SeededRunResult surface action_seed, shadow_seed, w
         rebuilt_sum.get("shadow_seed").?.string,
     );
 
-    // Direct runTrace sets shadow_seed (including default >2^53 seed) and leaves action_seed null.
     const default_cfg: ShadowConfig = .{};
     const tr = Runner.runTrace(&.{trace.TraceStep(Action).init(.inc)}, default_cfg);
     try std.testing.expectEqual(@as(?u64, null), tr.action_seed);
@@ -1285,7 +1256,6 @@ test "ShadowRunner.auditSensitivity detects every top-level field across rich ca
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.skipped_unperturbable, report.fields[9].status);
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.skipped_unperturbable, report.fields[10].status);
 
-    // Verify writeSummary and writeJson produce valid output.
     var sum_buf: [512]u8 = undefined;
     var sw = std.Io.Writer.fixed(&sum_buf);
     try report.writeSummary(&sw);
@@ -1317,7 +1287,6 @@ test "ShadowRunner.auditSensitivity flags dead top-level and deep nested project
             meta_observed: u32,
         };
         pub fn canonicalView(self: *const @This()) View {
-            // Deliberately omits `ignored_epoch` and `meta.dead_nested`.
             return .{
                 .visible = self.visible,
                 .meta_observed = self.meta.observed,
@@ -1350,7 +1319,6 @@ test "ShadowRunner.auditSensitivity flags dead top-level and deep nested project
     const Runner = ShadowRunner(Model, Sut, Action);
     const steps = [_]Runner.Step{Runner.Step.init(.tick)};
 
-    // Smoke sweep catches the dead top-level `ignored_epoch` field.
     const smoke_rep = Runner.auditSensitivityWithConfig(&steps, .{}, .{ .deep_nested = false });
     try std.testing.expect(smoke_rep.baseline_passed);
     try std.testing.expect(!smoke_rep.all_detected);
@@ -1359,7 +1327,6 @@ test "ShadowRunner.auditSensitivity flags dead top-level and deep nested project
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, smoke_rep.fields[1].status);
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, smoke_rep.fields[2].status);
 
-    // Deep sweep also catches the dead nested `meta.dead_nested` leaf!
     const deep_rep = Runner.auditSensitivityWithConfig(&steps, .{}, .{ .deep_nested = true });
     try std.testing.expect(deep_rep.baseline_passed);
     try std.testing.expect(!deep_rep.all_detected);
@@ -1412,20 +1379,17 @@ test "ShadowRunner.auditSensitivity flags vacuous zero-check harnesses, failing 
     const GoodRunner = ShadowRunner(ScalarModel, GoodSut, Action);
     const steps = [_]GoodRunner.Step{GoodRunner.Step.init(.inc)};
 
-    // Non-struct root state passes when checked.
     const ok_rep = GoodRunner.auditSensitivity(&steps, .{});
     try ok_rep.expectAllDetected();
     try std.testing.expectEqualStrings("<root>", ok_rep.fields[0].name);
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, ok_rep.fields[0].status);
 
-    // Vacuous harness (empty steps + check_initial_state = false) flags root as undetected.
     const vacuous_rep = GoodRunner.auditSensitivity(&.{}, .{ .check_initial_state = false });
     try std.testing.expect(vacuous_rep.baseline_passed);
     try std.testing.expect(!vacuous_rep.all_detected);
     try std.testing.expectError(error.UnobservedProjectionField, vacuous_rep.expectAllDetected());
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, vacuous_rep.fields[0].status);
 
-    // Failing baseline reports BaselineFailed without running misleading perturbations.
     const BadRunner = ShadowRunner(ScalarModel, BadSut, Action);
     const bad_rep = BadRunner.auditSensitivity(&steps, .{});
     try std.testing.expect(!bad_rep.baseline_passed);
@@ -1448,7 +1412,6 @@ test "ShadowRunner.auditSensitivity keeps sibling leaf indices stable across nul
             label: [3:0]u8,
         };
         pub fn canonicalView(self: *const @This()) View {
-            // Deliberately omits `pair.dead_b` after a `null` optional sibling.
             return .{
                 .opt_a = self.pair.opt_a,
                 .label = self.label,
@@ -1484,7 +1447,6 @@ test "ShadowRunner.auditSensitivity keeps sibling leaf indices stable across nul
 }
 
 test "ShadowRunner.auditSensitivity fails closed on unaudited canonicalView and supports perturbForSensitivity" {
-    // 1. Bounded-slice canonicalView with len == items.len must NOT panic/OOB; fails closed as incomplete.
     const UnsafeViewState = struct {
         items: [4]u8 = .{ 1, 2, 3, 4 },
         len: usize = 4,
@@ -1520,7 +1482,6 @@ test "ShadowRunner.auditSensitivity fails closed on unaudited canonicalView and 
     try std.testing.expectEqual(@as(usize, 2), unsafe_rep.skipped_fields);
     try std.testing.expectError(error.AuditIncomplete, unsafe_rep.expectAllDetected());
 
-    // 2. Providing validity-preserving perturbForSensitivity perturbs len=4 -> 3 safely and detects all fields.
     const SafeViewState = struct {
         items: [4]u8 = .{ 1, 2, 3, 4 },
         len: usize = 4,
@@ -1572,7 +1533,6 @@ test "ShadowRunner.auditSensitivity fails closed on unaudited canonicalView and 
 test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incompleteness, vectors, errors, zero-checked states, unrelated rerun errors, and reentrancy" {
     const Action = enum(u8) { tick };
 
-    // 1. Deep mode catches unobserved interior array element [1], and leaf-cap truncation marks incomplete.
     const MidDropState = struct {
         pub const sensitivity_allow_raw_perturbation = true;
         arr: [3]u8 = .{ 10, 20, 30 },
@@ -1604,7 +1564,6 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
     try std.testing.expect(!mid_rep.all_detected);
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, mid_rep.fields[0].status);
 
-    // Leaf cap truncation (max_deep_leaves_per_field = 1 on 3-element array) marks report incomplete.
     const cap_rep = MidRunner.auditSensitivityWithConfig(
         &.{MidRunner.Step.init(.tick)},
         .{},
@@ -1615,7 +1574,6 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, cap_rep.fields[0].status);
     try std.testing.expectError(error.AuditIncomplete, cap_rep.expectAllDetected());
 
-    // Zero deep leaf budget runs no replays and fails closed as AuditIncomplete.
     const zero_cap_rep = MidRunner.auditSensitivityWithConfig(
         &.{MidRunner.Step.init(.tick)},
         .{},
@@ -1626,7 +1584,6 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.not_run, zero_cap_rep.fields[0].status);
     try std.testing.expectError(error.AuditIncomplete, zero_cap_rep.expectAllDetected());
 
-    // 2. Canonical @Vector, error_set, and error_union fields are perturbed and detected.
     const VecErr = error{ Alpha, Beta };
     const VecErrState = struct {
         lanes: @Vector(2, u8) = .{ 1, 2 },
@@ -1655,7 +1612,6 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
     try vec_rep.expectAllDetected();
     try std.testing.expectEqual(@as(usize, 3), vec_rep.detected_fields);
 
-    // 3. Zero-checked-field state (all void/u0) fails closed with AuditIncomplete instead of all_detected = true.
     const EmptyModel = struct {
         pub const State = struct { u: void = {}, z: u0 = 0 };
         pub fn init() State {
@@ -1678,7 +1634,6 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
     try std.testing.expect(!empty_rep.all_detected);
     try std.testing.expectError(error.AuditIncomplete, empty_rep.expectAllDetected());
 
-    // 4. Unrelated rerun error (stateful FixedBufferAllocator exhaustion) is NOT misclassified as detected.
     const AllocState = struct {
         pub const sensitivity_allow_raw_perturbation = true;
         observed: u32 = 1,
@@ -1723,7 +1678,6 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
     try std.testing.expect(alloc_rep.rerun_error != null);
     try std.testing.expectError(error.AuditIncomplete, alloc_rep.expectAllDetected());
 
-    // 5. Reentrant auditSensitivity inside Sut.step restores outer thread-local state.
     const InnerModel = struct {
         pub const State = u32;
         pub fn init() u32 {
@@ -1780,13 +1734,11 @@ test "ShadowRunner.auditSensitivity handles deep interior arrays, leaf-cap incom
 test "ShadowRunner.auditSensitivity avoids zero-synthesizing hook-only canonicalView payloads and isolates deep tagged-union variants" {
     const Action = enum(u8) { switch_to_b };
 
-    // 1. Hook-only canonicalView requiring len >= 1 wrapped in a null optional must NOT synthesize len=0.
     const NonEmptyView = struct {
         items: [4]u8 = .{ 7, 8, 9, 10 },
         len: usize = 1,
 
         pub fn canonicalView(self: *const @This()) []const u8 {
-            // Panics in Debug/ReleaseSafe if len == 0 or len > items.len.
             std.debug.assert(self.len >= 1 and self.len <= self.items.len);
             return self.items[0..self.len];
         }
@@ -1836,7 +1788,6 @@ test "ShadowRunner.auditSensitivity avoids zero-synthesizing hook-only canonical
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.skipped_unperturbable, wrap_rep.fields[0].status);
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.detected, wrap_rep.fields[1].status);
 
-    // 2. Tagged union switching from observed variant `a` to unobserved variant `b` is caught in deep mode.
     const Variant = union(enum) {
         a: bool,
         b: bool,
@@ -1852,7 +1803,6 @@ test "ShadowRunner.auditSensitivity avoids zero-synthesizing hook-only canonical
         pub fn canonicalView(self: *const @This()) View {
             return switch (self.v) {
                 .a => |val| .{ .a = val },
-                // Deliberately drops the `b` payload while observing the tag.
                 .b => .b_tag_only,
             };
         }

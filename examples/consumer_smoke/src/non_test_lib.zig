@@ -65,8 +65,6 @@ export fn sinebar_non_test_anchor(seed: u64) u64 {
     var sfa = sinebar.StepFailingAllocator.init(fba.allocator());
     sfa.attachOdometer(&env.odometer);
 
-    // Instantiate core generic functions with machine-sized usize/isize fields
-    // so Zig type-checks 32-bit narrowing and hashing paths on non-test builds.
     const step_arr = [_]sinebar.TraceStep(TinyAction){
         .{ .action = .{ .inc = 1 } },
         .{ .action = .{ .shift = -1 } },

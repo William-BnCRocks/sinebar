@@ -12,10 +12,6 @@ pub const hello_payload_bytes: usize = 14;
 pub const ack_start_payload_bytes: usize = 4;
 pub const step_result_payload_bytes: usize = 13;
 
-// -----------------------------------------------------------------------------
-// SBPP (sinebar-pipe/1) — Crash-Safe Length-Prefixed Pipe Protocol
-// -----------------------------------------------------------------------------
-
 pub const FrameType = enum(u8) {
     hello = 1,
     step = 2,
@@ -268,13 +264,6 @@ pub const CrossBinaryResult = struct {
         };
     }
 
-    /// Returns a behavioral `FailureSignature` for cross-binary shrinking.
-    ///
-    /// For `.digest_mismatch`, distinguishes regressions by the failing step's
-    /// action tag (when `Action` is an enum or tagged union) plus the reference
-    /// and candidate step outcomes, instead of collapsing every digest mismatch
-    /// into the generic `"sbpp_digest_mismatch"` signature. All other statuses
-    /// delegate to `signature()`.
     pub fn behavioralSignature(
         self: CrossBinaryResult,
         comptime Action: type,
@@ -372,9 +361,6 @@ fn remainingDeadlineNs(io: std.Io, deadline: std.Io.Timestamp) i96 {
     return deadline.nanoseconds - std.Io.Clock.awake.now(io).nanoseconds;
 }
 
-/// Waits until `file` has data available to read, reaches EOF/HUP, or passes
-/// `deadline` on `.awake` clock — independently of child process exit so an
-/// inherited grandchild stdout writer cannot stall parent timeout handling.
 fn waitPipeReadableDeadline(
     file: std.Io.File,
     io: std.Io,
@@ -476,8 +462,6 @@ const WriteDeadlineStatus = enum {
     io_error,
 };
 
-/// Waits until `file` can accept a non-blocking pipe write chunk, detects a
-/// broken pipe, or passes `deadline` on `.awake` clock.
 fn waitPipeWritableDeadline(
     file: std.Io.File,
     io: std.Io,
@@ -518,18 +502,12 @@ fn waitPipeWritableDeadline(
     }
 }
 
-/// Writes `data` in bounded chunks while honoring `deadline` so an unread pipe
-/// held open by a grandchild helper cannot stall parent timeout handling.
 fn writeAllFileDeadline(
     file: std.Io.File,
     io: std.Io,
     data: []const u8,
     deadline: std.Io.Timestamp,
 ) WriteDeadlineStatus {
-    // POSIX guarantees `PIPE_BUF >= 512` bytes are writable without blocking
-    // whenever `poll(POLL.OUT)` reports readiness. On Windows, bounded 4 KiB
-    // chunks combined with StepWatchdog's `CancelIoEx` + `TerminateJobObject`
-    // ensure blocked writes abort promptly on deadline expiry.
     const chunk_cap: usize = if (builtin.os.tag == .windows) 4096 else 512;
     var written: usize = 0;
     while (written < data.len) {
@@ -644,9 +622,6 @@ fn parseFrameTypeByte(byte: u8) ?FrameType {
     };
 }
 
-/// Reads a fixed-size protocol frame from the child under `deadline`, rejecting
-/// mismatched frame types or impossible payload lengths from the 5-byte header
-/// before allocating or reading any payload bytes.
 fn readFixedFrameDeadline(
     file: std.Io.File,
     io: std.Io,
@@ -825,20 +800,12 @@ fn forceTerminateChildId(child_id: std.process.Child.Id, job: JobHandle) void {
         },
         .wasi => {},
         else => {
-            // Child runs in its own process group (`pgid = child_id`), so
-            // killing `-child_id` terminates both the worker and any descendants.
             std.posix.kill(-child_id, .KILL) catch {};
             std.posix.kill(child_id, .KILL) catch {};
         },
     }
 }
 
-/// Persistent single-child watchdog that terminates the child process via OS
-/// signal/handle if a startup handshake, step, or shutdown exceeds its
-/// absolute deadline, without mutating the parent's `std.process.Child` struct
-/// or pipe handles. The parent ALWAYS calls `stop()` (joining this thread)
-/// before calling `child.wait(io)` or `child.kill(io)` so `child_id` is never
-/// reaped or closed while the watchdog is alive.
 const StepWatchdog = struct {
     io: std.Io,
     child_id: std.process.Child.Id,
@@ -890,11 +857,6 @@ const StepWatchdog = struct {
         self.mutex.unlock(self.io);
     }
 
-    /// Disarms the active deadline under the mutex and returns `true` if either
-    /// the watchdog already fired OR the `.awake` clock had already reached or
-    /// passed the armed deadline (eliminating any thread-scheduling race where a
-    /// late frame arrives after the deadline before the watchdog reacquires the
-    /// mutex).
     fn disarm(self: *StepWatchdog) bool {
         self.mutex.lockUncancelable(self.io);
         const expired = self.timed_out.load(.acquire) or (self.armed and (self.immediate_fire or remainingDeadlineNs(self.io, self.deadline) <= 0));
@@ -973,11 +935,6 @@ const StepWatchdog = struct {
     }
 };
 
-/// Child-side `SBPP` (`sinebar-pipe/1`) server loop.
-///
-/// Emits `HELLO` on startup, reads length-prefixed `STEP` frames from `stdin`,
-/// writes and flushes `ACK_START` *before* invoking `onStep`, and writes
-/// `STEP_RESULT` with the step's outcome tag and 64-bit observable digest.
 pub fn SbppChild(comptime Action: type) type {
     comptime {
         if (!trace.isSerializableActionType(Action)) {
@@ -1010,8 +967,6 @@ pub fn SbppChild(comptime Action: type) type {
                         const step_idx = decoded.step_index;
                         const step = decoded.step;
 
-                        // Flush ACK_START before running the step so a crash or
-                        // hang pins the exact failing step index in the parent.
                         const ack_buf = encodeAckStartPayload(step_idx);
                         try writeFrame(stdout_file, io, .ack_start, &ack_buf);
 
@@ -1032,9 +987,6 @@ pub fn SbppChild(comptime Action: type) type {
     };
 }
 
-/// Parent-side crash-safe `SBPP` (`sinebar-pipe/1`) driver for out-of-process
-/// trace execution, watchdog-guarded hang detection, cross-binary differential
-/// replay, and signature-locked shrinking.
 var linux_fork_mutex: std.Io.Mutex = .init;
 
 pub fn SbppDriver(comptime Action: type) type {
@@ -1056,10 +1008,6 @@ pub fn SbppDriver(comptime Action: type) type {
             }
         }
 
-        /// Waits for the child to close `stdout` (signaling teardown completion)
-        /// under the watchdog, then stops and joins the watchdog BEFORE reaping
-        /// `child` via `child.wait(io)` or `child.kill(io)`. This eliminates any
-        /// PID/HANDLE use-after-close race across POSIX and Windows.
         const ShutdownOutcome = struct {
             timed_out: bool,
             wait_failed: bool,
@@ -1123,11 +1071,6 @@ pub fn SbppDriver(comptime Action: type) type {
             }
         }
 
-        /// Waits for `child` to exit before `deadline` (after the watchdog
-        /// thread has already been stopped and joined so `child.id` is owned
-        /// exclusively by this thread). Returns `.timed_out = true` and kills
-        /// the child if it does not exit in time (e.g. if it closed stdout and
-        /// then hung during teardown).
         fn waitChildDeadline(
             child: *std.process.Child,
             job: JobHandle,
@@ -1302,11 +1245,6 @@ pub fn SbppDriver(comptime Action: type) type {
             forceKillAndReapChild(child, watchdog.job, io);
         }
 
-        /// Executes `steps` against a child process speaking `SBPP` (`sinebar-pipe/1`).
-        ///
-        /// Classifies `startup_error`, `crash`, `timeout`, `invariant_fail`,
-        /// `protocol_error`, and `passed`. When `record_digests` is `true`,
-        /// caller must call `result.deinit(allocator)`.
         fn spawnLinuxWorker(
             io: std.Io,
             allocator: std.mem.Allocator,
@@ -1354,7 +1292,6 @@ pub fn SbppDriver(comptime Action: type) type {
                     if (n == 0) break;
                     try env_bytes.appendSlice(arena, tmp[0..n]);
                 }
-                // Ensure trailing NUL if non-empty.
                 if (env_bytes.items.len > 0 and env_bytes.items[env_bytes.items.len - 1] != 0) {
                     try env_bytes.append(arena, 0);
                 }
@@ -1408,8 +1345,6 @@ pub fn SbppDriver(comptime Action: type) type {
             if (linux.errno(null_rc) != .SUCCESS) return error.SpawnFailed;
             dev_null = @intCast(null_rc);
 
-            // Serialize err_pipe creation + fork + parent err_pipe[1] close so concurrent
-            // launches in the same process never inherit another launch's err_pipe writer.
             linux_fork_mutex.lockUncancelable(io);
             var fork_locked = true;
             errdefer if (fork_locked) linux_fork_mutex.unlock(io);
@@ -1421,7 +1356,6 @@ pub fn SbppDriver(comptime Action: type) type {
             const pid: linux.pid_t = @intCast(fork_rc);
 
             if (pid == 0) {
-                // Child process: isolate process group, wire stdio, and exec.
                 const bail = struct {
                     fn f(ep: linux.fd_t) noreturn {
                         const marker = [_]u8{1};
@@ -1435,8 +1369,6 @@ pub fn SbppDriver(comptime Action: type) type {
                 var c_stdout = stdout_pipe[1];
                 var c_null = dev_null;
 
-                // Relocate any child-side fd < 3 so dup2 onto 0/1/2 never
-                // clobbers another pipe or becomes a no-op that retains CLOEXEC.
                 const moveAboveStdio = struct {
                     fn f(fd: *linux.fd_t) bool {
                         if (fd.* >= 3) return true;
@@ -1483,7 +1415,6 @@ pub fn SbppDriver(comptime Action: type) type {
                 bail(c_err);
             }
 
-            // Parent process: close child-only fds immediately, then release fork lock.
             closeIfOpen(&err_pipe[1]);
             linux_fork_mutex.unlock(io);
             fork_locked = false;
@@ -1491,8 +1422,6 @@ pub fn SbppDriver(comptime Action: type) type {
             closeIfOpen(&stdout_pipe[1]);
             closeIfOpen(&dev_null);
 
-            // Check err_pipe under startup_deadline: EOF means execve succeeded
-            // (CLOEXEC closed write end); any byte means execve failed.
             var err_byte: [1]u8 = undefined;
             var exec_failed = false;
             var exec_timed_out = false;
@@ -1690,7 +1619,6 @@ pub fn SbppDriver(comptime Action: type) type {
                 };
             };
 
-            // 1. Handshake: read and validate HELLO under remaining startup_timeout_ms.
             const hello_rem_ns = remainingDeadlineNs(io, launch_deadline);
             if (hello_rem_ns <= 0) {
                 killAndReap(&child, &watchdog, &watchdog_stopped, io);
@@ -1783,7 +1711,6 @@ pub fn SbppDriver(comptime Action: type) type {
             const step_buf = try allocator.alloc(u8, max_step_frame_payload);
             defer allocator.free(step_buf);
 
-            // 2. Step loop: send STEP -> await ACK_START -> await STEP_RESULT.
             for (steps, 0..) |step, idx| {
                 if (idx > std.math.maxInt(u32)) {
                     killAndReap(&child, &watchdog, &watchdog_stopped, io);
@@ -1896,7 +1823,6 @@ pub fn SbppDriver(comptime Action: type) type {
                     },
                 }
 
-                // 2a. Await ACK_START(step_idx)
                 var ack_payload: [ack_start_payload_bytes]u8 = undefined;
                 const ack_res = readFixedFrameDeadline(
                     stdout_file,
@@ -1908,10 +1834,6 @@ pub fn SbppDriver(comptime Action: type) type {
                 );
                 switch (ack_res) {
                     .ok => {
-                        // Validate ACK_START before deciding the timeout phase so a
-                        // complete, valid ACK received right as the deadline fires
-                        // is classified as acknowledged (`step_timeout`) while
-                        // malformed ACKs remain unacknowledged protocol errors.
                         const ack_idx = decodeAckStartPayload(&ack_payload);
                         if (ack_idx != step_idx) {
                             killAndReap(&child, &watchdog, &watchdog_stopped, io);
@@ -2035,7 +1957,6 @@ pub fn SbppDriver(comptime Action: type) type {
                     },
                 }
 
-                // 2b. Await STEP_RESULT(step_idx)
                 var res_payload: [step_result_payload_bytes]u8 = undefined;
                 const res_frame = readFixedFrameDeadline(
                     stdout_file,
@@ -2198,8 +2119,6 @@ pub fn SbppDriver(comptime Action: type) type {
                 }
             }
 
-            // 3. Clean shutdown: close stdin, wait for stdout EOF under watchdog,
-            //    stop/join watchdog, then reap child with child.wait(io).
             const shut = drainAndReap(&child, stdout_file, &watchdog, &watchdog_stopped, io, cfg.step_timeout_ms);
             const last_step_index: ?usize = if (steps.len > 0) steps.len - 1 else null;
             const had_steps = steps.len > 0;
@@ -2268,8 +2187,6 @@ pub fn SbppDriver(comptime Action: type) type {
             };
         }
 
-        /// Replays `steps` against two independent `SBPP` child binaries and
-        /// compares both execution status and per-step `(outcome, observable_digest)`.
         pub fn compareChildren(
             io: std.Io,
             allocator: std.mem.Allocator,
@@ -2341,8 +2258,6 @@ pub fn SbppDriver(comptime Action: type) type {
             return res.signature();
         }
 
-        /// Signature-locked shrinking for an out-of-process `SBPP` child
-        /// failure (crash, timeout, startup_error, or invariant_fail).
         pub fn shrinkChildFailure(
             io: std.Io,
             allocator: std.mem.Allocator,
@@ -2375,14 +2290,6 @@ pub fn SbppDriver(comptime Action: type) type {
             return res.signature();
         }
 
-        /// Signature-locked shrinking for cross-binary `SBPP` differential
-        /// failures (`digest_mismatch`, `outcome_mismatch`, or child crashes)
-        /// using `CrossBinaryResult.signature()`.
-        ///
-        /// When multiple steps in a trace can trigger `.digest_mismatch` and
-        /// shrinking must stay locked onto a specific regression, use
-        /// `shrinkCrossBinaryFailureWithClassifier` (for example with
-        /// `behavioralClassifier`).
         pub fn shrinkCrossBinaryFailure(
             io: std.Io,
             allocator: std.mem.Allocator,
@@ -2418,9 +2325,6 @@ pub fn SbppDriver(comptime Action: type) type {
             };
         }
 
-        /// Ready-to-pass 2-argument behavioral classifier for
-        /// `shrinkCrossBinaryFailureWithClassifier`, delegating directly to
-        /// `CrossBinaryResult.behavioralSignature(Action, steps)`.
         pub fn behavioralClassifier(
             steps: []const Step,
             result: *const CrossBinaryResult,
@@ -2456,20 +2360,6 @@ pub fn SbppDriver(comptime Action: type) type {
             };
         }
 
-        /// Signature-locked shrinking for cross-binary `SBPP` differential
-        /// failures with a caller-supplied behavioral classifier.
-        ///
-        /// `classifier` must be a function (or comptime function pointer)
-        /// accepting either `(steps: []const Step, result: *const CrossBinaryResult)`
-        /// or `(classifier_ctx, steps: []const Step, result: *const CrossBinaryResult)`
-        /// and returning `?shrink.FailureSignature` (or an error union of it).
-        /// Any non-static string slices inside the returned `FailureSignature`
-        /// must point into immutable/interned storage behind a pointer or slice
-        /// in `classifier_ctx` that outlives the entire
-        /// `shrinkCrossBinaryFailureWithClassifier` call and is not overwritten
-        /// by subsequent classifier invocations (never return slices into a
-        /// by-value `classifier_ctx` local copy). Returning `null` treats the
-        /// candidate trace as not reproducing the target failure.
         pub fn shrinkCrossBinaryFailureWithClassifier(
             io: std.Io,
             allocator: std.mem.Allocator,
@@ -2524,7 +2414,6 @@ test "SBPP HELLO validation and CrossBinaryResult signature separation" {
 
     try std.testing.expectEqualStrings("invalid_hello_length", validateHelloPayload(good[0..8], 0x1234_5678_9abc_def0).?);
 
-    // ref_failed vs cand_failed produce distinct FailureSignatures (model vs sut origin).
     const crash_res: ChildRunResult = .{
         .status = .crash,
         .ack_received = true,
@@ -2535,7 +2424,6 @@ test "SBPP HELLO validation and CrossBinaryResult signature separation" {
     const cand_fail: CrossBinaryResult = .{ .status = .cand_failed, .ref_result = ok_res, .cand_result = crash_res };
     try std.testing.expect(!ref_fail.signature().?.eql(cand_fail.signature().?));
 
-    // outcome_mismatch distinguishes direction (ok vs expected_err).
     const om_a: CrossBinaryResult = .{
         .status = .outcome_mismatch,
         .ref_result = ok_res,
@@ -2596,8 +2484,6 @@ test "diff: readFixedFrameDeadline rejects mismatched header before reading payl
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // Write only a 5-byte header claiming an ACK_START frame with a bogus 4096-byte payload
-    // and zero payload bytes following. readFixedFrameDeadline must reject on header alone.
     {
         var f = try tmp.dir.createFile(io, "bad_len.bin", .{});
         defer f.close(io);
@@ -2614,7 +2500,6 @@ test "diff: readFixedFrameDeadline rejects mismatched header before reading payl
         try std.testing.expectEqual(ReadFixedFrameStatus.unexpected_payload_len, st);
     }
 
-    // Write only a 5-byte header with wrong frame type (.step_result when .ack_start expected).
     {
         var f = try tmp.dir.createFile(io, "bad_type.bin", .{});
         defer f.close(io);
@@ -2678,7 +2563,6 @@ test "diff: CrossBinaryResult.signature keeps runner origin and isolates ref vs 
     try std.testing.expectEqualStrings("ref_runner_protocol_error", ref_sig.failed_invariant_id);
     try std.testing.expectEqualStrings("cand_runner_protocol_error", cand_sig.failed_invariant_id);
 
-    // Host startup errors keep .runner origin and distinct side tags; child handshake errors map to .model / .sut.
     const ref_host_start: CrossBinaryResult = .{
         .status = .ref_failed,
         .ref_result = .{ .status = .startup_error, .error_detail = "spawn_failed" },
@@ -2700,11 +2584,8 @@ test "diff: CrossBinaryResult.signature keeps runner origin and isolates ref vs 
     };
     try std.testing.expectEqual(shrink.FailureOrigin.model, ref_child_start.signature().?.origin);
 
-    // Wide nonzero Windows exit code (e.g. 256) preserved in .unknown is never collapsed to fallback.
     try std.testing.expectEqualStrings("exit_nonzero_wide", crashTermErrorCode(.{ .unknown = 256 }, "step_crash"));
 
-    // Distinct wide Windows crash codes (e.g. 0xC0000005 vs 0xC00000FD, or 256 vs 257)
-    // must produce unequal FailureSignatures so shrinking cannot collapse different crashes.
     const sig_av = (ChildRunResult{
         .status = .crash,
         .ack_received = true,
@@ -2775,7 +2656,6 @@ test "diff: Linux failed bare-name launch reaps child and closes pipes" {
         try std.testing.expectEqual(shrink.FailureOrigin.runner, res.signature().?.origin);
     }
 
-    // No waitable zombie child left behind and no FD growth.
     var status: i32 = 0;
     const wrc = std.os.linux.waitpid(-1, &status, std.posix.W.NOHANG);
     try std.testing.expect(std.os.linux.errno(wrc) == .CHILD or wrc == 0);
@@ -2833,10 +2713,8 @@ test "diff: CrossBinaryResult.behavioralSignature separates digest mismatches by
         .cand_digest = bad_digest,
     };
 
-    // Generic signature collapses both digest mismatches together.
     try std.testing.expect(mismatch_a.signature().?.eql(mismatch_b.signature().?));
 
-    // behavioralSignature preserves the failing action tag and prevents collapse.
     const sig_a = mismatch_a.behavioralSignature(Action, &steps).?;
     const sig_b = mismatch_b.behavioralSignature(Action, &steps).?;
     try std.testing.expect(!sig_a.eql(sig_b));
@@ -2845,7 +2723,6 @@ test "diff: CrossBinaryResult.behavioralSignature separates digest mismatches by
     try std.testing.expectEqualStrings("ok", sig_a.expected_error_code);
     try std.testing.expectEqualStrings("ok", sig_a.error_code);
 
-    // Out-of-bounds or missing step index falls back safely to sbpp_digest_mismatch.
     const oob_mismatch: CrossBinaryResult = .{
         .status = .digest_mismatch,
         .failed_step_index = 99,
@@ -2859,7 +2736,6 @@ test "diff: CrossBinaryResult.behavioralSignature separates digest mismatches by
         oob_mismatch.behavioralSignature(Action, &steps).?.failed_invariant_id,
     );
 
-    // Passed results still return null.
     const passed: CrossBinaryResult = .{
         .status = .passed,
         .ref_result = .{ .status = .passed },
@@ -2867,9 +2743,6 @@ test "diff: CrossBinaryResult.behavioralSignature separates digest mismatches by
     };
     try std.testing.expectEqual(@as(?shrink.FailureSignature, null), passed.behavioralSignature(Action, &steps));
 
-    // Demonstrate signature-locked shrinking using behavioralSignature on a multi-bug trace:
-    // bug_b only fails when preceded by noop, while bug_a fails standalone.
-    // Locking on bug_b's behavioralSignature must not collapse to bug_a.
     const MockOracle = struct {
         fn run(_: void, cand_steps: []const Step) ?shrink.FailureSignature {
             var saw_noop = false;
@@ -2952,7 +2825,6 @@ test "diff: shrinkCrossBinaryFailureWithClassifier supports 2-arg, 3-arg, null, 
         .{ .action = .{ .ping = 5 } },
     };
 
-    // 1. 2-arg classifier locking onto a custom behavioral signature.
     const twoArgClassifier = struct {
         fn classify(_: []const Step, res: *const CrossBinaryResult) ?shrink.FailureSignature {
             if (res.status == .passed) return null;
@@ -2986,7 +2858,6 @@ test "diff: shrinkCrossBinaryFailureWithClassifier supports 2-arg, 3-arg, null, 
     try std.testing.expectEqualStrings("custom_behavioral_sig", shrunk.signature.failed_invariant_id);
     try std.testing.expectEqual(@as(usize, 0), shrunk.steps.len);
 
-    // 2. Mismatched expected_signature returns error.SignatureMismatch.
     const wrong_expected: shrink.FailureSignature = .{
         .failure_kind = .startup_error,
         .origin = .runner,
@@ -3008,7 +2879,6 @@ test "diff: shrinkCrossBinaryFailureWithClassifier supports 2-arg, 3-arg, null, 
         ),
     );
 
-    // 3. 3-arg classifier with context returning null yields error.FailureNotReproduced.
     const Ctx = struct { accept: bool };
     const threeArgClassifier = struct {
         fn classify(ctx: Ctx, _: []const Step, res: *const CrossBinaryResult) error{OutOfMemory}!?shrink.FailureSignature {
@@ -3032,7 +2902,6 @@ test "diff: shrinkCrossBinaryFailureWithClassifier supports 2-arg, 3-arg, null, 
         ),
     );
 
-    // 4. Generic anytype classifier and comptime function pointer + Driver.behavioralClassifier.
     const genericClassifier = struct {
         fn classify(ctx: anytype, _: []const Step, res: *const CrossBinaryResult) ?shrink.FailureSignature {
             if (!ctx.accept) return null;

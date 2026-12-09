@@ -34,13 +34,8 @@ pub const decodeStepResultPayload = sbpp.decodeStepResultPayload;
 pub const SbppChild = sbpp.SbppChild;
 pub const SbppDriver = sbpp.SbppDriver;
 
-/// Comparison tolerance for `DifferentialOracle` and `valuesMatch`.
 pub const Tolerance = union(enum) {
-    /// Exact bit-pattern equality for floats and canonical equality for all
-    /// other types.
     bit_exact,
-    /// Unit-in-the-last-place (ULP) bound for IEEE-754 `f32`/`f64` values,
-    /// with canonical equality for all non-float fields.
     ulp: struct {
         max_ulps: u64 = 1,
         allow_nan_equal: bool = true,
@@ -64,9 +59,6 @@ fn orderedFloatBits64(v: f64) u64 {
     return 0x8000_0000_0000_0000 + bits;
 }
 
-/// Returns the IEEE-754 ULP distance between `a` and `b`, or `null` if either
-/// value is `NaN`, if one is infinite and the other is finite, or if they are
-/// opposite-signed infinities. `-0.0` and `+0.0` have distance `0`.
 pub fn ulpDistanceF32(a: f32, b: f32) ?u32 {
     if (std.math.isNan(a) or std.math.isNan(b)) return null;
     if (std.math.isInf(a) or std.math.isInf(b)) {
@@ -78,9 +70,6 @@ pub fn ulpDistanceF32(a: f32, b: f32) ?u32 {
     return if (oa >= ob) oa - ob else ob - oa;
 }
 
-/// Returns the IEEE-754 ULP distance between `a` and `b`, or `null` if either
-/// value is `NaN`, if one is infinite and the other is finite, or if they are
-/// opposite-signed infinities. `-0.0` and `+0.0` have distance `0`.
 pub fn ulpDistanceF64(a: f64, b: f64) ?u64 {
     if (std.math.isNan(a) or std.math.isNan(b)) return null;
     if (std.math.isInf(a) or std.math.isInf(b)) {
@@ -202,16 +191,11 @@ fn valuesMatchTracked(comptime T: type, a: T, b: T, tol: Tolerance, max_ulp_out:
     }
 }
 
-/// Compares two values `a` and `b` under `tol` (bit-exact or ULP-bounded for
-/// IEEE-754 floats, recursively across structs, arrays, slices, optionals,
-/// tagged unions, and `canonicalView()` hooks).
 pub fn valuesMatch(comptime T: type, a: T, b: T, tol: Tolerance) bool {
     var observed: u64 = 0;
     return valuesMatchTracked(T, a, b, tol, &observed);
 }
 
-/// In-process differential oracle comparing a reference implementation against
-/// a candidate implementation over inputs or output slices.
 pub fn DifferentialOracle(comptime Input: type, comptime Output: type) type {
     return struct {
         pub const DiffFailure = struct {
@@ -289,8 +273,6 @@ pub fn SliceCompareResult(comptime Elem: type) type {
     };
 }
 
-/// Element-wise differential comparison over two slices (e.g. pixel buffers or
-/// scanlines), returning the first mismatching index and observed ULP delta.
 pub fn compareSlices(
     comptime Elem: type,
     reference: []const Elem,
@@ -390,12 +372,10 @@ test "DifferentialOracle, compareSlices, and valuesMatch honor bit_exact, ULP, c
     try std.testing.expect(ulp_res.passed);
     try std.testing.expectEqual(@as(u64, 1), ulp_res.max_ulp_observed);
 
-    // Signed zero handling
     try std.testing.expect(!valuesMatch(f32, -0.0, 0.0, .bit_exact));
     try std.testing.expect(valuesMatch(f32, -0.0, 0.0, .{ .ulp = .{ .max_ulps = 0, .signed_zero_equal = true } }));
     try std.testing.expect(!valuesMatch(f32, -0.0, 0.0, .{ .ulp = .{ .max_ulps = 0, .signed_zero_equal = false } }));
 
-    // canonicalView respects ULP tolerance
     const Viewed = struct {
         raw: f32,
         scratch: u32,
@@ -408,7 +388,6 @@ test "DifferentialOracle, compareSlices, and valuesMatch honor bit_exact, ULP, c
     try std.testing.expect(!valuesMatch(Viewed, v1, v2, .bit_exact));
     try std.testing.expect(valuesMatch(Viewed, v1, v2, .{ .ulp = .{ .max_ulps = 1 } }));
 
-    // Packed struct, optional, and tagged union
     const Packed = packed struct { flag: bool, val: u7 };
     try std.testing.expect(valuesMatch(Packed, .{ .flag = true, .val = 5 }, .{ .flag = true, .val = 5 }, .bit_exact));
     try std.testing.expect(!valuesMatch(Packed, .{ .flag = true, .val = 5 }, .{ .flag = false, .val = 5 }, .bit_exact));
@@ -419,7 +398,6 @@ test "DifferentialOracle, compareSlices, and valuesMatch honor bit_exact, ULP, c
     try std.testing.expect(valuesMatch(?Tagged, t1, t2, .{ .ulp = .{ .max_ulps = 1 } }));
     try std.testing.expect(!valuesMatch(?Tagged, t1, null, .{ .ulp = .{ .max_ulps = 1 } }));
 
-    // Slice comparison
     const a = [_]f32{ 0.5, 1.0, 2.0 };
     const b = [_]f32{ 0.5, @bitCast(@as(u32, @bitCast(@as(f32, 1.0))) + 2), 2.0 };
     const s_fail = compareSlices(f32, &a, &b, .{ .ulp = .{ .max_ulps = 1 } });

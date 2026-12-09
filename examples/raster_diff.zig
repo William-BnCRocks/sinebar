@@ -19,7 +19,6 @@ fn sanitizeChannel(v: f32) f32 {
     return std.math.clamp(v, 0.0, 1.0);
 }
 
-/// Full-frame reference software rasterizer using direct alpha-over blending.
 pub fn rasterizeFullFrame(op: RectOp) [pixel_count]f32 {
     var fb: [pixel_count]f32 = @splat(0.25);
     const a = sanitizeChannel(op.alpha);
@@ -40,8 +39,6 @@ pub fn rasterizeFullFrame(op: RectOp) [pixel_count]f32 {
     return fb;
 }
 
-/// Tiled candidate rasterizer (4x4 tiles) using the same cancellation-free
-/// `src * a + dst * (1 - a)` blend as the reference full-frame rasterizer.
 pub fn rasterizeTiled(op: RectOp) [pixel_count]f32 {
     var fb: [pixel_count]f32 = @splat(0.25);
     const a = sanitizeChannel(op.alpha);
@@ -74,8 +71,6 @@ pub fn rasterizeTiled(op: RectOp) [pixel_count]f32 {
     return fb;
 }
 
-/// Naive `dst + a * (src - dst)` candidate demonstrating catastrophic
-/// cancellation when `alpha == 1.0` and `intensity == 2^-28`.
 pub fn rasterizeNaiveCancel(op: RectOp) [pixel_count]f32 {
     var fb: [pixel_count]f32 = @splat(0.25);
     const a = sanitizeChannel(op.alpha);
@@ -96,7 +91,6 @@ pub fn rasterizeNaiveCancel(op: RectOp) [pixel_count]f32 {
     return fb;
 }
 
-/// Quantized 8-bit integer rasterizer (bit-exact across full-frame vs tiled).
 pub fn rasterizeFullFrameU8(op: RectOp) [pixel_count]u8 {
     var fb: [pixel_count]u8 = @splat(64);
     const a: u16 = @intFromFloat(@round(sanitizeChannel(op.alpha) * 255.0));
@@ -149,7 +143,6 @@ pub fn rasterizeTiledU8(op: RectOp) [pixel_count]u8 {
     return fb;
 }
 
-/// Shared action type used by the out-of-process SBPP worker example.
 pub const WorkerAction = union(enum) {
     noop,
     arm: u16,
@@ -174,13 +167,11 @@ test "in-process DifferentialOracle verifies bit-exact and ULP-bounded rasterize
         };
     }
 
-    // 1. Bit-exact integer rasterizer parity across hostile/poison inputs.
     const U8Oracle = sinebar.DifferentialOracle(RectOp, [pixel_count]u8);
     const u8_res = U8Oracle.compareBatch(&inputs, rasterizeFullFrameU8, rasterizeTiledU8, .bit_exact);
     try std.testing.expect(u8_res.passed);
     try std.testing.expectEqual(inputs.len, u8_res.compared_count);
 
-    // 2. ULP-bounded float blend parity (<= 2 ULPs across hostile/poison inputs).
     const F32Oracle = sinebar.DifferentialOracle(RectOp, [pixel_count]f32);
     const f32_res = F32Oracle.compareBatch(
         &inputs,
@@ -191,7 +182,6 @@ test "in-process DifferentialOracle verifies bit-exact and ULP-bounded rasterize
     try std.testing.expect(f32_res.passed);
     try std.testing.expect(f32_res.max_ulp_observed <= 2);
 
-    // 3. Deliberate 4-ULP pixel bug is caught by compareSlices under max_ulps = 2.
     const ref_frame = rasterizeFullFrame(.{ .x0 = 1, .y0 = 1, .x1 = 6, .y1 = 6, .alpha = 0.5, .intensity = 0.75 });
     var buggy_frame = ref_frame;
     buggy_frame[19] = @bitCast(@as(u32, @bitCast(buggy_frame[19])) + 4);
@@ -200,9 +190,6 @@ test "in-process DifferentialOracle verifies bit-exact and ULP-bounded rasterize
     try std.testing.expectEqual(@as(?usize, 19), slice_res.mismatch_index);
     try std.testing.expectEqual(@as(u64, 4), slice_res.max_ulp_observed);
 
-    // 4. Deterministic boundary case: alpha=1, intensity=2^-28.
-    //    rasterizeTiled matches rasterizeFullFrame; naive `dst + a * (src - dst)`
-    //    catastrophically cancels to 0.0 and is caught by DifferentialOracle.
     const boundary = RectOp{
         .x0 = 0,
         .y0 = 0,
@@ -225,7 +212,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // Build a 24-step trace where step 7 arms the worker (val == 42) and step 19 triggers it.
     var trace_steps: [24]Driver.Step = undefined;
     for (&trace_steps, 0..) |*s, i| {
         s.* = .{ .action = .{ .accumulate = @intCast(i + 1) } };
@@ -233,7 +219,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
     trace_steps[7] = .{ .action = .{ .arm = 42 } };
     trace_steps[19] = .{ .action = .{ .trigger = 9 } };
 
-    // 1. Catches and shrinks a child crash (works identically in Debug, ReleaseSafe, and ReleaseFast).
     {
         const crash_cfg: sinebar.SbppChildConfig = .{
             .argv = &.{ opts.worker_exe_path, "--mode=crash-on-trigger" },
@@ -261,7 +246,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expectEqual(WorkerAction{ .trigger = 0 }, shrunk.steps[1].action);
     }
 
-    // 2. Catches and shrinks a child hang/livelock via the per-step watchdog.
     {
         var short_hang_trace = [_]Driver.Step{
             .{ .action = .noop },
@@ -296,7 +280,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expectEqual(WorkerAction{ .trigger = 0 }, shrunk_hang.steps[1].action);
     }
 
-    // 3. Distinguishes child startup_error (bad HELLO magic & schema mismatch) from runtime crashes.
     {
         const bad_hello_cfg: sinebar.SbppChildConfig = .{
             .argv = &.{ opts.worker_exe_path, "--mode=bad-hello" },
@@ -321,7 +304,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expect(!bh_res.signature().?.eql(bs_res.signature().?));
     }
 
-    // 4. Catches and shrinks two child binaries that both exit 0 while emitting different STEP_RESULT digests.
     {
         const ref_cfg: sinebar.SbppChildConfig = .{
             .argv = &.{ opts.worker_exe_path, "--mode=healthy" },
@@ -356,7 +338,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expectEqual(sinebar.FailureKind.digest_mismatch, shrunk_diff.signature.failure_kind);
     }
 
-    // 5. Catches child-reported invariant_fail in STEP_RESULT.
     {
         const inv_cfg: sinebar.SbppChildConfig = .{
             .argv = &.{ opts.worker_exe_path, "--mode=invariant-fail" },
@@ -371,7 +352,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expectEqual(sinebar.FailureKind.invariant_violation, inv_res.signature().?.failure_kind);
     }
 
-    // 6. Catches outcome_mismatch, startup_timeout, shutdown_timeout, and nonzero_exit_on_shutdown.
     {
         const ref_cfg: sinebar.SbppChildConfig = .{
             .argv = &.{ opts.worker_exe_path, "--mode=healthy" },
@@ -421,7 +401,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expectEqualStrings("nonzero_exit_on_shutdown", nz_res.error_detail);
         try std.testing.expectEqualStrings("sbpp_shutdown_crash", nz_res.signature().?.failed_invariant_id);
 
-        // Empty-trace shutdown failures report null failed_step_index and ack_received = false.
         var empty_nz = try Driver.runTrace(io, allocator, &.{}, nz_cfg, false);
         defer empty_nz.deinit(allocator);
         try std.testing.expectEqual(sinebar.SbppRunStatus.crash, empty_nz.status);
@@ -436,7 +415,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expect(!empty_sh.ack_received);
         try std.testing.expectEqualStrings("shutdown_timeout", empty_sh.error_detail);
 
-        // Worker closes stdout early and then hangs during teardown -> bounded shutdown_timeout.
         const close_hang_cfg: sinebar.SbppChildConfig = .{
             .argv = &.{ opts.worker_exe_path, "--mode=close-stdout-then-hang" },
             .startup_timeout_ms = 5_000,
@@ -447,8 +425,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expectEqual(sinebar.SbppRunStatus.timeout, ch_res.status);
         try std.testing.expectEqualStrings("shutdown_timeout", ch_res.error_detail);
 
-        // Worker spawns a helper inheriting stdout and hangs -> parent pipe read times out
-        // on deadline without waiting for the inherited helper to exit.
         const gc_cfg: sinebar.SbppChildConfig = .{
             .argv = &.{ opts.worker_exe_path, "--mode=grandchild-hold-stdout" },
             .startup_timeout_ms = 5_000,
@@ -468,7 +444,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expectEqualStrings("step_timeout", gc_res.error_detail);
         try std.testing.expect(elapsed_ns < 1_500 * std.time.ns_per_ms);
 
-        // Clean exit (0) before ACK_START or STEP_RESULT is classified as protocol_error, not crash.
         const eof_ack_cfg: sinebar.SbppChildConfig = .{
             .argv = &.{ opts.worker_exe_path, "--mode=exit-before-ack" },
             .startup_timeout_ms = 5_000,
@@ -490,7 +465,6 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         try std.testing.expect(eof_res_out.ack_received);
         try std.testing.expectEqualStrings("unexpected_eof_before_result", eof_res_out.error_detail);
 
-        // Nonzero exit 256 on Windows (low byte 0) must still fail as crash with full exit code preserved.
         const exit256_cfg: sinebar.SbppChildConfig = .{
             .argv = &.{ opts.worker_exe_path, "--mode=shutdown-exit-256" },
             .startup_timeout_ms = 5_000,

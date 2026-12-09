@@ -2,8 +2,6 @@ const std = @import("std");
 const env = @import("env.zig");
 const trace = @import("trace.zig");
 
-/// High-level classification of a verification failure used to lock shrinking
-/// onto the original root cause.
 pub const FailureKind = enum(u8) {
     invariant_violation = 0,
     state_mismatch = 1,
@@ -18,9 +16,6 @@ pub const FailureKind = enum(u8) {
     custom = 10,
 };
 
-/// Origin of a verification failure, preventing model-side and SUT-side
-/// failures that share an invariant name from collapsing into the same
-/// `FailureSignature` during shrinking.
 pub const FailureOrigin = enum(u8) {
     unspecified = 0,
     model = 1,
@@ -28,12 +23,6 @@ pub const FailureOrigin = enum(u8) {
     runner = 3,
 };
 
-/// Signature identifying a specific failure mode.
-///
-/// Shrinking accepts a reduced candidate trace only when its resulting
-/// `FailureSignature` matches the original trace's signature exactly,
-/// preventing a deep multi-step bug from collapsing into an unrelated trivial
-/// failure.
 pub const FailureSignature = struct {
     failure_kind: FailureKind,
     origin: FailureOrigin = .unspecified,
@@ -53,7 +42,6 @@ pub const FailureSignature = struct {
             std.mem.eql(u8, a.expected_error_code, b.expected_error_code);
     }
 
-    /// Computes a deterministic, endian-independent 64-bit hash of all fields.
     pub fn hash64(self: FailureSignature) u64 {
         var h = std.hash.Wyhash.init(0x517e_ba70_f1a1_5160);
         const header = [_]u8{
@@ -118,9 +106,6 @@ pub const FailureSignature = struct {
         self.expected_error_code = "";
     }
 
-    /// Writes a human-readable summary of this failure signature with zero allocation.
-    /// String fields (`failed_invariant_id`, `error_code`, `expected_error_code`)
-    /// are printed as text rather than raw byte arrays.
     pub fn writeSummary(self: FailureSignature, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("kind={s} origin={s} oom={any}", .{
             @tagName(self.failure_kind),
@@ -141,12 +126,10 @@ pub const FailureSignature = struct {
         }
     }
 
-    /// Formats a human-readable summary of this failure signature for `{f}`.
     pub fn format(self: FailureSignature, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         return self.writeSummary(writer);
     }
 
-    /// Writes this failure signature as a compact JSON object with zero allocation.
     pub fn writeJson(self: FailureSignature, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll("{\"failure_kind\":");
         try trace.writeJsonString(writer, @tagName(self.failure_kind));
@@ -169,23 +152,11 @@ pub const FailureSignature = struct {
 };
 
 pub const ShrinkConfig = struct {
-    /// Maximum number of oracle evaluations (including the initial verification
-    /// run; must be `>= 1`) before stopping and returning the best reduced trace
-    /// found so far.
     max_evals: usize = 4096,
-    /// Simplify clock deltas and step-scoped fault plans after step removal.
     shrink_fault_plans: bool = true,
-    /// Simplify action payload scalars, structs, unions, optionals, and arrays
-    /// after step removal.
     shrink_payloads: bool = true,
-    /// Opt-in: also try earlier-declared enum tags and tagged-union variants
-    /// (with minimal zero/default payloads) during payload shrinking.
     shrink_enum_tags: bool = false,
-    /// Upper bound on array elements visited per array field during payload shrinking.
     max_array_shrink_elems: usize = 16,
-    /// Upper bound on binary-search iterations per scalar field per
-    /// simplification pass; outer fixpoint rounds may revisit surviving fields
-    /// until convergence or `max_evals` is exhausted.
     max_scalar_shrink_steps: usize = 64,
 };
 
@@ -196,8 +167,6 @@ pub const ShrinkError = error{
     SignatureMismatch,
 };
 
-/// Upper bound on distinct alternate `FailureSignature` values tracked per
-/// `shrinkTrace` run for exact deduplication.
 pub const max_tracked_alternate_signatures: usize = 64;
 
 pub fn ShrinkResult(comptime Action: type) type {
@@ -205,20 +174,12 @@ pub fn ShrinkResult(comptime Action: type) type {
         const Self = @This();
 
         steps: []trace.TraceStep(Action),
-        /// Owned copy of the locked failure signature; freed by `deinit`.
         signature: FailureSignature,
         original_len: usize,
         shrunk_len: usize,
         evaluations: usize,
-        /// Number of shrink candidates that reproduced a different non-null
-        /// `FailureSignature` and were rejected by the signature lock.
         rejected_other_signature: usize = 0,
-        /// Number of distinct alternate `FailureSignature` values observed and
-        /// rejected by the signature lock (capped at `max_tracked_alternate_signatures`).
         alternate_failures_seen: usize = 0,
-        /// Owned copy of the first distinct alternate `FailureSignature`
-        /// rejected by the signature lock, or `null` if none were seen;
-        /// freed by `deinit`.
         first_alternate_signature: ?FailureSignature = null,
         hit_eval_budget: bool,
 
@@ -444,7 +405,6 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             if (self.hit_eval_budget) return;
             if (comptime @typeInfo(T).int.bits < 2) return;
 
-            // If negative, prefer flipping to positive magnitude when representable.
             var cur = orig;
             if (cur < 0 and cur != std.math.minInt(T)) {
                 const pos = -cur;
@@ -475,7 +435,6 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                         lo = mid;
                     }
                 } else {
-                    // Unsigned wrapping distance safely handles hi == std.math.minInt(T).
                     const dist: U = @bitCast(lo -% hi);
                     if (dist <= 1) break;
                     const half: T = @bitCast(dist / 2);
@@ -851,15 +810,12 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
         fn shrinkFaultPlanAt(self: *Self, trace_steps: []Step, idx: usize) anyerror!void {
             if (self.hit_eval_budget) return;
 
-            // 1. Monotonic clock delta -> shrink toward 0.
             try self.shrinkUnsignedInPlace(u64, &trace_steps[idx].fault_plan.mono_delta_ns, trace_steps);
             if (self.hit_eval_budget) return;
 
-            // 2. Wall clock delta -> shrink toward 0.
             try self.shrinkSignedInPlace(i64, &trace_steps[idx].fault_plan.wall_delta_ns, trace_steps);
             if (self.hit_eval_budget) return;
 
-            // 3. Step-scoped OOM fault -> try clearing.
             if (trace_steps[idx].fault_plan.oomIndex() != null) {
                 const saved = trace_steps[idx].fault_plan.oom_on_nth_alloc;
                 trace_steps[idx].fault_plan.oom_on_nth_alloc = env.StepFaultPlan.no_oom;
@@ -869,7 +825,6 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             }
             if (self.hit_eval_budget) return;
 
-            // 4. Stream fault -> try clearing (matches StepFaultPlan.none / stripUnreached).
             if (trace_steps[idx].fault_plan.streamKind() != .none) {
                 const saved_kind = trace_steps[idx].fault_plan.stream_fault_kind;
                 const saved_ch = trace_steps[idx].fault_plan.stream_channel;
@@ -888,7 +843,6 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             }
             if (self.hit_eval_budget) return;
 
-            // 5. Disk fault -> try clearing (matches StepFaultPlan.none / stripUnreached).
             if (trace_steps[idx].fault_plan.diskKind() != .none) {
                 const saved_kind = trace_steps[idx].fault_plan.disk_fault_kind;
                 const saved_op = trace_steps[idx].fault_plan.disk_target_op;
@@ -906,22 +860,6 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
     };
 }
 
-/// Shrinks `original_steps` deterministically while preserving the exact
-/// `FailureSignature` reported by `oracle`.
-///
-/// Shrinking runs five bounded passes in a fixpoint loop (iterating back to
-/// step removal whenever fault-plan or payload simplification accepts a change,
-/// until no further reductions occur or `config.max_evals` is reached):
-/// 1. Binary prefix truncation heuristic (quickly trims trailing irrelevant steps).
-/// 2. Delta debugging (`ddmin`): tries contiguous single-chunk keeps and
-///    contiguous chunk removals before falling through to single-step sweeps.
-/// 3. Fixed-point single-step and adjacent-pair removal sweep.
-/// 4. Step-scoped clock-delta and fault-plan simplification.
-/// 5. Generic comptime action-payload shrinking (plus opt-in enum/union tag
-///    shrinking when `config.shrink_enum_tags` is enabled).
-///
-/// `config.max_evals` must be `>= 1` (initial verification consumes 1 evaluation);
-/// passing `0` returns `error.ZeroEvalBudget` without invoking `oracle`.
 pub fn shrinkTrace(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -939,8 +877,6 @@ pub fn shrinkTrace(
 
     if (config.max_evals == 0) return error.ZeroEvalBudget;
 
-    // Snapshot any caller-supplied expected_signature before invoking `oracle`
-    // so an oracle reusing a mutable scratch buffer cannot overwrite it on replay.
     var expected_owned: ?FailureSignature = if (expected_signature) |exp|
         try exp.dupe(allocator)
     else
@@ -954,8 +890,6 @@ pub fn shrinkTrace(
         if (!raw_target_sig.eql(exp)) return error.SignatureMismatch;
     }
 
-    // Copy signature slices so an oracle reusing a mutable scratch buffer cannot
-    // alias or overwrite `target_sig` on subsequent candidate evaluations.
     var target_sig = try raw_target_sig.dupe(allocator);
     errdefer target_sig.deinitOwned(allocator);
 
@@ -978,12 +912,9 @@ pub fn shrinkTrace(
     defer candidate.deinit(allocator);
     try candidate.ensureTotalCapacity(allocator, original_steps.len);
 
-    // Iterate step-removal and simplification passes until a full round accepts
-    // no further simplifications (fixpoint) or the evaluation budget is hit.
     while (!session.hit_eval_budget) {
         const len_before_round = best.items.len;
 
-        // Pass 1: Binary prefix truncation heuristic.
         if (best.items.len > 0 and !session.hit_eval_budget) {
             if (try session.matches(&.{})) {
                 best.shrinkRetainingCapacity(0);
@@ -1002,7 +933,6 @@ pub fn shrinkTrace(
             }
         }
 
-        // Pass 2: Delta debugging (ddmin).
         if (best.items.len > 1 and !session.hit_eval_budget) {
             var n: usize = 2;
             while (best.items.len > 1 and !session.hit_eval_budget) {
@@ -1010,7 +940,6 @@ pub fn shrinkTrace(
                 if (n > len) n = len;
                 var reduced = false;
 
-                // 2a: Try keeping a single chunk.
                 if (n >= 2) {
                     var i: usize = 0;
                     while (i < n and !session.hit_eval_budget) : (i += 1) {
@@ -1028,7 +957,6 @@ pub fn shrinkTrace(
                 }
                 if (reduced or session.hit_eval_budget) continue;
 
-                // 2b: Try removing a single chunk (complement).
                 var i: usize = 0;
                 while (i < n and !session.hit_eval_budget) : (i += 1) {
                     const start = chunkBound(i, len, n);
@@ -1054,11 +982,9 @@ pub fn shrinkTrace(
             }
         }
 
-        // Pass 3: Fixed-point single-step and adjacent-pair removal sweep.
         while (best.items.len > 1 and !session.hit_eval_budget) {
             var any_removed = false;
 
-            // Single-step removal (back to front).
             var idx: usize = best.items.len;
             while (idx > 0 and !session.hit_eval_budget) {
                 idx -= 1;
@@ -1074,7 +1000,6 @@ pub fn shrinkTrace(
 
             if (any_removed) continue;
 
-            // Adjacent-pair removal (catches matched acquire/release pairs).
             if (best.items.len >= 3 and !session.hit_eval_budget) {
                 var p: usize = best.items.len - 1;
                 while (p > 0 and !session.hit_eval_budget) {
@@ -1096,7 +1021,6 @@ pub fn shrinkTrace(
 
         const matches_before_simplify = session.matched_count;
 
-        // Pass 4: Fault-plan and clock-delta simplification.
         if (config.shrink_fault_plans and !session.hit_eval_budget) {
             for (0..best.items.len) |idx| {
                 if (session.hit_eval_budget) break;
@@ -1104,7 +1028,6 @@ pub fn shrinkTrace(
             }
         }
 
-        // Pass 5: Action payload shrinking.
         if (config.shrink_payloads and !session.hit_eval_budget) {
             for (0..best.items.len) |idx| {
                 if (session.hit_eval_budget) break;
@@ -1112,8 +1035,6 @@ pub fn shrinkTrace(
             }
         }
 
-        // Repeat while this round either shortened the trace or accepted a
-        // fault-plan/payload simplification that could expose further removals.
         if (best.items.len == len_before_round and session.matched_count == matches_before_simplify) break;
     }
 
@@ -1193,9 +1114,6 @@ test "signature-locked shrinker preserves deep bug signature across 400-step two
         };
     }
 
-    // Plant an armed-and-disarmed easy bug earlier in the trace; removing
-    // disarm_easy_bug alone would trigger inv_trivial_easy_bug instead of the
-    // original deep bug, so the shrinker must reject those candidates.
     steps[25] = .{ .action = .arm_easy_bug };
     steps[90] = .{ .action = .{ .stage_a = 9999 } };
     steps[180] = .{ .action = .disarm_easy_bug };
@@ -1221,7 +1139,6 @@ test "signature-locked shrinker preserves deep bug signature across 400-step two
     try std.testing.expect(shrunk.signature.eql(expected_sig));
     try std.testing.expect(shrunk.shrunk_len <= 5);
     try std.testing.expectEqual(@as(usize, 3), shrunk.shrunk_len);
-    // Payloads and clock deltas shrunk to minimal reproducing values.
     try std.testing.expectEqual(@as(u64, 0), shrunk.steps[0].fault_plan.mono_delta_ns);
     try std.testing.expectEqual(@as(u32, 10), shrunk.steps[0].action.stage_a);
     try std.testing.expectEqual(@as(u32, 20), shrunk.steps[1].action.stage_b);
@@ -1270,7 +1187,6 @@ test "shrinkTrace handles signed minInt, float budget exhaustion, and under-alig
 
     const alloc = std.testing.allocator;
 
-    // 1. Signed minInt(i64) + minInt(i64) wall_delta_ns must never overflow.
     const min_steps = [_]trace.TraceStep(EdgeAction){.{
         .fault_plan = .{ .wall_delta_ns = std.math.minInt(i64) },
         .action = .{ .signed_extreme = std.math.minInt(i64) },
@@ -1281,7 +1197,6 @@ test "shrinkTrace handles signed minInt, float budget exhaustion, and under-alig
     try std.testing.expectEqual(@as(i64, -100), shrunk_min.steps[0].action.signed_extreme);
     try std.testing.expect(EdgeOracle.eval({}, shrunk_min.steps).?.eql(shrunk_min.signature));
 
-    // 2. Float shrinking with tight eval budget must restore orig and still reproduce.
     const float_steps = [_]trace.TraceStep(EdgeAction){.{
         .action = .{ .float_val = 42.5 },
     }};
@@ -1298,7 +1213,6 @@ test "shrinkTrace handles signed minInt, float budget exhaustion, and under-alig
     try std.testing.expect(shrunk_float.hit_eval_budget);
     try std.testing.expect(EdgeOracle.eval({}, shrunk_float.steps).?.eql(shrunk_float.signature));
 
-    // 3. Under-aligned scalar and nested aggregate fields shrink cleanly.
     const unaligned_steps = [_]trace.TraceStep(EdgeAction){.{
         .action = .{ .unaligned = .{ .val = 999, .inner = .{ .value = 888, .flag = true } } },
     }};
@@ -1330,21 +1244,17 @@ test "shrinkTrace rejects zero eval budget and isolates mutable-buffer oracle si
     const steps = [_]trace.TraceStep(Action){ .{ .action = .a }, .{ .action = .b } };
     var ctx: ScratchCtx = .{};
 
-    // Zero eval budget must fail before calling oracle.
     try std.testing.expectError(
         error.ZeroEvalBudget,
         shrinkTrace(Action, std.testing.allocator, &steps, null, .{ .max_evals = 0 }, &ctx, MutableOracle.eval),
     );
     try std.testing.expectEqual(@as(usize, 0), ctx.calls);
 
-    // Owned signature copy prevents candidate's "easy" overwrite from matching "deep".
     var shrunk = try shrinkTrace(Action, std.testing.allocator, &steps, null, .{}, &ctx, MutableOracle.eval);
     defer shrunk.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), shrunk.shrunk_len);
     try std.testing.expectEqualStrings("deep", shrunk.signature.failed_invariant_id);
 
-    // Borrowed expected_signature from MutableOracle's scratch buffer is snapshotted
-    // before replay: matching 2-step trace passes, 1-step trace returns SignatureMismatch.
     const borrowed_deep_ok = MutableOracle.eval(&ctx, &steps).?;
     var shrunk_expected = try shrinkTrace(
         Action,
@@ -1448,8 +1358,6 @@ test "shrinkTrace rejects non-reproducing trace and mismatched expected signatur
 }
 
 test "shrinkTrace iterates step-removal and payload simplification to a fixpoint" {
-    // While `arm >= 10`, `guard` is required to reproduce the failure. Once payload shrinking
-    // reduces `arm(10)` to `arm(5)`, `guard` becomes redundant and the fixpoint loop removes it.
     const FixpointAction = union(enum) {
         arm: u32,
         guard,
@@ -1464,7 +1372,6 @@ test "shrinkTrace iterates step-removal and payload simplification to a fixpoint
                     .arm => |v| armed_val = v,
                     .guard => guarded = true,
                     .trigger => {
-                        // Fails when armed_val == 5 (with or without guard), OR when armed_val >= 10 AND guarded.
                         if (armed_val == 5 or (armed_val >= 10 and guarded)) {
                             return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "inv_fixpoint" };
                         }
@@ -1485,8 +1392,6 @@ test "shrinkTrace iterates step-removal and payload simplification to a fixpoint
     var shrunk = try shrinkTrace(FixpointAction, alloc, &steps, null, .{}, {}, FixpointOracle.eval);
     defer shrunk.deinit(alloc);
 
-    // Pass 1-3 cannot remove `guard` while `arm == 10`; Pass 5 shrinks `arm(10)` -> `arm(5)`;
-    // the fixpoint outer loop then removes the newly redundant `guard` step in one call.
     try std.testing.expectEqual(@as(usize, 2), shrunk.shrunk_len);
     try std.testing.expectEqual(FixpointAction{ .arm = 5 }, shrunk.steps[0].action);
     try std.testing.expectEqual(FixpointAction.trigger, shrunk.steps[1].action);
@@ -1537,7 +1442,6 @@ test "shrinkTrace counts rejected_other_signature and supports opt-in enum and u
         .{ .action = .{ .tagged = .{ .kind = .gamma, .value = 99 } } },
     };
 
-    // Default config (shrink_enum_tags = false): preserves .gamma, shrinks value to 0, counts rejected_other_signature.
     var shrunk_default = try shrinkTrace(TagAction, alloc, &steps, null, .{}, {}, TagOracle.eval);
     defer shrunk_default.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), shrunk_default.shrunk_len);
@@ -1545,7 +1449,6 @@ test "shrinkTrace counts rejected_other_signature and supports opt-in enum and u
     try std.testing.expectEqual(Kind.gamma, shrunk_default.steps[0].action.tagged.kind);
     try std.testing.expectEqual(@as(u16, 0), shrunk_default.steps[0].action.tagged.value);
 
-    // Opt-in shrink_enum_tags = true: shrinks .gamma -> .alpha and packed .gamma -> .beta.
     var shrunk_enum = try shrinkTrace(
         TagAction,
         alloc,
@@ -1575,7 +1478,6 @@ test "shrinkTrace counts rejected_other_signature and supports opt-in enum and u
     defer shrunk_packed.deinit(alloc);
     try std.testing.expectEqual(Kind.beta, shrunk_packed.steps[0].action.packed_kind.kind);
 
-    // Union variant shrinking: .expensive -> .cheap when .cheap also reproduces.
     const UnionAction = union(enum) {
         cheap,
         expensive: u32,
@@ -1734,7 +1636,6 @@ test "shrinkTrace max_scalar_shrink_steps is per-pass and bounded by max_evals" 
     const alloc = std.testing.allocator;
     const steps = [_]trace.TraceStep(u8){.{ .action = 255 }};
 
-    // With generous max_evals, per-pass cap of 1 converges to 1 across rounds.
     var full = try shrinkTrace(
         u8,
         alloc,
@@ -1748,7 +1649,6 @@ test "shrinkTrace max_scalar_shrink_steps is per-pass and bounded by max_evals" 
     try std.testing.expect(!full.hit_eval_budget);
     try std.testing.expectEqual(@as(u8, 1), full.steps[0].action);
 
-    // With tight max_evals, outer rounds stop cleanly once max_evals is reached.
     var capped = try shrinkTrace(
         u8,
         alloc,
@@ -1805,7 +1705,6 @@ test "shrinkTrace rolls back rejected and budget-exhausted union tag shrinks (al
 
     const alloc = std.testing.allocator;
 
-    // 1. Aligned union: rejects .cheap (other_sig) and .mid (null), preserves .expensive and shrinks payload.
     const a_steps = [_]trace.TraceStep(TagUnion){.{ .action = .{ .expensive = 123 } }};
     var a_shrunk = try shrinkTrace(
         TagUnion,
@@ -1820,7 +1719,6 @@ test "shrinkTrace rolls back rejected and budget-exhausted union tag shrinks (al
     try std.testing.expectEqual(TagUnion{ .expensive = 100 }, a_shrunk.steps[0].action);
     try std.testing.expect(a_shrunk.rejected_other_signature >= 1);
 
-    // 2. Aligned union budget exhaustion mid-probe: restores original variant and payload.
     var a_capped = try shrinkTrace(
         TagUnion,
         alloc,
@@ -1834,7 +1732,6 @@ test "shrinkTrace rolls back rejected and budget-exhausted union tag shrinks (al
     try std.testing.expect(a_capped.hit_eval_budget);
     try std.testing.expectEqual(TagUnion{ .expensive = 123 }, a_capped.steps[0].action);
 
-    // 3. Unaligned align(1) union: rejects .cheap (other_sig) and .mid (null), preserves .expensive and shrinks payload.
     const u_steps = [_]trace.TraceStep(UnalignedWrap){.{ .action = .{ .pad = 7, .u = .{ .expensive = 123 } } }};
     var u_shrunk = try shrinkTrace(
         UnalignedWrap,
@@ -1850,7 +1747,6 @@ test "shrinkTrace rolls back rejected and budget-exhausted union tag shrinks (al
     try std.testing.expectEqual(TagUnion{ .expensive = 100 }, u_shrunk.steps[0].action.u);
     try std.testing.expect(u_shrunk.rejected_other_signature >= 1);
 
-    // 4. Unaligned align(1) union budget exhaustion mid-probe (pad = 0 so union tag probe hits budget): restores original.
     const u_steps_zero_pad = [_]trace.TraceStep(UnalignedWrap){.{ .action = .{ .pad = 0, .u = .{ .expensive = 123 } } }};
     var u_capped = try shrinkTrace(
         UnalignedWrap,
@@ -2032,7 +1928,6 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
             s_ptr.* = .{ .fault_plan = plan, .action = act };
         }
 
-        // Plant a guaranteed target-reproducing sequence with a decoy trap and removable noise.
         steps[0] = .{
             .fault_plan = .{
                 .mono_delta_ns = 999,
@@ -2075,13 +1970,11 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
         defer shrunk.deinit(alloc);
         const first_pass_evals = rule.eval_calls;
 
-        // 1. Strict external budget accounting & monotonic length.
         try std.testing.expect(first_pass_evals <= cfg.max_evals);
         try std.testing.expectEqual(first_pass_evals, shrunk.evaluations);
         try std.testing.expectEqual(shrunk.shrunk_len, shrunk.steps.len);
         try std.testing.expect(shrunk.shrunk_len <= steps.len);
 
-        // 2. Direct signature verification (independent of FailureSignature.eql).
         try std.testing.expectEqual(FailureKind.invariant_violation, shrunk.signature.failure_kind);
         try std.testing.expectEqualStrings("inv_meta_target", shrunk.signature.failed_invariant_id);
         try std.testing.expectEqualStrings("meta_detail", shrunk.signature.error_code);
@@ -2091,7 +1984,6 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
         try std.testing.expectEqualStrings("inv_meta_target", recheck_sig.failed_invariant_id);
         try std.testing.expectEqualStrings("meta_detail", recheck_sig.error_code);
 
-        // 3. Fully funded convergence, 1-minimality, decoy rejection, known minima, and fixpoint idempotence.
         const fully_funded = cfg.max_evals == 4096 and cfg.shrink_fault_plans and cfg.max_scalar_shrink_steps == 64;
         if (fully_funded) {
             funded_runs += 1;
@@ -2105,7 +1997,6 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
             try std.testing.expect(shrunk.rejected_other_signature > 0);
             funded_decoy_rejections += shrunk.rejected_other_signature;
 
-            // 1-minimality: dropping any single remaining step must not reproduce inv_meta_target.
             const minus_one = try alloc.alloc(trace.TraceStep(MetaAction), shrunk.steps.len - 1);
             defer alloc.free(minus_one);
             for (0..shrunk.steps.len) |drop_idx| {
@@ -2116,7 +2007,6 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
                 }
             }
 
-            // Known payload and fault-plan minima.
             var saw_trigger_fast = false;
             for (shrunk.steps) |st| {
                 try std.testing.expectEqual(@as(u64, 0), st.fault_plan.mono_delta_ns);
@@ -2152,7 +2042,6 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
                 funded_union_downgrades += 1;
             }
 
-            // Fixpoint idempotence with external evaluation counter verification.
             rule.eval_calls = 0;
             var second = try shrinkTrace(MetaAction, alloc, shrunk.steps, orig_sig, cfg, &rule, MetaRule.eval);
             defer second.deinit(alloc);
@@ -2174,7 +2063,6 @@ test "shrinkTrace property audit: randomized multi-bug traces preserve signature
     try std.testing.expect(funded_decoy_rejections > 0);
     try std.testing.expect(funded_union_downgrades > 0);
 
-    // 4. Allocation-failure cleanup verification for shrinkTrace with a nonempty signature.
     const OomCase = struct {
         fn run(gpa: std.mem.Allocator) !void {
             var oom_rule = MetaRule{
@@ -2334,8 +2222,6 @@ test "shrink: alternate-failure telemetry tracks distinct alternates, owns first
     const Action = enum(u8) { keep_a, keep_b, decoy_one, decoy_two };
     const Step = trace.TraceStep(Action);
 
-    // Scratch-backed oracle that overwrites its buffer on every call to prove
-    // `first_alternate_signature` is independently owned and never aliases oracle scratch.
     const ScratchOracle = struct {
         scratch: [64]u8 = undefined,
 
@@ -2397,7 +2283,6 @@ test "shrink: alternate-failure telemetry tracks distinct alternates, owns first
     var res = try shrinkTrace(Action, alloc, &original, null, .{}, &ctx, ScratchOracle.eval);
     defer res.deinit(alloc);
 
-    // Mutate scratch after shrinking to confirm ownership isolation.
     @memset(&ctx.scratch, 'X');
 
     try std.testing.expectEqual(@as(usize, 2), res.shrunk_len);
@@ -2426,7 +2311,6 @@ test "shrink: alternate-failure telemetry tracks distinct alternates, owns first
     const alt_obj = parsed.value.object.get("first_alternate_signature").?.object;
     try std.testing.expectEqualStrings(first_alt.failed_invariant_id, alt_obj.get("failed_invariant_id").?.string);
 
-    // Verify OOM safety across every allocation point when an alternate signature is captured.
     const OomAltCase = struct {
         fn run(a: std.mem.Allocator, steps: []const Step) !void {
             var oom_ctx: ScratchOracle = .{};
@@ -2482,7 +2366,6 @@ test "shrink: alternate-failure deduplication confirms exact equality on hash64 
     const Action = enum(u8) { keep_a, keep_b, decoy_one, decoy_two };
     const Step = trace.TraceStep(Action);
 
-    // Distinct invariant IDs with identical 64-bit Wyhash digests under FailureSignature.hash64().
     const id_one = "same\xdb\x28\xb4\xa0\xd1\x7e\x03\xe7AAAAAAAA";
     const id_two = "same\xdb\x28\xb4\xa0\xd1\x7e\x03\xe7BBBBBBBB";
 

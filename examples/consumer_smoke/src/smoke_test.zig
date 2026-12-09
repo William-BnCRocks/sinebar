@@ -53,7 +53,6 @@ fn runHostileSmokeOnTightStack() !void {
     const alloc = std.testing.allocator;
     const valid_schema = sinebar.actionSchemaHash(SmokeAction);
 
-    // 1. Hostile decodeTrace inputs covering every header and record validation stage.
     try std.testing.expectError(error.TruncatedTrace, sinebar.decodeTrace(SmokeAction, alloc, ""));
     try std.testing.expectError(error.TruncatedTrace, sinebar.decodeTrace(SmokeAction, alloc, "SBTR\x01\x00"));
 
@@ -72,10 +71,9 @@ fn runHostileSmokeOnTightStack() !void {
     var corrupt_rec: [58]u8 = undefined;
     @memcpy(corrupt_rec[0..18], &makeHeader("SBTR".*, 1, valid_schema, 1));
     std.mem.writeInt(u32, corrupt_rec[18..22], 36, .little);
-    @memset(corrupt_rec[22..58], 0xAA); // invalid fault plan tag/reserved bytes
+    @memset(corrupt_rec[22..58], 0xAA);
     try std.testing.expectError(error.CorruptTraceRecord, sinebar.decodeTrace(SmokeAction, alloc, &corrupt_rec));
 
-    // 2. Hostile shrinkTrace inputs (zero budget + non-reproducing trace).
     const NoFailOracle = struct {
         fn eval(_: void, _: []const sinebar.TraceStep(SmokeAction)) ?sinebar.FailureSignature {
             return null;
@@ -91,7 +89,6 @@ fn runHostileSmokeOnTightStack() !void {
         sinebar.shrinkTrace(SmokeAction, alloc, &one_step, null, .{ .max_evals = 8 }, {}, NoFailOracle.eval),
     );
 
-    // 3. StepFailingAllocator OOM on 0th allocation fails closed without leaking.
     var env = sinebar.Env.init(.{ .seed = 0xC0FFEE });
     var sfa = sinebar.StepFailingAllocator.init(alloc);
     sfa.attachOdometer(&env.odometer);
@@ -100,7 +97,6 @@ fn runHostileSmokeOnTightStack() !void {
     sfa.armStep(oom_plan.oomIndex());
     try std.testing.expectError(error.OutOfMemory, sfa.allocator().alloc(u8, 64));
 
-    // 4. BfsModelChecker handles tight max_states budget cleanly without leaking.
     var bfs_res = try sinebar.BfsModelChecker(SmokeModel, SmokeAction).check(alloc, .{
         .max_states = 1,
         .max_depth = 8,

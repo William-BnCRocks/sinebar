@@ -14,8 +14,11 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-hash", .source_path = "src/hash.zig" },
     .{ .step_name = "test-trace", .source_path = "src/trace.zig" },
     .{ .step_name = "test-bfs", .source_path = "src/bfs.zig" },
+    .{ .step_name = "test-bfs", .source_path = "src/bfs_tests.zig" },
     .{ .step_name = "test-shrink", .source_path = "src/shrink.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow.zig" },
+    .{ .step_name = "test-shadow", .source_path = "src/shadow_tests.zig" },
+    .{ .step_name = "test-shadow", .source_path = "src/shadow_diag_tests.zig" },
     .{ .step_name = "test-diff", .source_path = "src/diff.zig" },
     .{ .step_name = "test-sbpp", .source_path = "src/sbpp.zig" },
     .{ .step_name = "test-conformance", .source_path = "src/conformance.zig" },
@@ -27,7 +30,6 @@ const sealed_os_modules = [_][]const u8{
     "src/sbpp.zig",
 };
 
-// Pure modules that only check `builtin.is_test` for default test allocator selection.
 const builtin_allowed_modules = [_][]const u8{
     "src/env.zig",
     "src/shadow.zig",
@@ -268,37 +270,6 @@ fn checkZeroExternalDeps(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Alloca
     }
 }
 
-fn containsWordIgnoreCase(haystack: []const u8, word: []const u8) bool {
-    if (haystack.len < word.len) return false;
-    var i: usize = 0;
-    while (i + word.len <= haystack.len) : (i += 1) {
-        if (!std.ascii.eqlIgnoreCase(haystack[i .. i + word.len], word)) continue;
-        const left_ok = i == 0 or (!std.ascii.isAlphanumeric(haystack[i - 1]) and haystack[i - 1] != '_');
-        const right_ok = i + word.len == haystack.len or (!std.ascii.isAlphanumeric(haystack[i + word.len]) and haystack[i + word.len] != '_');
-        if (left_ok and right_ok) return true;
-    }
-    return false;
-}
-
-fn checkGapWorkaroundComments(source: []const u8, start: usize, end: usize, display_path: []const u8) !void {
-    if (start >= end) return;
-    var i: usize = start;
-    while (i + 1 < end) : (i += 1) {
-        if (source[i] != '/' or source[i + 1] != '/') continue;
-        var line_end = i + 2;
-        while (line_end < end and source[line_end] != '\n') : (line_end += 1) {}
-        const comment = source[i..line_end];
-        const is_doc = (std.mem.startsWith(u8, comment, "///") and !std.mem.startsWith(u8, comment, "////")) or
-            std.mem.startsWith(u8, comment, "//!");
-        if (!is_doc and (containsWordIgnoreCase(comment[2..], "hack") or containsWordIgnoreCase(comment[2..], "temporary"))) {
-            const line_no = std.mem.count(u8, source[0..i], "\n") + 1;
-            std.log.err("audit-boundaries: {s}:{d} contains workaround comment marker", .{ display_path, line_no });
-            return error.BoundaryViolation;
-        }
-        i = line_end;
-    }
-}
-
 fn checkStdMemberChain(
     tree: *const std.zig.Ast,
     alloc: std.mem.Allocator,
@@ -327,8 +298,6 @@ fn checkStdMemberChain(
     }
 }
 
-/// Layer 3 zero-inference token ratchet (non-semantic hygiene only; semantic OS/I/O
-/// sealing is enforced by the compiler via `zig build check-pure-freestanding`).
 fn checkHygieneRatchet(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator, file: CollectedFile) !void {
     const source = try root_dir.readFileAllocOptions(
         io,
@@ -346,16 +315,6 @@ fn checkHygieneRatchet(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocato
     }
 
     const tags = tree.tokens.items(.tag);
-    const starts = tree.tokens.items(.start);
-
-    // 1. Workaround comment ratchet across all src/ modules (token gaps exclude string literals).
-    var prev_end: usize = 0;
-    for (0..tags.len) |tok| {
-        const tok_start: usize = starts[tok];
-        try checkGapWorkaroundComments(source, prev_end, tok_start, file.display_path);
-        prev_end = tok_start + tree.tokenSlice(@intCast(tok)).len;
-    }
-    try checkGapWorkaroundComments(source, prev_end, source.len, file.display_path);
 
     if (containsString(&sealed_os_modules, file.display_path)) return;
 
