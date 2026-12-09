@@ -901,6 +901,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_no_comments_tests = b.addRunArtifact(no_comments_tests);
 
+    const audit_tool_test_mod = b.createModule(.{
+        .root_source_file = b.path("tools/audit_tool.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const audit_tool_tests = b.addTest(.{
+        .name = "sinebar-audit-tool-test",
+        .root_module = audit_tool_test_mod,
+    });
+    const run_audit_tool_tests = b.addRunArtifact(audit_tool_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_example_alloc_tests.step);
@@ -909,6 +920,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_example_raster_tests.step);
     test_step.dependOn(&run_example_sbpp_conformance_tests.step);
     test_step.dependOn(&run_no_comments_tests.step);
+    test_step.dependOn(&run_audit_tool_tests.step);
 
     const fmt_paths = [_]std.Build.LazyPath{
         b.path("build.zig"),
@@ -978,6 +990,7 @@ pub fn build(b: *std.Build) void {
 
     const audit_boundaries_step = b.step("audit-boundaries", "Check formatting, zero external dependencies, freestanding purity, and Layer 3 hygiene ratchet");
     audit_boundaries_step.dependOn(&boundaries_fmt.step);
+    audit_boundaries_step.dependOn(&run_audit_tool_tests.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
     audit_boundaries_step.dependOn(check_pure_freestanding_step);
     addNoCommentsAudit(b, audit_boundaries_step, .{ .name = "sinebar-no-comments", .paths = &fmt_paths });

@@ -36,6 +36,12 @@ const pure_freestanding_exempt_modules = [_][]const u8{
     "src/root.zig",
 };
 
+const registered_test_only_modules = [_][]const u8{
+    "src/bfs_tests.zig",
+    "src/shadow_tests.zig",
+    "src/shadow_diag_tests.zig",
+};
+
 const builtin_allowed_modules = [_][]const u8{
     "src/env.zig",
     "src/shadow.zig",
@@ -71,7 +77,7 @@ fn containsString(list: []const []const u8, needle: []const u8) bool {
 fn isPureFreestandingExempt(display_path: []const u8) bool {
     if (containsString(&sealed_os_modules, display_path)) return true;
     if (containsString(&pure_freestanding_exempt_modules, display_path)) return true;
-    if (std.mem.endsWith(u8, display_path, "_tests.zig")) return true;
+    if (containsString(&registered_test_only_modules, display_path)) return true;
     return false;
 }
 
@@ -688,6 +694,7 @@ test "checkPureFreestandingRatchet allows exempt files and rejects missing pure 
         "src/root.zig",
         "src/sbpp.zig",
         "src/shadow_diag_tests.zig",
+        "src/shadow_tests.zig",
         "src/sim_io.zig",
         "src/trace.zig",
     };
@@ -702,5 +709,16 @@ test "checkPureFreestandingRatchet allows exempt files and rejects missing pure 
     try std.testing.expectError(
         error.BoundaryViolation,
         checkPureFreestandingRatchet(&freestanding_paths, &missing_pure_src_files, false),
+    );
+
+    const unregistered_test_src_files = [_][]const u8{
+        "src/hash.zig",
+        "src/root.zig",
+        "src/trace.zig",
+        "src/unregistered_tests.zig",
+    };
+    try std.testing.expectError(
+        error.BoundaryViolation,
+        checkPureFreestandingRatchet(&freestanding_paths, &unregistered_test_src_files, false),
     );
 }
