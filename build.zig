@@ -615,6 +615,155 @@ pub fn addContractAudit(
     }
 }
 
+pub const default_c_abi_flags: []const []const u8 = &.{
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+};
+
+pub const CAbiAuditOptions = struct {
+    name: []const u8,
+    library: *std.Build.Step.Compile,
+    symbols: []const []const u8,
+    header: ?std.Build.LazyPath = null,
+    include_paths: []const std.Build.LazyPath = &.{},
+    c_flags: []const []const u8 = default_c_abi_flags,
+    require_pic: bool = true,
+    link_libc: ?bool = null,
+    link_libcpp: bool = false,
+    system_libraries: []const []const u8 = &.{},
+};
+
+fn isValidCIdentifier(sym: []const u8) bool {
+    if (sym.len == 0) return false;
+    const first = sym[0];
+    const first_ok = (first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z') or first == '_';
+    if (!first_ok) return false;
+    for (sym[1..]) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn addCAbiAudit(
+    b: *std.Build,
+    parent_step: *std.Build.Step,
+    opts: CAbiAuditOptions,
+) void {
+    if (opts.name.len == 0) {
+        @panic("addCAbiAudit: opts.name must not be empty");
+    }
+    if (opts.symbols.len == 0) {
+        @panic("addCAbiAudit: opts.symbols must not be empty");
+    }
+    if (opts.library.kind != .lib or opts.library.linkage != .static) {
+        std.debug.panic(
+            "addCAbiAudit: '{s}' must be a static library (.kind == .lib and .linkage == .static)",
+            .{opts.library.name},
+        );
+    }
+    for (opts.symbols) |sym| {
+        if (!isValidCIdentifier(sym)) {
+            std.debug.panic("addCAbiAudit: invalid C symbol identifier '{s}'", .{sym});
+        }
+    }
+    if (opts.require_pic and opts.library.root_module.pic != true) {
+        std.debug.panic(
+            "addCAbiAudit: static library '{s}' must set .pic = true on its root_module (or pass .require_pic = false explicitly)",
+            .{opts.library.name},
+        );
+    }
+
+    const lib_target = opts.library.root_module.resolved_target orelse b.graph.host;
+    const lib_optimize = opts.library.root_module.optimize orelse .debug;
+    const should_link_libc = opts.link_libc orelse true;
+
+    const wf = b.addWriteFiles();
+    var src_buf: std.ArrayList(u8) = .empty;
+    defer src_buf.deinit(b.allocator);
+
+    const probe_mod: *std.Build.Module = if (opts.header) |hdr| blk: {
+        _ = wf.addCopyFile(hdr, "_sinebar_c_abi_header.h");
+        src_buf.appendSlice(
+            b.allocator,
+            "#include \"_sinebar_c_abi_header.h\"\n#include <stddef.h>\n#include <stdint.h>\n\nuintptr_t _sinebar_c_abi_probe_sym(size_t _sinebar_idx) {\n    switch (_sinebar_idx) {\n",
+        ) catch @panic("OOM");
+        for (opts.symbols, 0..) |sym, idx| {
+            const line = b.fmt("    case {d}: return (uintptr_t)&{s};\n", .{ idx, sym });
+            src_buf.appendSlice(b.allocator, line) catch @panic("OOM");
+        }
+        src_buf.appendSlice(
+            b.allocator,
+            "    default: return 0;\n    }\n}\n",
+        ) catch @panic("OOM");
+
+        const probe_c = wf.add("_sinebar_c_abi_probe.c", src_buf.items);
+        const mod = b.createModule(.{
+            .target = lib_target,
+            .optimize = lib_optimize,
+            .pic = if (opts.require_pic) true else null,
+            .link_libc = should_link_libc,
+            .link_libcpp = opts.link_libcpp,
+        });
+        mod.addIncludePath(wf.getDirectory());
+        mod.addIncludePath(hdr.dirname());
+        for (opts.include_paths) |inc| {
+            mod.addIncludePath(inc);
+        }
+        mod.addCSourceFile(.{
+            .file = probe_c,
+            .flags = opts.c_flags,
+        });
+        break :blk mod;
+    } else blk: {
+        src_buf.appendSlice(
+            b.allocator,
+            "pub export fn _sinebar_c_abi_probe_sym(idx: usize) usize {\n    return switch (idx) {\n",
+        ) catch @panic("OOM");
+        for (opts.symbols, 0..) |sym, idx| {
+            const line = b.fmt(
+                "        {d} => @intFromPtr(@extern(*const anyopaque, .{{ .name = \"{s}\" }})),\n",
+                .{ idx, sym },
+            );
+            src_buf.appendSlice(b.allocator, line) catch @panic("OOM");
+        }
+        src_buf.appendSlice(
+            b.allocator,
+            "        else => 0,\n    };\n}\n",
+        ) catch @panic("OOM");
+
+        const probe_zig = wf.add("_sinebar_c_abi_probe.zig", src_buf.items);
+        const mod = b.createModule(.{
+            .root_source_file = probe_zig,
+            .target = lib_target,
+            .optimize = lib_optimize,
+            .pic = if (opts.require_pic) true else null,
+            .link_libc = should_link_libc,
+            .link_libcpp = opts.link_libcpp,
+        });
+        break :blk mod;
+    };
+
+    probe_mod.linkLibrary(opts.library);
+    for (opts.system_libraries) |syslib| {
+        probe_mod.linkSystemLibrary(syslib, .{});
+    }
+
+    const probe_lib = b.addLibrary(.{
+        .name = b.fmt("{s}-c-abi-probe", .{opts.name}),
+        .linkage = .dynamic,
+        .root_module = probe_mod,
+    });
+    if (lib_target.result.ofmt == .elf) {
+        probe_lib.link_z_defs = true;
+        probe_lib.linker_allow_shlib_undefined = false;
+    }
+    _ = probe_lib.getEmittedBin();
+    parent_step.dependOn(&probe_lib.step);
+}
+
 fn isHostRunnableTarget(target: std.Build.ResolvedTarget) bool {
     return target.result.os.tag == builtin.os.tag and target.result.cpu.arch == builtin.cpu.arch;
 }
