@@ -21,10 +21,9 @@ test "BfsModelChecker Exit Gate 1: forced hash collision verifies exact state eq
 
     const ForcedCollisionModel = struct {
         pub const State = struct {
-            branch: u8 = 0, // 0 = root, 1 = left, 2 = right (collides with left), 3 = bug
+            branch: u8 = 0,
         };
 
-        // Force every state to return the exact same 32-bit hash bucket.
         pub fn hashOverride(_: *const State) u32 {
             return 0x0bad_c0de;
         }
@@ -137,7 +136,6 @@ test "BfsModelChecker Exit Gate 2: depth and state cutoffs with unexplored succe
     try std.testing.expectEqual(BfsStatus.completed, full.status);
     try std.testing.expectEqual(@as(usize, 6), full.explored_states);
 
-    // Replay of 5 steps completes at count=5; a 6th step past terminal must be rejected at index 5
     const five_steps: [5]trace.TraceStep(Action) = @splat(.{ .action = .inc });
     const replay_five = replayTrace(ChainModel, Action, &five_steps, .{});
     try std.testing.expectEqual(BfsStatus.completed, replay_five.status);
@@ -208,7 +206,6 @@ test "BfsModelChecker Exit Gate 3: valid terminal state does not trigger false d
     try std.testing.expectEqual(BfsStatus.completed, res.status);
     try std.testing.expectEqual(@as(usize, 3), res.explored_states);
 
-    // Rejected action in replayTrace must report .rejected_step rather than continuing silently.
     const bad_steps = [_]trace.TraceStep(Action){
         .{ .action = .finish },
     };
@@ -300,9 +297,6 @@ test "BfsModelChecker detects cross-branch non-progressing livelock cycle and ma
 test "BfsModelChecker preserves alternate stutter contexts on DAG revisits" {
     const Action = enum(u8) { to_b = 0, to_a = 1, to_c = 2, to_t = 3 };
 
-    // Graph: R->B, R->A, B->C, A->B, C->T (R lists B before A).
-    // Progress is 0 on R/A/B/C and 1 on terminal T.
-    // With max_stutter_steps=3, R->B->C only stutters 2 times, but R->A->B->C stutters 3 times.
     const DagStutterModel = struct {
         pub const State = enum(u8) { r = 0, a = 1, b = 2, c = 3, t = 4 };
 
@@ -456,7 +450,6 @@ test "BfsModelChecker and replayTrace enforce two-state checkTransition invarian
     try std.testing.expectEqual(Action.regress, res.counterexample[2].action);
     try std.testing.expectEqual(@as(u8, 1), res.failing_state.?.attempt);
 
-    // replayTrace reproduces the exact same transition violation at step index 2.
     const replay = replayTrace(MonotonicAttemptModel, Action, res.counterexample, .{});
     try std.testing.expectEqual(BfsStatus.safety_violation, replay.status);
     try std.testing.expectEqualStrings("trans_attempt_monotonic", replay.failed_invariant.?);
@@ -494,20 +487,17 @@ test "BfsModelChecker min_depth_reached prevents false-pass on budget_exhausted 
     const alloc = std.testing.allocator;
     const Checker = BfsModelChecker(ChainModel, Action);
 
-    // Zero state budget with min_depth_reached > 0 reports .insufficient_coverage.
     var zero_cut = try Checker.check(alloc, .{ .max_states = 0, .min_depth_reached = 1 });
     defer zero_cut.deinit(alloc);
     try std.testing.expectEqual(BfsStatus.insufficient_coverage, zero_cut.status);
     try std.testing.expectError(error.InsufficientCoverage, zero_cut.expectExploredAtLeast(1, 1));
 
-    // Budget cut at depth 2 when min_depth_reached = 4 reports .insufficient_coverage.
     var shallow_cut = try Checker.check(alloc, .{ .max_states = 3, .max_depth = 10, .min_depth_reached = 4 });
     defer shallow_cut.deinit(alloc);
     try std.testing.expectEqual(BfsStatus.insufficient_coverage, shallow_cut.status);
     try std.testing.expectEqual(@as(u32, 2), shallow_cut.max_depth_reached);
     try std.testing.expectError(error.InsufficientCoverage, shallow_cut.expectExploredAtLeast(1, 1));
 
-    // Budget cut at depth 3 when min_depth_reached = 3 reports .budget_exhausted.
     var enough_cut = try Checker.check(alloc, .{ .max_states = 4, .max_depth = 10, .min_depth_reached = 3 });
     defer enough_cut.deinit(alloc);
     try std.testing.expectEqual(BfsStatus.budget_exhausted, enough_cut.status);
@@ -515,7 +505,6 @@ test "BfsModelChecker min_depth_reached prevents false-pass on budget_exhausted 
     try enough_cut.expectExploredAtLeast(4, 3);
     try std.testing.expectError(error.InsufficientCoverage, enough_cut.expectExploredAtLeast(5, 3));
 
-    // Completed finite graph stays .completed even if min_depth_reached > graph diameter.
     var full = try Checker.check(alloc, .{ .max_states = 16, .max_depth = 10, .min_depth_reached = 99 });
     defer full.deinit(alloc);
     try std.testing.expectEqual(BfsStatus.completed, full.status);
@@ -580,8 +569,6 @@ test "bfs.replayTrace passes decoded StepFaultPlan to 3-arg Model.step" {
     defer bfs_res.deinit(alloc);
     try std.testing.expectEqual(BfsStatus.completed, bfs_res.status);
 
-    // Replay with an explicit recorded StepFaultPlan (mono_delta_ns = 500 + OOM at alloc 0)
-    // must deliver the decoded fault_plan directly to FaultAwareModel.step.
     const steps = [_]trace.TraceStep(Action){
         .{
             .fault_plan = .{ .mono_delta_ns = 500, .oom_on_nth_alloc = 0 },
@@ -684,13 +671,9 @@ test "BfsModelChecker Model.canonicalize collapses N! slot permutations and pres
 
     try std.testing.expectEqual(BfsStatus.completed, full_res.status);
     try std.testing.expectEqual(BfsStatus.completed, reduced_res.status);
-    // 3^4 = 81 concrete states collapse to C(4+3-1, 2) = 15 unordered multisets.
     try std.testing.expectEqual(@as(usize, 81), full_res.explored_states);
     try std.testing.expectEqual(@as(usize, 15), reduced_res.explored_states);
 
-    // Seed a safety violation that depends on reaching two slots at level 2
-    // starting from a non-zero initial slot index, and verify concrete replay
-    // reproduces the exact violation without any canonicalization in replayTrace.
     const BuggyReducedModel = struct {
         pub const State = PoolState;
         pub const isTerminal = UnreducedModel.isTerminal;
@@ -804,8 +787,6 @@ test "BfsModelChecker SymId canonicalization collapses peer permutations" {
 
     try std.testing.expectEqual(BfsStatus.completed, base_res.status);
     try std.testing.expectEqual(BfsStatus.completed, sym_res.status);
-    // Concrete: 1 empty + 3 leader-only + 3 follower-only + 9 pairs = 16 states.
-    // Canonical: 1 empty + 1 leader-only + 1 follower-only + 2 pairs (same vs distinct) = 5 states.
     try std.testing.expectEqual(@as(usize, 16), base_res.explored_states);
     try std.testing.expectEqual(@as(usize, 5), sym_res.explored_states);
 }
@@ -848,7 +829,6 @@ test "BfsModelChecker detects concretely replayable livelock cycles under Model.
             switch (action) {
                 .spin => |idx| {
                     if (state.slots[idx] == 0) return false;
-                    // Concrete self-loop with unchanged progress.
                     return true;
                 },
             }
@@ -1009,7 +989,6 @@ test "BfsModelChecker detects multi-step symmetric permutation livelock at max_d
                 .to_b => {
                     if (state.phase != .a) return false;
                     state.phase = .b;
-                    // Flip holder 0 <-> 1 so concrete cycle has length 4 while canonical cycle has length 2.
                     state.holder = NodeId.init(1 - state.holder.?.raw);
                     return true;
                 },
@@ -1127,7 +1106,6 @@ test "bfs: BfsResult and ReplayResult writeSummary, writeJson, action coverage, 
 test "bfs: static action slices > max_actions, max_actions=0 deadlock, zero invariants_checked, and non-UTF-8 enum coverage JSON" {
     const alloc = std.testing.allocator;
 
-    // 1. Static action slice larger than default max_actions (64) succeeds in BFS and replayTrace.
     const StaticSliceModel = struct {
         pub const State = struct { v: u8 = 0 };
         pub const Action = u8;
@@ -1160,13 +1138,11 @@ test "bfs: static action slices > max_actions, max_actions=0 deadlock, zero inva
     try std.testing.expectEqual(BfsStatus.completed, static_res.status);
     try std.testing.expectEqual(@as(usize, 2), static_res.explored_states);
     try std.testing.expectEqual(@as(usize, 1), static_res.explored_transitions);
-    // Model declares no invariants, so invariants_checked must remain 0.
     try std.testing.expectEqual(@as(usize, 0), static_res.invariants_checked);
 
     const replay_static = replayTraceFor(StaticSliceModel, &.{}, .{});
     try std.testing.expectEqual(BfsStatus.completed, replay_static.status);
 
-    // 2. Model with max_actions = 0 compiles and reports .deadlock cleanly.
     const ZeroActionModel = struct {
         pub const State = struct { v: u8 = 0 };
         pub const Action = enum(u8) { a };
@@ -1191,7 +1167,6 @@ test "bfs: static action slices > max_actions, max_actions=0 deadlock, zero inva
     const zero_replay = replayTraceFor(ZeroActionModel, &.{}, .{});
     try std.testing.expectEqual(BfsStatus.deadlock, zero_replay.status);
 
-    // 3. ActionCoverage.writeJson with non-UTF-8 enum names emits unique, parseable JSON keys.
     const RawEnum = enum(u8) { @"\xff" = 1, @"\xfe" = 2 };
     var cov: ActionCoverage(RawEnum) = .{};
     cov.record(.@"\xff");
@@ -1210,7 +1185,7 @@ test "bfs: sometimes_* and reachable_* properties record shortest witnesses, rep
 
     const MilestoneModel = struct {
         pub const State = struct {
-            stage: u8 = 0, // 0=init, 1=prep_a, 2=prep_b, 3=committed, 4=done
+            stage: u8 = 0,
         };
         pub fn init() State {
             return .{};
@@ -1282,14 +1257,12 @@ test "bfs: sometimes_* and reachable_* properties record shortest witnesses, rep
     try std.testing.expectEqual(@as(usize, 3), res.properties_reached);
     try std.testing.expectEqual(@as(?[]const u8, null), res.unreached_property);
 
-    // 1. Property satisfied at init_state has depth 0 and zero-length witness.
     const w_init = res.propertyWitness("sometimes_initial").?;
     try std.testing.expect(w_init.reached);
     try std.testing.expectEqual(@as(usize, 1), w_init.hit_count);
     try std.testing.expectEqual(@as(?u32, 0), w_init.witness_depth);
     try std.testing.expectEqual(@as(usize, 0), w_init.steps.len);
 
-    // 2. Shortest path to stage=3 is 1 step (fast_commit), not 3 steps (slow_a -> slow_b -> fast_commit).
     const w_commit = res.propertyWitness("sometimes_committed").?;
     try std.testing.expect(w_commit.reached);
     try std.testing.expectEqual(@as(?u32, 1), w_commit.witness_depth);
@@ -1300,7 +1273,6 @@ test "bfs: sometimes_* and reachable_* properties record shortest witnesses, rep
     try std.testing.expectEqual(BfsStatus.completed, commit_replay.status);
     try std.testing.expect(MilestoneModel.sometimes_committed(&commit_replay.final_state));
 
-    // 3. Shortest path to terminal stage=4 is 2 steps (fast_commit -> finish) and round-trips via SBTR.
     const w_done = res.propertyWitness("reachable_done").?;
     try std.testing.expect(w_done.reached);
     try std.testing.expectEqual(@as(?u32, 2), w_done.witness_depth);
@@ -1316,7 +1288,6 @@ test "bfs: sometimes_* and reachable_* properties record shortest witnesses, rep
     try std.testing.expectEqual(BfsStatus.completed, done_replay.status);
     try std.testing.expect(MilestoneModel.reachable_done(done_replay.final_state));
 
-    // 4. record_property_witnesses = false still tracks reachability/depth without allocating steps.
     var no_wit = try Checker.check(alloc, .{
         .max_states = 32,
         .max_depth = 8,
@@ -1329,7 +1300,6 @@ test "bfs: sometimes_* and reachable_* properties record shortest witnesses, rep
     try std.testing.expectEqual(@as(?u32, 2), nw_done.witness_depth);
     try std.testing.expectEqual(@as(usize, 0), nw_done.steps.len);
 
-    // 5. writeSummary and writeJson include property telemetry.
     var sum_buf: [512]u8 = undefined;
     var sw = std.Io.Writer.fixed(&sum_buf);
     try res.writeSummary(&sw);
@@ -1377,7 +1347,6 @@ test "bfs: unsatisfied sometimes_* / reachable_* properties fail closed on unrea
 
     const Checker = BfsModelChecker(LinearModel, Action);
 
-    // 1. Exhaustive exploration where reachable_impossible is never hit -> .unsatisfied_property.
     var unreach = try Checker.check(alloc, .{ .max_states = 32, .max_depth = 8 });
     defer unreach.deinit(alloc);
     try std.testing.expectEqual(BfsStatus.unsatisfied_property, unreach.status);
@@ -1395,7 +1364,6 @@ test "bfs: unsatisfied sometimes_* / reachable_* properties fail closed on unrea
     try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "properties=1/2") != null);
     try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "unreached_property=\"reachable_impossible\"") != null);
 
-    // 2. Zero-budget run returns .unsatisfied_property (or .insufficient_coverage if min_depth_reached > 0).
     var zero = try Checker.check(alloc, .{ .max_states = 0 });
     defer zero.deinit(alloc);
     try std.testing.expectEqual(BfsStatus.unsatisfied_property, zero.status);
@@ -1406,7 +1374,6 @@ test "bfs: unsatisfied sometimes_* / reachable_* properties fail closed on unrea
     defer zero_cov.deinit(alloc);
     try std.testing.expectEqual(BfsStatus.insufficient_coverage, zero_cov.status);
 
-    // 3. Under-budgeted run fails with .unsatisfied_property; reaching property with budget left returns .budget_exhausted.
     const ReachTwoModel = struct {
         pub const State = struct { n: u8 = 0 };
         pub fn init() State {
@@ -1447,7 +1414,6 @@ test "bfs: unsatisfied sometimes_* / reachable_* properties fail closed on unrea
     try reached_bounded.expectAllPropertiesReached();
     try std.testing.expectEqual(@as(?u32, 2), reached_bounded.propertyWitness("sometimes_reaches_two").?.witness_depth);
 
-    // 4. Invalid init_state fails safety_violation without falsely marking sometimes_* as reached.
     const BadInitModel = struct {
         pub const State = struct { bad: bool = true };
         pub fn init() State {
@@ -1586,7 +1552,6 @@ test "bfs: asymmetric sometimes_* predicate under Model.canonicalize fails close
                 pub fn isTerminal(state: *const State) bool {
                     return state.slots[0] != 0 or state.slots[1] != 0;
                 }
-                // Deliberately asymmetric: distinguishes {1,0} from its canonical form {0,1}.
                 pub fn sometimes_right_only(state: *const State) bool {
                     return state.slots[0] == 0 and state.slots[1] == 1;
                 }
@@ -1624,7 +1589,6 @@ test "bfs: asymmetric sometimes_* predicate under Model.canonicalize fails close
     try std.testing.expectEqualStrings("sometimes_right_only", replay_b.failed_invariant.?);
     try std.testing.expectEqual(@as(?usize, 0), replay_b.failed_step_index);
 
-    // Confirm PropertyWitness is a borrowed view without a public deinit hook.
     try std.testing.expect(!@hasDecl(PropertyWitness(Action), "deinit"));
 }
 
@@ -1660,10 +1624,8 @@ test "bfs: synthesized symmetric cycle checks property canonical invariance and 
                 }
                 pub fn sometimes_check(state: *const State) bool {
                     if (comptime asymmetric) {
-                        // True on {1,0,0} and {0,0,1} (canonical), false on {0,1,0} (step 1).
                         return state.slots[1] == 0;
                     }
-                    // Symmetric: sum is invariant across rotations.
                     return state.slots[0] + state.slots[1] + state.slots[2] == 1;
                 }
             };
@@ -1791,9 +1753,8 @@ test "bfs: record_witness_corpus synthesizes shortest action, rejection, termina
     try std.testing.expect(saw_reject_finish);
     try std.testing.expect(saw_terminal);
     try std.testing.expect(saw_prop);
-    try std.testing.expectEqual(@as(usize, 3), bucket_count); // counts 0, 1, 2
+    try std.testing.expectEqual(@as(usize, 3), bucket_count);
 
-    // record_witness_corpus=true with record_property_witnesses=false still records full .property traces in corpus.
     var corpus_only = try BfsModelChecker(CorpusModel, Action).check(alloc, .{
         .max_states = 32,
         .max_depth = 8,
@@ -1811,7 +1772,6 @@ test "bfs: record_witness_corpus synthesizes shortest action, rejection, termina
     }
     try std.testing.expect(found_prop_trace);
 
-    // Non-enum Action (u8) compiles and runs cleanly with record_witness_corpus=true.
     const IntActionModel = struct {
         pub const State = struct { v: u8 = 0 };
         pub fn init() State {
@@ -1948,7 +1908,6 @@ test "bfs: cycle lifting ignores mismatched direct action before checking proper
             return .{ .owner = 0, .phase = 0, .poison = false };
         }
         pub fn canonicalize(s: *State) void {
-            // Owners 0 and 1 are symmetric when unpoisoned; poison distinguishes concrete vs canonical.
             s.owner = 0;
             if (s.poison) s.poison = false;
         }
@@ -1959,7 +1918,6 @@ test "bfs: cycle lifting ignores mismatched direct action before checking proper
             return s.poison;
         }
         pub fn actions(s: *const State, out: []Action) []const Action {
-            // Owner 0 only enables step_owner0; owner 1 only enables step_owner1.
             out[0] = if (s.owner == 0) .step_owner0 else .step_owner1;
             return out[0..1];
         }
@@ -1971,8 +1929,6 @@ test "bfs: cycle lifting ignores mismatched direct action before checking proper
                         s.phase ^= 1;
                         return true;
                     }
-                    // Unenabled for owner 1, but returns true with a poisoned state
-                    // to test that cycle lifting checks target match before property invariance.
                     s.poison = true;
                     return true;
                 },
@@ -2185,7 +2141,6 @@ test "bfs: unrelated Model.isRejected helper does not collide with witnessIsReje
                 s.rejected = true;
             }
         }
-        // Unrelated domain helper with a 1-parameter signature.
         pub fn isRejected(s: *const State) bool {
             return s.rejected;
         }
