@@ -2038,7 +2038,7 @@ test "bfs: witness_corpus marks from_custom_initial_state when BfsConfig.initial
     }
 }
 
-test "bfs: optional Model.isRejected classifies void-step state-encoded rejections in witness_corpus" {
+test "bfs: optional Model.witnessIsRejected classifies void-step state-encoded rejections in witness_corpus" {
     const Action = enum { produce, consume };
     const Outcome = enum { ok, rejected_empty, rejected_full };
     const Model = struct {
@@ -2074,7 +2074,7 @@ test "bfs: optional Model.isRejected classifies void-step state-encoded rejectio
                 },
             }
         }
-        pub fn isRejected(_: *const State, after: *const State, _: Action) bool {
+        pub fn witnessIsRejected(_: *const State, after: *const State, _: Action) bool {
             return after.last_outcome != .ok;
         }
     };
@@ -2112,7 +2112,7 @@ test "bfs: optional Model.isRejected classifies void-step state-encoded rejectio
     try std.testing.expectEqual(@as(?usize, 1), consume_reject_len);
 }
 
-test "bfs: optional Model.isRejected supports by-value State and *const Action parameters" {
+test "bfs: optional Model.witnessIsRejected supports by-value State and *const Action parameters" {
     const Action = enum { inc, dec };
     const Model = struct {
         pub const State = struct { v: u8 = 0 };
@@ -2134,7 +2134,7 @@ test "bfs: optional Model.isRejected supports by-value State and *const Action p
                 },
             }
         }
-        pub fn isRejected(before: State, after: State, _: *const Action) bool {
+        pub fn witnessIsRejected(before: State, after: State, _: *const Action) bool {
             return before.v == after.v;
         }
     };
@@ -2162,4 +2162,59 @@ test "bfs: optional Model.isRejected supports by-value State and *const Action p
     try std.testing.expect(saw_inc_reject);
     try std.testing.expect(saw_dec_accept);
     try std.testing.expect(saw_dec_reject);
+}
+
+test "bfs: unrelated Model.isRejected helper does not collide with witnessIsRejected" {
+    const Action = enum { step_one };
+    const Model = struct {
+        pub const State = struct {
+            rejected: bool = false,
+            count: u8 = 0,
+        };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .step_one;
+            return out[0..1];
+        }
+        pub fn step(s: *State, _: Action) void {
+            if (s.count < 1) {
+                s.count += 1;
+            } else {
+                s.rejected = true;
+            }
+        }
+        // Unrelated domain helper with a 1-parameter signature.
+        pub fn isRejected(s: *const State) bool {
+            return s.rejected;
+        }
+    };
+
+    const Checker = BfsModelChecker(Model, Action);
+    var res_no_corpus = try Checker.check(std.testing.allocator, .{
+        .max_states = 8,
+        .max_depth = 4,
+        .record_witness_corpus = false,
+    });
+    defer res_no_corpus.deinit(std.testing.allocator);
+    try std.testing.expectEqual(BfsStatus.completed, res_no_corpus.status);
+
+    var res_with_corpus = try Checker.check(std.testing.allocator, .{
+        .max_states = 8,
+        .max_depth = 4,
+        .record_witness_corpus = true,
+    });
+    defer res_with_corpus.deinit(std.testing.allocator);
+    try std.testing.expectEqual(BfsStatus.completed, res_with_corpus.status);
+    try std.testing.expect(Model.isRejected(&.{ .rejected = true }));
+
+    var saw_accept = false;
+    var saw_reject = false;
+    for (res_with_corpus.witness_corpus) |entry| {
+        if (entry.kind == .action_accepted and std.mem.eql(u8, entry.label, "step_one")) saw_accept = true;
+        if (entry.kind == .action_rejected and std.mem.eql(u8, entry.label, "step_one")) saw_reject = true;
+    }
+    try std.testing.expect(saw_accept);
+    try std.testing.expect(!saw_reject);
 }
