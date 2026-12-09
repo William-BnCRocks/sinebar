@@ -2,37 +2,14 @@ const std = @import("std");
 const env = @import("env.zig");
 const VirtualClock = env.VirtualClock;
 
-/// Declarative host-security policy enforced by `SimIo` across `std.Io`
-/// filesystem and network calls on Linux, macOS, and Windows.
-///
-/// `loopback_only_binds` is enforced uniformly on all platforms. POSIX octal
-/// mode enforcement (`max_dir_mode`, `max_file_mode`, where `dirSetFilePermissions`
-/// checks `max_file_mode`) and octal mode injection (`inject_insecure_modes`) apply
-/// on POSIX targets where `std.Io.File.Permissions` exposes `toMode`/`fromMode`;
-/// on Windows, mode checks are a no-op and injected stats use default attributes.
 pub const HostPolicy = struct {
-    /// When `true`, `dirStat`, `dirStatFile`, and `fileStat` report permissive
-    /// modes (`injected_dir_mode` / `injected_file_mode`) so callers can
-    /// deterministically test fail-closed permission checks (`0700`/`0600`).
     inject_insecure_modes: bool = false,
-    /// Octal POSIX mode injected for directory stats when `inject_insecure_modes` is `true`.
     injected_dir_mode: u16 = 0o755,
-    /// Octal POSIX mode injected for file stats when `inject_insecure_modes` is `true`.
     injected_file_mode: u16 = 0o644,
-    /// Optional upper-bound POSIX permission mask (for example `0o700`) enforced on
-    /// directory creation and permission updates; modes with bits outside this mask
-    /// fail closed with `error.AccessDenied`.
     max_dir_mode: ?u16 = null,
-    /// Optional upper-bound POSIX permission mask (for example `0o600`) enforced on
-    /// file creation and permission updates; modes with bits outside this mask
-    /// fail closed with `error.AccessDenied`.
     max_file_mode: ?u16 = null,
-    /// When `true`, `netListenIp` and `netBindIp` fail closed with `error.AccessDenied`
-    /// for any non-loopback address (`0.0.0.0`, `::`, LAN/bridge IPs).
     loopback_only_binds: bool = false,
 
-    /// Strict local-only preset enforcing `0700` directories, `0600` files,
-    /// and loopback-only socket binds.
     pub const strict_local: HostPolicy = .{
         .inject_insecure_modes = false,
         .max_dir_mode = 0o700,
@@ -41,7 +18,6 @@ pub const HostPolicy = struct {
     };
 };
 
-/// Counters and last-violation diagnostics recorded by `SimIo` under a `HostPolicy`.
 pub const HostPolicyCounters = struct {
     non_loopback_bind_attempts: u64 = 0,
     loopback_bind_checks: u64 = 0,
@@ -55,8 +31,6 @@ pub const HostPolicyCounters = struct {
     }
 };
 
-/// Returns `true` iff `address` is an IPv4 loopback (`127.0.0.0/8`), IPv6
-/// loopback (`::1`), or IPv4-mapped IPv6 loopback (`::ffff:127.0.0.0/104`).
 pub fn isLoopbackIp(address: *const std.Io.net.IpAddress) bool {
     return switch (address.*) {
         .ip4 => |v4| v4.bytes[0] == 127,
@@ -74,15 +48,6 @@ pub fn isLoopbackIp(address: *const std.Io.net.IpAddress) bool {
     };
 }
 
-/// Minimal `std.Io` implementation backed by a `*VirtualClock` and optional
-/// declarative `HostPolicy` so production retry loops, timeout logic,
-/// permission checks, and loopback bind guards execute deterministically.
-///
-/// When `inner` is `null`, unsupported `std.Io` operations inherit
-/// `std.Io.failing`'s vtable so accidental real-OS I/O fails loudly instead
-/// of escaping the simulation. When `inner` is set via `initWrapping`,
-/// policy-approved filesystem and socket calls delegate to `inner`.
-/// Keep `SimIo` pinned in place once `sim_io.io()` is handed out.
 pub const SimIo = struct {
     clock: *VirtualClock,
     policy: HostPolicy = .{},
@@ -145,8 +110,6 @@ pub const SimIo = struct {
 
     const vtable: std.Io.VTable = blk: {
         var vt = std.Io.failing.vtable.*;
-        // Forward all filesystem and network slots to `inner` when wrapping is active
-        // (keeping `std.Io.failing` fallbacks or safe void no-ops when `inner == null`).
         for (std.meta.fieldNames(std.Io.VTable)) |field_name| {
             if (std.mem.startsWith(u8, field_name, "dir") or
                 std.mem.startsWith(u8, field_name, "file") or
@@ -155,17 +118,14 @@ pub const SimIo = struct {
                 @field(vt, field_name) = forwardSlot(field_name);
             }
         }
-        // Virtual-clock and cancellation overrides (always deterministic, never delegated).
         vt.now = now;
         vt.clockResolution = clockResolution;
         vt.sleep = sleep;
         vt.checkCancel = checkCancel;
-        // Streaming file/socket operations via `operate` and batch helpers.
         vt.operate = operate;
         vt.batchAwaitAsync = batchAwaitAsync;
         vt.batchAwaitConcurrent = batchAwaitConcurrent;
         vt.batchCancel = batchCancel;
-        // Policy-enforcing overrides.
         vt.dirCreateDir = dirCreateDir;
         vt.dirCreateDirPath = dirCreateDirPath;
         vt.dirCreateDirPathOpen = dirCreateDirPathOpen;
@@ -584,18 +544,15 @@ test "SimIo drives std.Io.Clock.now and std.Io.sleep deterministically over Virt
     var sim = SimIo.init(&clock);
     const io = sim.io();
 
-    // Reads monotonic (.awake/.boot) and wall (.real) clocks accurately.
     try std.testing.expectEqual(@as(i96, 1_000_000), std.Io.Clock.awake.now(io).nanoseconds);
     try std.testing.expectEqual(@as(i96, 1_700_000_000_000_000_000), std.Io.Clock.real.now(io).nanoseconds);
 
-    // std.Io.sleep advances VirtualClock deterministically with zero real-time wait.
     try std.Io.sleep(io, .fromMilliseconds(250), .awake);
     try std.testing.expectEqual(@as(u64, 1), sim.sleep_calls);
     try std.testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), sim.total_slept_ns);
     try std.testing.expectEqual(@as(u64, 1_000_000 + 250 * std.time.ns_per_ms), clock.nowMonoNs());
     try std.testing.expectEqual(@as(i64, 1_700_000_000_000_000_000 + 250 * std.time.ns_per_ms), clock.nowWallNs());
 
-    // Deadline-based sleep advances to exact target timestamp; past deadline is a 0-ns sleep.
     const target_dl: std.Io.Clock.Timestamp = .{
         .clock = .awake,
         .raw = .{ .nanoseconds = @as(i96, clock.nowMonoNs()) + 50 * std.time.ns_per_ms },
@@ -604,7 +561,6 @@ test "SimIo drives std.Io.Clock.now and std.Io.sleep deterministically over Virt
     try std.testing.expectEqual(@as(u64, 2), sim.sleep_calls);
     try std.testing.expectEqual(@as(u64, 300 * std.time.ns_per_ms), sim.total_slept_ns);
 
-    // Timeout.none and max_sleep_calls return error.Canceled without advancing clock.
     try std.testing.expectError(error.Canceled, std.Io.Timeout.sleep(.none, io));
     sim.max_sleep_calls = 2;
     try std.testing.expectError(error.Canceled, std.Io.sleep(io, .fromMilliseconds(10), .awake));
@@ -623,14 +579,12 @@ test "SimIo saturating deadline math, clockResolution, and checkCancel" {
     try std.testing.expectError(error.ClockUnavailable, std.Io.Clock.cpu_process.resolution(io));
     try io.checkCancel();
 
-    // Extreme past deadline with positive monotonic clock must not underflow.
     try (std.Io.Timeout{ .deadline = .{
         .raw = .{ .nanoseconds = std.math.minInt(i96) },
         .clock = .awake,
     } }).sleep(io);
     try std.testing.expectEqual(@as(u64, 100), clock.nowMonoNs());
 
-    // Extreme future deadline with negative wall clock must not overflow.
     try (std.Io.Timeout{ .deadline = .{
         .raw = .{ .nanoseconds = std.math.maxInt(i96) },
         .clock = .real,
@@ -664,7 +618,6 @@ test "SimIo HostPolicy enforces loopback-only binds across IPv4, IPv6, and IPv4-
     var sim = SimIo.initWithPolicy(&clock, HostPolicy.strict_local);
     const io = sim.io();
 
-    // Non-loopback listens and binds fail closed with AccessDenied and record violations.
     try std.testing.expectError(error.AccessDenied, v4_any.listen(io, .{}));
     try std.testing.expectError(error.AccessDenied, v6_any.listen(io, .{}));
     try std.testing.expectError(error.AccessDenied, v4_lan.bind(io, .{ .mode = .dgram }));
@@ -673,8 +626,6 @@ test "SimIo HostPolicy enforces loopback-only binds across IPv4, IPv6, and IPv4-
     try std.testing.expect(sim.host_stats.hasViolations());
     try std.testing.expectEqual(v4_lan, sim.host_stats.last_rejected_ip.?);
 
-    // Loopback listen passes the policy check and then hits std.Io.failing (error.NetworkDown)
-    // when no inner std.Io is wrapped, without incrementing non_loopback_bind_attempts.
     try std.testing.expectError(error.NetworkDown, v4_loop.listen(io, .{}));
     try std.testing.expectError(error.NetworkDown, v6_loop.bind(io, .{ .mode = .dgram }));
     try std.testing.expectEqual(@as(u64, 3), sim.host_stats.non_loopback_bind_attempts);
@@ -695,7 +646,6 @@ test "SimIo HostPolicy injects insecure modes on stat and rejects permissive cre
     const dummy_dir: std.Io.Dir = .{ .handle = undefined };
     const dummy_file: std.Io.File = .{ .handle = undefined, .flags = .{ .nonblocking = false } };
 
-    // Pure virtual stat injection returns deterministic permissive modes without touching host OS.
     const dir_st = try dummy_dir.stat(io);
     const file_st = try dummy_file.stat(io);
     const sub_st = try dummy_dir.statFile(io, "secret.key", .{});
@@ -709,7 +659,6 @@ test "SimIo HostPolicy injects insecure modes on stat and rejects permissive cre
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), file_st.permissions.toMode());
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), sub_st.permissions.toMode());
 
-        // Permissive create/chmod calls fail closed with AccessDenied.
         try std.testing.expectError(
             error.AccessDenied,
             dummy_dir.createDir(io, "state", std.Io.File.Permissions.fromMode(0o755)),
@@ -722,7 +671,6 @@ test "SimIo HostPolicy injects insecure modes on stat and rejects permissive cre
         try std.testing.expectEqual(@as(?u16, 0o644), sim.host_stats.last_rejected_mode);
         try std.testing.expect(sim.host_stats.hasViolations());
 
-        // Private 0700/0600 modes pass the policy gate (hitting std.Io.failing without inner Io).
         try std.testing.expectError(
             error.NoSpaceLeft,
             dummy_dir.createDir(io, "private_state", std.Io.File.Permissions.fromMode(0o700)),
@@ -733,7 +681,6 @@ test "SimIo HostPolicy injects insecure modes on stat and rejects permissive cre
         );
         try std.testing.expectEqual(@as(u64, 2), sim.host_stats.permissive_mode_attempts);
 
-        // file.setPermissions (fchmod) enforces max_file_mode identically.
         try std.testing.expectError(
             error.AccessDenied,
             dummy_file.setPermissions(io, std.Io.File.Permissions.fromMode(0o644)),
@@ -746,7 +693,6 @@ test "SimIo HostPolicy injects insecure modes on stat and rejects permissive cre
         try std.testing.expectEqual(@as(u64, 3), sim.host_stats.permissive_mode_attempts);
     }
 
-    // Closing dummy handles when inner == null is a safe no-op (never unreachable).
     dummy_dir.close(io);
     dummy_file.close(io);
 }
@@ -782,7 +728,6 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
     var f = try sub.createFile(io, "token.bin", .{ .read = true, .permissions = priv_file_perms });
     defer f.close(io);
 
-    // Streaming file write delegates through SimIo.operate to inner std.Io.
     try f.writeStreamingAll(io, "secret");
 
     const st = try f.stat(io);
@@ -791,7 +736,6 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
     if (comptime @hasDecl(std.Io.File.Permissions, "toMode")) {
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), st.permissions.toMode());
         try f.setPermissions(io, std.Io.File.Permissions.fromMode(0o600));
-        // Atomic make_path with a nested parent uses default_dir (0o777), which max_dir_mode (0o700) must reject.
         try std.testing.expectError(
             error.AccessDenied,
             sub.createFileAtomic(io, "nested/atomic.bin", .{
@@ -803,7 +747,6 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
         try std.testing.expectEqual(@as(u64, 1), sim.host_stats.permissive_mode_attempts);
     }
 
-    // Atomic file creation + replace with make_path succeeds when parent already exists.
     var atomic = try tmp.dir.createFileAtomic(io, "vault/atomic.bin", .{
         .permissions = priv_file_perms,
         .make_path = true,
@@ -812,7 +755,6 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
     defer atomic.deinit(io);
     try atomic.replace(io);
 
-    // Pure-virtual batchAwaitConcurrent returns ConcurrencyUnavailable instead of trapping.
     var pv_sim = SimIo.initWithPolicy(&clock, HostPolicy.strict_local);
     var batch_storage: [1]std.Io.Operation.Storage = undefined;
     var empty_batch: std.Io.Batch = .init(&batch_storage);
@@ -821,7 +763,6 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
         empty_batch.awaitConcurrent(pv_sim.io(), .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }),
     );
 
-    // File lock/unlock and non-empty deleteTree delegate cleanly through forwardSlot.
     var locked = try sub.createFile(io, "locked.bin", .{
         .permissions = priv_file_perms,
         .lock = .exclusive,
