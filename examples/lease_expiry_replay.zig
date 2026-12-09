@@ -40,9 +40,6 @@ pub fn main(init: std.process.Init) !void {
         return error.UnexpectedStepIndex;
     }
 
-    // Replay both fault_plan and action against the concrete LeaseCoordinator SUT,
-    // verifying every action is accepted and the first concrete invariant violation
-    // occurs at expected_step.
     var sim_env = sinebar.Env.init(.{
         .backing_allocator = init.gpa,
         .initial_mono_ns = 0,

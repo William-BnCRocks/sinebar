@@ -1,7 +1,3 @@
-//! Zero-coupling pure kernel used by consumer_smoke to prove that
-//! `sinebar.addContractAudit` and `sinebar.verifyContract` work with
-//! zero `@import("sinebar")` in production modules.
-
 pub const sinebar_contract = .{
     .pure_freestanding = true,
     .zero_alloc_step = true,

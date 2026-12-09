@@ -148,7 +148,6 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
     defer parsed.deinit();
     const doc = parsed.value;
 
-    // 1. Protocol constants & wire layout.
     try std.testing.expectEqualStrings("sinebar-pipe/1", doc.protocol);
     try std.testing.expectEqualStrings("little", doc.endianness);
     try std.testing.expectEqualStrings(&sinebar.diff.sbpp_magic, doc.constants.magic_ascii);
@@ -170,7 +169,6 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
     try std.testing.expectEqual(@backingInt(sinebar.diff.StepOutcome.expected_err), doc.constants.step_outcomes.expected_err);
     try std.testing.expectEqual(@backingInt(sinebar.diff.StepOutcome.invariant_fail), doc.constants.step_outcomes.invariant_fail);
 
-    // 2. Golden HELLO vectors (SimpleEnum and ReferenceUnion).
     inline for (.{
         .{ SimpleEnum, doc.schemas.simple_enum },
         .{ ReferenceUnion, doc.schemas.reference_union },
@@ -190,7 +188,6 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
         try expectGoldenFrameMatches(alloc, .hello, &hello_payload, vec.hello_frame_hex);
     }
 
-    // 3. Invalid HELLO rejection vectors.
     try std.testing.expectEqual(@as(usize, 4), doc.invalid_hello_cases.len);
     for (doc.invalid_hello_cases) |case| {
         const expected_hash = try parseHexU64(case.expected_schema_hash_hex);
@@ -201,7 +198,6 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
         try std.testing.expectEqualStrings(case.expected_error, err_str);
     }
 
-    // 4. Golden STEP vectors (encode + strict decode parity).
     const expected_steps = [_]sinebar.TraceStep(ReferenceUnion){
         sinebar.TraceStep(ReferenceUnion).init(.nop),
         sinebar.TraceStep(ReferenceUnion).withFault(.{ .add = 42 }, sinebar.StepFaultPlan.withClock(1000, -500)),
@@ -239,7 +235,6 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
         try expectGoldenFrameMatches(alloc, .step, live_payload, vec.step_frame_hex);
     }
 
-    // 5. Golden ACK_START vectors.
     try std.testing.expectEqual(@as(usize, 3), doc.ack_start_vectors.len);
     for (doc.ack_start_vectors) |vec| {
         const live_payload = sinebar.diff.encodeAckStartPayload(vec.step_index);
@@ -255,7 +250,6 @@ test "SBPP v1 conformance vectors match live wire framing, HELLO, STEP, ACK_STAR
         try expectGoldenFrameMatches(alloc, .ack_start, &live_payload, vec.frame_hex);
     }
 
-    // 6. Golden STEP_RESULT & canonicalHash observable digest vectors.
     const expected_results = [_]struct {
         step_index: u32,
         outcome: sinebar.diff.StepOutcome,
