@@ -1340,21 +1340,6 @@ pub fn emitZigRegressionTestWithReplay(
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(allocator);
 
-    try list.print(
-        allocator,
-        "// Auto-generated regression reproducer (SBTR v{d}, schema_hash=0x{x:0>16}, steps={d})\n",
-        .{ current_format_version, actionSchemaHash(Action), steps.len },
-    );
-    for (steps, 0..) |step, idx| {
-        try list.print(
-            allocator,
-            "// step[{d}]: mono=+{d}ns wall={d}ns action=",
-            .{ idx, step.fault_plan.mono_delta_ns, step.fault_plan.wall_delta_ns },
-        );
-        try appendFormattedValue(Action, step.action, &list, allocator);
-        try list.append(allocator, '\n');
-    }
-
     try list.appendSlice(allocator, "test \"");
     for (test_name) |ch| {
         switch (ch) {
@@ -1399,7 +1384,7 @@ pub fn emitZigRegressionTest(
         allocator,
         test_name,
         steps,
-        "    // Decode `&regression_sbtr` with `sinebar.trace.decodeTrace` and replay against your model.\n    _ = &regression_sbtr;\n",
+        "    _ = &regression_sbtr;\n",
     );
 }
 
@@ -1537,6 +1522,7 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     );
     defer std.testing.allocator.free(zig_src);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "const regression_sbtr = [_]u8{") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, zig_src, "//"));
 
     const replay_src = try emitZigRegressionTestWithReplay(
         SampleActionV1,
@@ -1615,7 +1601,10 @@ test "SBTR encodeTrace/decodeTrace round-trip, schema-mismatch rejection, and pr
     );
     defer std.testing.allocator.free(escaped_src);
     try std.testing.expect(std.mem.indexOf(u8, escaped_src, "test \"quote \\\"and\\\"\\nnewline\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, escaped_src, "action=.first\\nsecond\n") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, escaped_src, "//"));
+    const nl_printed = try formatTraceAlloc(NewlineTagEnum, std.testing.allocator, &nl_steps);
+    defer std.testing.allocator.free(nl_printed);
+    try std.testing.expect(std.mem.indexOf(u8, nl_printed, "action=.first\\nsecond\n") != null);
 }
 
 test "decodeFuzzBytes maps arbitrary fuzz inputs infallibly into valid TraceStep slices" {

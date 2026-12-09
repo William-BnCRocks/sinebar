@@ -60,7 +60,6 @@ pub fn build(b: *std.Build) !void {
     const sinebar_dep = try b.dependencyLazy("sinebar", .{});
     const sinebar_mod = sinebar_dep.module("sinebar");
 
-    // Attach Sinebar's multi-mode matrix, contract purity checks, and zero-comments check.
     sinebar_build.addAuditMatrix(b, audit_step, .{
         .name = "my-audit",
         .root_source_file = b.path("src/root.zig"),
