@@ -2,15 +2,6 @@ const std = @import("std");
 
 pub const default_seed: u64 = 0x517e_ba70_c401_c0de;
 
-/// Returns `true` at comptime if `T` can be hashed and compared by `canonicalHash`
-/// and `canonicalEql` without triggering a compile error.
-///
-/// Raw pointers (`*T`, `[*]T`, `[*c]T`) and unnormalized slices (`[]T`, `[]const T`)
-/// return `false` unless the enclosing struct, union, or enum provides an explicit
-/// `pub fn canonicalView(self: ...) ...` hook. Inside the type returned by
-/// `canonicalView`, non-volatile, non-allowzero slices `[]const Elem` / `[]Elem` of
-/// canonical value elements are permitted (hashed with an explicit 64-bit length prefix
-/// plus each element in index order), while single-item and many-item pointers remain forbidden.
 pub fn isCanonicalType(comptime T: type) bool {
     return isCanonicalTypeImpl(T, false, &.{});
 }
@@ -233,14 +224,10 @@ fn validateCanonicalType(
     }
 }
 
-/// Computes a deterministic 64-bit canonical hash for `value` using the default seed.
-/// Fails at compile time if `@TypeOf(value)` contains raw pointers or unnormalized slices
-/// without an explicit `canonicalView()` hook.
 pub fn canonicalHash(value: anytype) u64 {
     return canonicalHashWithSeed(value, default_seed);
 }
 
-/// Computes a deterministic 64-bit canonical hash for `value` using `seed`.
 pub fn canonicalHashWithSeed(value: anytype, seed: u64) u64 {
     const T = @TypeOf(value);
     comptime validateCanonicalType(T, false, &.{});
@@ -249,7 +236,6 @@ pub fn canonicalHashWithSeed(value: anytype, seed: u64) u64 {
     return hasher.final();
 }
 
-/// Feeds the canonical representation of `value` into `hasher`.
 pub fn hashValue(hasher: *std.hash.Wyhash, value: anytype) void {
     const T = @TypeOf(value);
     comptime validateCanonicalType(T, false, &.{});
@@ -410,14 +396,6 @@ fn hashValueInto(
     }
 }
 
-/// Compares two canonical states for exact structural equality, honoring any
-/// `canonicalView()` hook and comparing floats by exact IEEE-754 bit pattern so
-/// `canonicalEql(a, b) => canonicalHash(a) == canonicalHash(b)` always holds.
-///
-/// Any slices returned by `canonicalView()` must remain valid and unchanged until
-/// `canonicalEql` finishes, including while the other receiver's `canonicalView()`
-/// hook executes (receiver-backed buffers satisfy this requirement; shared mutable
-/// scratch buffers do not).
 pub fn canonicalEql(a: anytype, b: @TypeOf(a)) bool {
     const T = @TypeOf(a);
     comptime validateCanonicalType(T, false, &.{});
@@ -551,13 +529,6 @@ fn canonicalEqlImpl(
     };
 }
 
-/// Opt-in nominal symmetric identifier type for symmetry reduction in
-/// `BfsModelChecker` via `Model.canonicalize`.
-///
-/// Distinct `tag` values produce distinct Zig types so interchangeable peer,
-/// lease, or handle IDs are never confused with monotonic counters, epochs,
-/// or tie-breaker IDs. Use `canonicalizeSymIds` inside `Model.canonicalize`
-/// to renumber `SymId(tag)` values canonically by first appearance.
 pub fn SymId(comptime tag: anytype) type {
     return struct {
         const Self = @This();
@@ -580,8 +551,6 @@ pub fn SymId(comptime tag: anytype) type {
     };
 }
 
-/// Computes a deterministic, padding-free total order over any canonical value
-/// type `T`, consistent with `canonicalEql` (including bit-level float order).
 pub fn canonicalOrder(comptime T: type, a: T, b: T) std.math.Order {
     comptime validateCanonicalType(T, false, &.{});
     return orderValue(T, &a, &b, false);
@@ -715,11 +684,6 @@ fn orderValue(
     };
 }
 
-/// Deterministically sorts an unordered fixed-slot slice in place using
-/// `canonicalOrder`, with zero heap allocation.
-///
-/// Strictly opt-in: invoke inside `Model.canonicalize` only on unordered pools
-/// of interchangeable slots (never on ordered queues or monotonic logs).
 pub fn sortCanonicalPool(comptime T: type, items: []T) void {
     comptime validateCanonicalType(T, false, &.{});
     var i: usize = 1;
@@ -820,7 +784,6 @@ fn symIdWalkError(comptime SymIdT: type, comptime T: type, comptime visited: []c
     };
 }
 
-/// Returns `true` when `canonicalizeSymIds` can traverse every `SymIdT` inside `T`.
 pub fn canCanonicalizeSymIds(comptime SymIdT: type, comptime T: type) bool {
     const sym_info = @typeInfo(SymIdT);
     if (sym_info != .@"struct" or !@hasDecl(SymIdT, "is_sym_id") or !SymIdT.is_sym_id) {
@@ -829,18 +792,6 @@ pub fn canCanonicalizeSymIds(comptime SymIdT: type, comptime T: type) bool {
     return symIdWalkError(SymIdT, T, &.{}) == null;
 }
 
-/// Renumbers every occurrence of the nominal symmetric ID type `SymIdT` inside
-/// `value_ptr` in deterministic first-appearance traversal order (`0, 1, 2, ...`),
-/// preserving equality/aliasing across fields while leaving all non-`SymIdT`
-/// integers (such as monotonic counters or tie-breaker IDs) untouched.
-///
-/// Traverses structs, arrays, mutable slices (`[]T`), optionals, error unions,
-/// and tagged unions. Rejects `SymIdT` values hidden inside const slices, raw
-/// pointers, packed structs, or untagged unions at compile time so raw IDs can
-/// never silently escape renumbering.
-///
-/// Uses a fixed stack table of capacity `max_ids` (zero heap allocation).
-/// Panics if more than `max_ids` distinct `SymIdT` values are encountered.
 pub fn canonicalizeSymIds(comptime SymIdT: type, comptime max_ids: usize, value_ptr: anytype) void {
     comptime {
         if (max_ids > 4096) {
@@ -934,7 +885,6 @@ fn canonicalizeSymIdsWalk(
     }
 }
 
-/// `std.ArrayHashMap` context backed by `canonicalHash` and `canonicalEql`.
 pub fn CanonicalHashContext(comptime T: type) type {
     comptime validateCanonicalType(T, false, &.{});
     return struct {
@@ -972,7 +922,6 @@ test "canonicalHash and canonicalEql deterministic value hashing and canonicalVi
     try std.testing.expect(canonicalHash(s1) != canonicalHash(s3));
     try std.testing.expect(!canonicalEql(s1, s3));
 
-    // Bounded buffer state using canonicalView() to normalize unused tail capacity
     const BoundedNameState = struct {
         buf: [16]u8 = @splat(0),
         len: u8 = 0,
@@ -993,11 +942,11 @@ test "canonicalHash and canonicalEql deterministic value hashing and canonicalVi
 
     var b1 = BoundedNameState{ .len = 4, .epoch = 7 };
     @memcpy(b1.buf[0..4], "node");
-    b1.buf[10] = 0xaa; // garbage past len
+    b1.buf[10] = 0xaa;
 
     var b2 = BoundedNameState{ .len = 4, .epoch = 7 };
     @memcpy(b2.buf[0..4], "node");
-    b2.buf[10] = 0xff; // different garbage past len
+    b2.buf[10] = 0xff;
 
     var b3 = BoundedNameState{ .len = 4, .epoch = 7 };
     @memcpy(b3.buf[0..4], "peer");
@@ -1005,11 +954,9 @@ test "canonicalHash and canonicalEql deterministic value hashing and canonicalVi
     try std.testing.expect(isCanonicalType(BoundedNameState));
     try std.testing.expectEqual(canonicalHash(b1), canonicalHash(b2));
     try std.testing.expect(canonicalEql(b1, b2));
-    // Distinct receiver-backed slices must remain live and distinct through canonicalEql
     try std.testing.expect(!canonicalEql(b1, b3));
     try std.testing.expect(canonicalHash(b1) != canonicalHash(b3));
 
-    // Sibling fields of the same acyclic canonicalView type must remain valid
     const PairOfNames = struct {
         left: BoundedNameState,
         right: BoundedNameState,
@@ -1021,7 +968,6 @@ test "canonicalHash and canonicalEql deterministic value hashing and canonicalVi
     try std.testing.expect(canonicalEql(pair_a, pair_b));
     try std.testing.expect(!canonicalEql(pair_a, pair_c));
 
-    // Packed structs and under-aligned struct fields must hash and compare cleanly
     const PackedFlags = packed struct(u8) {
         active: bool,
         level: u7,
@@ -1046,7 +992,6 @@ test "canonicalHash and canonicalEql deterministic value hashing and canonicalVi
     try std.testing.expect(canonicalEql(ua1, ua2));
     try std.testing.expect(!canonicalEql(ua1, ua3));
 
-    // Under-aligned union payloads and under-aligned canonicalView slices must compile and compare cleanly
     const UnderAlignedUnion = union(enum) {
         word: u32 align(1),
         none,

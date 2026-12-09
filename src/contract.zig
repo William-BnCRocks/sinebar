@@ -1,53 +1,8 @@
-//! Executable module contracts (`sinebar.contract`) and comptime layout assertions.
-//!
-//! Production modules declare behavioral and layout promises using a plain anonymous
-//! struct with zero `@import("sinebar")` coupling so lazy offline builds never fetch
-//! test dependencies:
-//!
-//! ```zig
-//! pub const sinebar_contract = .{
-//!     .pure_freestanding = true,
-//!     .zero_alloc_step = true,
-//!     .deterministic_replay = true,
-//!     .max_memory_bytes = 64 * 1024,
-//!     .sensitivity_audited = true,
-//! };
-//! ```
-//!
-//! ### Supported Clauses
-//! - `.pure_freestanding: bool` — Module compiles cleanly on a freestanding target
-//!   (`x86_64-freestanding-none` / `aarch64-freestanding-none`) with `refAllDecls`.
-//!   `verifyContract` fails closed (`error.FreestandingCheckNotWired`) unless the
-//!   caller certifies freestanding verification via `VerifyOptions.freestanding_verified = true`.
-//! - `.zero_alloc_step: bool` — Wraps the driver allocator in a gated proxy whose
-//!   allocation gate closes during `step` (catching both direct `step` allocator calls
-//!   and allocations through an allocator cached during `init`/`initInPlace`, and
-//!   preventing relocating `remap` during `step`). Any step allocation attempt fails
-//!   closed with `error.UnexpectedStepAllocation`.
-//! - `.deterministic_replay: bool` — Executes two independent cold replays
-//!   (`init` -> `step` x `default_steps` -> `snapshot` -> `deinit`) and asserts
-//!   `canonicalHash` (computed before teardown) and `canonicalEql` parity across
-//!   self-contained snapshot values (`error.NonDeterministicReplay` on drift,
-//!   `error.DriverSnapshotFailed` if a fallible `snapshot` returns an error).
-//! - `.max_memory_bytes: ?usize` — Runs setup (including `initInPlace` instance storage)
-//!   and step inside a heap-backed `std.heap.FixedBufferAllocator` of exact size `N`,
-//!   failing with `error.MemoryBudgetExceeded` on any exhaustion (even if swallowed),
-//!   recording a true high-water mark in `peak_memory_bytes`, and failing with
-//!   `error.MemoryLeakDetected` if live allocations remain after `deinit`.
-//! - `.sensitivity_audited: bool` — Invokes `Driver.auditSensitivity(allocator)`
-//!   (accepting `bool`, `!bool`, `shadow.SensitivityReport` via `expectAllDetected`,
-//!   or structured count reports with positive detected count and zero undetected)
-//!   and fails with `error.SensitivityAuditFailed` on incomplete or undetected results.
-//!
-//! Unknown or misspelled clause names fail compilation immediately via `@compileError`.
-
 const std = @import("std");
 const hash = @import("hash.zig");
 
-/// Maximum number of distinct types inspected by the non-recursive comptime worklist.
 pub const max_type_worklist: usize = 256;
 
-/// Validated representation of a module's `pub const sinebar_contract` declaration.
 pub const ContractSpec = struct {
     pure_freestanding: bool = false,
     zero_alloc_step: bool = false,
@@ -56,19 +11,11 @@ pub const ContractSpec = struct {
     sensitivity_audited: bool = false,
 };
 
-/// Options controlling `verifyContract` execution.
 pub const VerifyOptions = struct {
-    /// Set to `true` only when the build graph compiles the module against a
-    /// freestanding target (`x86_64-freestanding-none` / `aarch64-freestanding-none`)
-    /// with `refAllDecls`. When `false`, declaring `.pure_freestanding = true`
-    /// fails closed with `error.FreestandingCheckNotWired`.
     freestanding_verified: bool = false,
-    /// Number of `Driver.step` iterations executed per replay pass (must be > 0 when
-    /// lifecycle clauses are enabled).
     default_steps: usize = 32,
 };
 
-/// Summary returned when all declared contract clauses pass.
 pub const ContractReport = struct {
     spec: ContractSpec,
     steps_executed: usize = 0,
@@ -81,7 +28,6 @@ pub const ContractReport = struct {
     sensitivity_checked: bool = false,
 };
 
-/// Failure modes returned by `verifyContract`.
 pub const VerifyError = error{
     InvalidVerifyOptions,
     FreestandingCheckNotWired,
@@ -96,8 +42,6 @@ pub const VerifyError = error{
     OutOfMemory,
 };
 
-/// Parses and validates `Module.sinebar_contract` at comptime.
-/// Fails compilation on missing declaration, unknown/misspelled clause names, or invalid types.
 pub fn parseContract(comptime Module: type) ContractSpec {
     if (!@hasDecl(Module, "sinebar_contract")) {
         @compileError("contract: " ++ @typeName(Module) ++ " must declare `pub const sinebar_contract = .{ ... };`");
@@ -180,11 +124,6 @@ fn isPlatformOrCType(comptime T: type) bool {
         T == c_longdouble;
 }
 
-/// Asserts at comptime that `T` has an explicit, fixed-width wire layout with zero
-/// platform-sized or target-dependent C types (`usize`/`isize`/`c_int`/etc.), zero
-/// pointers/slices, zero uninitialized scalar/struct/union padding bits, and
-/// equal-sized union variants. Uses a deduplicated, bounded non-recursive comptime
-/// worklist (`max_type_worklist`).
 pub fn assertWireLayout(comptime T: type) void {
     _ = WireLayoutCheck(T).ok;
 }
@@ -329,7 +268,6 @@ fn pushWireEntry(
     }
 }
 
-/// Asserts at comptime that `T` is eligible for padding-free canonical hashing and equality.
 pub fn assertCanonicalState(comptime T: type) void {
     comptime {
         if (!hash.isCanonicalType(T)) {
@@ -338,9 +276,6 @@ pub fn assertCanonicalState(comptime T: type) void {
     }
 }
 
-/// Asserts at comptime that `@sizeOf(T) <= max_bytes` and that `T` contains no runtime
-/// pointers or slices (protecting stack ceilings and bounded state invariants). Uses a
-/// deduplicated, bounded non-recursive comptime worklist (`max_type_worklist`).
 pub fn assertBoundedType(comptime T: type, comptime max_bytes: usize) void {
     comptime {
         if (@sizeOf(T) > max_bytes) {
@@ -425,15 +360,6 @@ fn pushBoundedType(
     }
 }
 
-/// Gated, leak-tracking, high-water-mark allocator proxy used during `verifyContract`.
-/// - Closes the allocation gate during `step` when `.zero_alloc_step = true` (catching
-///   both direct `step` allocator use and cached setup allocators, and preventing
-///   relocating `remap` during `step`).
-/// - Guards fixed-buffer requests against `len > fba_budget` overflow panics, records
-///   `budget_exhausted` even if the driver swallows `OutOfMemory`, and tracks the
-///   high-water mark in `peak_fba_bytes`.
-/// - Tracks live allocations so `FixedBufferAllocator` and arena runs still catch leaks
-///   after `deinit`.
 const ContractAllocator = struct {
     backing: std.mem.Allocator,
     fba: ?*std.heap.FixedBufferAllocator = null,
@@ -505,15 +431,12 @@ const ContractAllocator = struct {
                 self.step_alloc_attempted = true;
                 return null;
             }
-            // Permit only non-relocating in-place shrinks while step gate is closed.
             return if (self.backing.rawResize(memory, alignment, new_len, ret_addr)) memory.ptr else null;
         }
         if (self.fba != null and new_len > self.fba_budget) {
             self.budget_exhausted = true;
             return null;
         }
-        // Returning null from rawRemap is a normal realloc signal to fall back to rawAlloc;
-        // do not mark budget_exhausted here so valid reallocs that succeed via rawAlloc pass.
         const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
         self.recordPeak();
         return ptr;
@@ -528,21 +451,6 @@ const ContractAllocator = struct {
     }
 };
 
-/// Executes all clauses declared in `Module.sinebar_contract` against `Driver`.
-///
-/// `Driver` may provide:
-/// - `pub const Instance = ...;` (optional; inferred from `init` return type if omitted)
-/// - `pub fn init(allocator: std.mem.Allocator) !Instance` (or `Instance`), OR
-///   `pub fn initInPlace(out: *Instance, allocator: std.mem.Allocator) !void` (heap-allocated
-///   via the gated setup allocator to respect 1 MiB thread stack ceilings and `max_memory_bytes`)
-/// - `pub fn deinit(self: *Instance, allocator: std.mem.Allocator) void` or `pub fn deinit(self: *Instance) void` (optional)
-/// - `pub fn step(self: *Instance, step_index: usize, allocator: std.mem.Allocator) !void`
-///   (or `step(self: *Instance, step_index: usize) !void` / `void`)
-/// - `pub fn snapshot(self: *const Instance) SnapshotState` (or `!SnapshotState`; required when
-///   `.deterministic_replay = true`; `SnapshotState` must be a self-contained canonical value)
-/// - `pub fn auditSensitivity(allocator: std.mem.Allocator) !bool` (or `shadow.SensitivityReport`
-///   with `expectAllDetected`, or a structured report with positive detected count and zero
-///   undetected; required when `.sensitivity_audited = true`)
 pub fn verifyContract(
     comptime Module: type,
     comptime Driver: type,
@@ -907,10 +815,6 @@ fn runSensitivityClause(comptime Driver: type, allocator: std.mem.Allocator) Ver
         @compileError("contract: " ++ @typeName(Driver) ++ ".auditSensitivity must return bool, !bool, shadow.SensitivityReport (with expectAllDetected), or a struct with both detected and undetected field counts");
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 test "contract: parseContract reads plain anonymous struct without sinebar import" {
     const PureMod = struct {
