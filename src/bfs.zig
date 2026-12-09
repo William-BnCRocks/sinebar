@@ -19,30 +19,10 @@ pub fn BfsConfig(comptime State: type) type {
         initial_state: ?State = null,
         max_states: usize = 4096,
         max_depth: u32 = 32,
-        /// Minimum exploration depth required when `check` terminates via
-        /// `.budget_exhausted`. If `min_depth_reached > 0` and budget runs out
-        /// before reaching `min_depth_reached`, `check` returns
-        /// `.insufficient_coverage` instead of `.budget_exhausted`.
-        /// Ignored when the full reachable graph finishes (`.completed`).
         min_depth_reached: u32 = 0,
-        /// When > 0 and `Model` declares `pub fn progressMetric(state: *const State) u64`,
-        /// flags `.livelock` when a path executes `max_stutter_steps` consecutive steps
-        /// without changing `progressMetric(&state)` or closes a non-progressing cycle.
         max_stutter_steps: u32 = 0,
-        /// When `true` (default), records the shortest concrete `TraceStep(Action)` witness
-        /// trace for each satisfied `sometimes_*` / `reachable_*` property declared on `Model`.
         record_property_witnesses: bool = true,
-        /// When `true`, synthesizes a shortest-path `witness_corpus` on `BfsResult`
-        /// covering reached `sometimes_*` / `reachable_*` properties, reachable
-        /// `(ActionTag, accepted)` and `(ActionTag, rejected)` transitions, the first
-        /// terminal state, and optional `Model.witnessBucket(&state) ?u32` buckets.
-        /// Models whose `step` returns `void` (or that encode soft rejections in state)
-        /// may declare `pub fn witnessIsRejected(before, after, action) bool` (receiving concrete
-        /// `before`/`after` states as `*const State` or `State`, and `action` as `Action`
-        /// or `*const Action`) to classify state-encoded rejections of enum/tagged-union
-        /// actions as `.action_rejected`.
         record_witness_corpus: bool = false,
-        /// Maximum distinct `Model.witnessBucket` values captured in `witness_corpus`.
         max_witness_buckets: usize = 64,
     };
 }
@@ -94,8 +74,6 @@ fn writeActionJsonLabel(comptime Action: type, writer: *std.Io.Writer, action: A
     }
 }
 
-/// Fixed-capacity, zero-allocation per-action transition coverage counters for
-/// exhaustive enum and tagged-union `Action` types (up to 64 variants).
 pub fn ActionCoverage(comptime Action: type) type {
     const MaybeTag = actionTagType(Action);
     if (MaybeTag) |TagT| {
@@ -160,28 +138,17 @@ pub fn ActionCoverage(comptime Action: type) type {
     }
 }
 
-/// Shortest concrete witness trace and reachability stats for a declared
-/// `sometimes_*` or `reachable_*` milestone property on `Model`.
 pub fn PropertyWitness(comptime Action: type) type {
     const Step = trace.TraceStep(Action);
     return struct {
-        /// Declaration name on `Model` (e.g. `"sometimes_committed"` or `"reachable_expired"`).
         name: []const u8,
-        /// `true` iff the property evaluated to `true` on at least one valid explored state.
         reached: bool = false,
-        /// Number of valid state evaluations where the property evaluated to `true`.
         hit_count: usize = 0,
-        /// Shortest BFS depth at which the property was first satisfied (`null` if never reached).
         witness_depth: ?u32 = null,
-        /// Shortest concrete `TraceStep(Action)` witness from `init` to the first satisfying state.
-        /// Owned by the enclosing `BfsResult` and freed by `BfsResult.deinit`.
-        /// Empty when unreached, when satisfied at `init` (`witness_depth == 0`), or when
-        /// `config.record_property_witnesses == false`.
         steps: []const Step = &.{},
     };
 }
 
-/// Category of a BFS-synthesized concrete witness trace in `BfsResult.witness_corpus`.
 pub const WitnessKind = enum(u8) {
     property,
     action_accepted,
@@ -190,20 +157,13 @@ pub const WitnessKind = enum(u8) {
     bucket,
 };
 
-/// A shortest concrete `TraceStep(Action)` witness synthesized during BFS exploration,
-/// suitable for direct replay and OOM sweeping in `ShadowRunner.runCorpus`.
 pub fn WitnessEntry(comptime Action: type) type {
     const Step = trace.TraceStep(Action);
     return struct {
         kind: WitnessKind,
-        /// Static label: property declaration name, action tag name, `"terminal"`, or `"bucket"`.
         label: []const u8,
-        /// Populated for `.bucket` entries with the value returned by `Model.witnessBucket`.
         bucket_id: ?u32 = null,
-        /// `true` when synthesized from a non-null `BfsConfig.initial_state` rather than `Model.init()`.
         from_custom_initial_state: bool = false,
-        /// Shortest concrete `TraceStep(Action)` witness from the BFS start state.
-        /// Owned by the enclosing `BfsResult` and freed by `BfsResult.deinit`.
         steps: []const Step = &.{},
     };
 }
@@ -256,9 +216,6 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             }
         }
 
-        /// Returns a borrowed pointer to the `PropertyWitness` entry matching `name`,
-        /// or `null` if no such `sometimes_*` / `reachable_*` property was declared on `Model`.
-        /// The returned witness and its `steps` slice remain owned by this `BfsResult`.
         pub fn propertyWitness(self: *const @This(), name: []const u8) ?*const Witness {
             for (self.property_witnesses) |*w| {
                 if (std.mem.eql(u8, w.name, name)) return w;
@@ -266,15 +223,12 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             return null;
         }
 
-        /// Asserts that every declared `sometimes_*` / `reachable_*` property was reached.
         pub fn expectAllPropertiesReached(self: @This()) error{UnsatisfiedProperty}!void {
             if (self.status == .unsatisfied_property or self.properties_reached < self.properties_total) {
                 return error.UnsatisfiedProperty;
             }
         }
 
-        /// Asserts that exploration did not fail with `.insufficient_coverage`
-        /// and reached at least `min_states` states and `min_depth` depth.
         pub fn expectExploredAtLeast(
             self: @This(),
             min_states: usize,
@@ -288,7 +242,6 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             }
         }
 
-        /// Writes a concise, zero-allocation human-readable summary of this BFS run.
         pub fn writeSummary(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.print(
                 "bfs status={s} explored_states={d} explored_transitions={d} max_depth={d}",
@@ -326,7 +279,6 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             return self.writeSummary(writer);
         }
 
-        /// Writes this BFS result as a compact JSON object with zero heap allocation.
         pub fn writeJson(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.writeAll("{\"status\":");
             try trace.writeJsonString(writer, @tagName(self.status));
@@ -383,8 +335,6 @@ pub fn ReplayResult(comptime State: type) type {
     return struct {
         status: BfsStatus,
         failed_invariant: ?[]const u8 = null,
-        /// `null` for initial-state invariant violations (before step 0);
-        /// `0..steps.len - 1` for step failures; `steps.len` for post-trace deadlock.
         failed_step_index: ?usize = null,
         final_state: State,
 
@@ -465,8 +415,6 @@ fn callModelStateFn(
     @compileError("bfs: " ++ @typeName(Model) ++ "." ++ decl_name ++ " parameter must be *const State or State");
 }
 
-/// Checks all `pub fn inv_*(state) bool` predicates and optional `checkInvariants(state) ?[]const u8`
-/// on `Model`. Returns the name of the first violated invariant, or `null` if all hold.
 pub fn checkStateInvariants(comptime Model: type, state_ptr: *const Model.State) ?[]const u8 {
     const model_info = @typeInfo(Model);
     if (model_info != .@"struct") {
@@ -636,8 +584,6 @@ fn faultPlanForAction(comptime Model: type, action: anytype) env.StepFaultPlan {
     return .none;
 }
 
-/// Checks optional two-state transition invariant `Model.checkTransition(before, after, action) ?[]const u8`.
-/// Returns the violated invariant name, or `null` if `Model` does not declare `checkTransition` or it holds.
 pub fn checkStateTransition(
     comptime Model: type,
     before_ptr: *const Model.State,
@@ -669,9 +615,6 @@ pub fn checkStateTransition(
     return func(before_arg, after_arg, action);
 }
 
-/// Evaluates optional `Model.witnessIsRejected(before, after, action) bool` for witness corpus classification.
-/// Supports `*const State` or `State` for `before` and `after`, and `Action` or `*const Action` for
-/// `action`. Returns `false` when `Model` does not declare `witnessIsRejected`.
 fn isStepStateRejected(
     comptime Model: type,
     before_ptr: *const Model.State,
@@ -844,24 +787,6 @@ fn checkPropertyCanonicalInvariance(
     return null;
 }
 
-/// Exhaustive small-scope Breadth-First Search model checker storing full canonical
-/// value states with exact equality on hash collision, `inv_*` safety checking,
-/// declared terminal states (`isTerminal`), livelock stutter-step and non-progressing
-/// cycle detection (`progressMetric` + `max_stutter_steps`), and unambiguous
-/// `.completed` vs. `.budget_exhausted` reporting.
-///
-/// Terminal states are always kept distinct from non-terminal states during visited
-/// deduplication (even if a custom `canonicalView()` projects them to the same value)
-/// and never participate in same-progress livelock cycles.
-///
-/// Optional `Model.canonicalize(*State) void` hook: must only permute or renumber
-/// interchangeable identifiers, must preserve `progressMetric`, `isTerminal`,
-/// `sometimes_*` / `reachable_*` property predicates, and the transition relation
-/// (canonically equal states must agree on all predicates/progress and have
-/// equivalent successors), and requires `Model.State` to own its mutable data by
-/// value (no mutable pointers or slices). Any state where a `sometimes_*` or
-/// `reachable_*` predicate disagrees with its canonicalized representative fails
-/// loudly with `.safety_violation` naming that property.
 pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     comptime {
         if (!@hasDecl(Model, "State")) {
@@ -1032,10 +957,6 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             },
         };
 
-        /// Searches the same-progress state subgraph for a directed path `start_state_id -> ... -> goal_state_id`.
-        /// If found and verified as concrete non-progressing replay, returns an unrolled livelock
-        /// counterexample starting at `init`, reaching `start_state_id`, and repeating the cycle
-        /// until `max_stutter_steps` consecutive non-progressing steps occur.
         fn findAndUnrollSameProgressCycle(
             allocator: std.mem.Allocator,
             visited_keys: []const VisitedKey,
@@ -1089,7 +1010,6 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
             if (!found) return null;
 
-            // Reconstruct cycle actions and target state IDs: start_state_id -> ... -> goal_state_id -> start_state_id
             var cycle_rev: std.ArrayList(Action) = .empty;
             defer cycle_rev.deinit(allocator);
             var cycle_targets_rev: std.ArrayList(u32) = .empty;
@@ -1914,8 +1834,6 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     };
 }
 
-/// Convenience wrapper around `BfsModelChecker(Model, Model.Action)` for models
-/// that declare `pub const Action`.
 pub fn BfsModelCheckerFor(comptime Model: type) type {
     if (!@hasDecl(Model, "Action")) {
         @compileError("bfs: BfsModelCheckerFor requires Model to declare `pub const Action`");
@@ -1930,8 +1848,6 @@ fn modelActionType(comptime Model: type) type {
     return Model.Action;
 }
 
-/// Convenience wrapper around `replayTrace(Model, Model.Action, ...)` for models
-/// that declare `pub const Action`.
 pub fn replayTraceFor(
     comptime Model: type,
     steps: []const trace.TraceStep(modelActionType(Model)),
@@ -1940,9 +1856,6 @@ pub fn replayTraceFor(
     return replayTrace(Model, modelActionType(Model), steps, config);
 }
 
-/// Replays a sequence of `TraceStep(Action)` steps against `Model` from its initial state,
-/// verifying accepted transitions, terminal boundaries, safety invariants (`inv_*`),
-/// livelock stutter bounds (`max_stutter_steps`), and post-trace deadlock status.
 pub fn replayTrace(
     comptime Model: type,
     comptime Action: type,
