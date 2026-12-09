@@ -678,73 +678,56 @@ pub fn addCAbiAudit(
 
     const lib_target = opts.library.root_module.resolved_target orelse b.graph.host;
     const lib_optimize = opts.library.root_module.optimize orelse .debug;
-    const should_link_libc = opts.link_libc orelse true;
+    const should_link_libc = opts.link_libc orelse (opts.library.root_module.link_libc orelse false);
+    const leading_underscore = lib_target.result.ofmt == .macho or
+        (lib_target.result.ofmt == .coff and lib_target.result.cpu.arch == .x86);
 
     const wf = b.addWriteFiles();
-    var src_buf: std.ArrayList(u8) = .empty;
-    defer src_buf.deinit(b.allocator);
+    const tool_src = wf.add("c_abi_audit_tool.zig", @embedFile("tools/c_abi_audit_tool.zig"));
+    const tool_mod = b.createModule(.{
+        .root_source_file = tool_src,
+        .target = b.graph.host,
+        .optimize = .debug,
+    });
+    const tool_exe = b.addExecutable(.{
+        .name = b.fmt("{s}-c-abi-tool", .{opts.name}),
+        .root_module = tool_mod,
+    });
 
-    const probe_mod: *std.Build.Module = if (opts.header) |hdr| blk: {
-        _ = wf.addCopyFile(hdr, "_sinebar_c_abi_header.h");
-        src_buf.appendSlice(
-            b.allocator,
-            "#include \"_sinebar_c_abi_header.h\"\n#include <stddef.h>\n#include <stdint.h>\n\nuintptr_t _sinebar_c_abi_probe_sym(size_t _sinebar_idx) {\n    switch (_sinebar_idx) {\n",
-        ) catch @panic("OOM");
-        for (opts.symbols, 0..) |sym, idx| {
-            const line = b.fmt("    case {d}: return (uintptr_t)&{s};\n", .{ idx, sym });
-            src_buf.appendSlice(b.allocator, line) catch @panic("OOM");
-        }
-        src_buf.appendSlice(
-            b.allocator,
-            "    default: return 0;\n    }\n}\n",
-        ) catch @panic("OOM");
+    const run_tool = b.addRunArtifact(tool_exe);
+    run_tool.addFileArg(opts.library.getEmittedBin());
+    run_tool.addArg(if (leading_underscore) "1" else "0");
+    const members_zig = run_tool.addOutputFileArg("_sinebar_c_abi_members.zig");
+    const maybe_probe_c: ?std.Build.LazyPath = if (opts.header) |hdr| blk: {
+        run_tool.addFileArg(hdr);
+        break :blk run_tool.addOutputFileArg("_sinebar_c_abi_probe.c");
+    } else blk: {
+        run_tool.addArg("-");
+        run_tool.addArg("-");
+        break :blk null;
+    };
+    for (opts.symbols) |sym| {
+        run_tool.addArg(sym);
+    }
 
-        const probe_c = wf.add("_sinebar_c_abi_probe.c", src_buf.items);
-        const mod = b.createModule(.{
-            .target = lib_target,
-            .optimize = lib_optimize,
-            .pic = if (opts.require_pic) true else null,
-            .link_libc = should_link_libc,
-            .link_libcpp = opts.link_libcpp,
-        });
-        mod.addIncludePath(wf.getDirectory());
-        mod.addIncludePath(hdr.dirname());
+    const probe_mod = b.createModule(.{
+        .root_source_file = members_zig,
+        .target = lib_target,
+        .optimize = lib_optimize,
+        .pic = if (opts.require_pic) true else null,
+        .link_libc = should_link_libc,
+        .link_libcpp = opts.link_libcpp,
+    });
+    if (opts.header) |hdr| {
+        probe_mod.addIncludePath(hdr.dirname());
         for (opts.include_paths) |inc| {
-            mod.addIncludePath(inc);
+            probe_mod.addIncludePath(inc);
         }
-        mod.addCSourceFile(.{
-            .file = probe_c,
+        probe_mod.addCSourceFile(.{
+            .file = maybe_probe_c.?,
             .flags = opts.c_flags,
         });
-        break :blk mod;
-    } else blk: {
-        src_buf.appendSlice(
-            b.allocator,
-            "pub export fn _sinebar_c_abi_probe_sym(idx: usize) usize {\n    return switch (idx) {\n",
-        ) catch @panic("OOM");
-        for (opts.symbols, 0..) |sym, idx| {
-            const line = b.fmt(
-                "        {d} => @intFromPtr(@extern(*const anyopaque, .{{ .name = \"{s}\" }})),\n",
-                .{ idx, sym },
-            );
-            src_buf.appendSlice(b.allocator, line) catch @panic("OOM");
-        }
-        src_buf.appendSlice(
-            b.allocator,
-            "        else => 0,\n    };\n}\n",
-        ) catch @panic("OOM");
-
-        const probe_zig = wf.add("_sinebar_c_abi_probe.zig", src_buf.items);
-        const mod = b.createModule(.{
-            .root_source_file = probe_zig,
-            .target = lib_target,
-            .optimize = lib_optimize,
-            .pic = if (opts.require_pic) true else null,
-            .link_libc = should_link_libc,
-            .link_libcpp = opts.link_libcpp,
-        });
-        break :blk mod;
-    };
+    }
 
     probe_mod.linkLibrary(opts.library);
     for (opts.system_libraries) |syslib| {
@@ -756,6 +739,10 @@ pub fn addCAbiAudit(
         .linkage = .dynamic,
         .root_module = probe_mod,
     });
+    probe_lib.link_gc_sections = false;
+    if (lib_target.result.os.tag == .windows and !should_link_libc) {
+        probe_lib.entry = .disabled;
+    }
     if (lib_target.result.ofmt == .elf) {
         probe_lib.link_z_defs = true;
         probe_lib.linker_allow_shlib_undefined = false;
@@ -1050,6 +1037,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_no_comments_tests = b.addRunArtifact(no_comments_tests);
 
+    const c_abi_tool_test_mod = b.createModule(.{
+        .root_source_file = b.path("tools/c_abi_audit_tool.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_abi_tool_tests = b.addTest(.{
+        .name = "sinebar-c-abi-tool-test",
+        .root_module = c_abi_tool_test_mod,
+    });
+    const run_c_abi_tool_tests = b.addRunArtifact(c_abi_tool_tests);
+
     const audit_tool_test_mod = b.createModule(.{
         .root_source_file = b.path("tools/audit_tool.zig"),
         .target = b.graph.host,
@@ -1069,6 +1067,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_example_raster_tests.step);
     test_step.dependOn(&run_example_sbpp_conformance_tests.step);
     test_step.dependOn(&run_no_comments_tests.step);
+    test_step.dependOn(&run_c_abi_tool_tests.step);
     test_step.dependOn(&run_audit_tool_tests.step);
 
     const fmt_paths = [_]std.Build.LazyPath{

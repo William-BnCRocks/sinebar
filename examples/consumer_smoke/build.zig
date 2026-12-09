@@ -59,6 +59,7 @@ pub fn build(b: *std.Build) !void {
             .target = target,
             .optimize = optimize,
             .pic = true,
+            .link_libc = true,
         }),
     });
     sinebar_build.addCAbiAudit(b, audit_step, .{
@@ -86,6 +87,7 @@ pub fn build(b: *std.Build) !void {
             .target = arm64_linux_target,
             .optimize = .safe,
             .pic = true,
+            .link_libc = true,
         }),
     });
     sinebar_build.addCAbiAudit(b, audit_step, .{
