@@ -30,6 +30,12 @@ const sealed_os_modules = [_][]const u8{
     "src/sbpp.zig",
 };
 
+const pure_freestanding_exempt_modules = [_][]const u8{
+    "src/env.zig",
+    "src/diff.zig",
+    "src/root.zig",
+};
+
 const builtin_allowed_modules = [_][]const u8{
     "src/env.zig",
     "src/shadow.zig",
@@ -59,6 +65,13 @@ fn containsString(list: []const []const u8, needle: []const u8) bool {
     for (list) |item| {
         if (std.mem.eql(u8, item, needle)) return true;
     }
+    return false;
+}
+
+fn isPureFreestandingExempt(display_path: []const u8) bool {
+    if (containsString(&sealed_os_modules, display_path)) return true;
+    if (containsString(&pure_freestanding_exempt_modules, display_path)) return true;
+    if (std.mem.endsWith(u8, display_path, "_tests.zig")) return true;
     return false;
 }
 
@@ -270,6 +283,135 @@ fn checkZeroExternalDeps(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Alloca
     }
 }
 
+fn extractPureFreestandingPaths(
+    alloc: std.mem.Allocator,
+    source: [:0]const u8,
+    log_errors: bool,
+) ![][]const u8 {
+    var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
+    defer tree.deinit(alloc);
+    if (tree.errors.len > 0) {
+        if (log_errors) {
+            std.log.err("audit-boundaries: build.zig failed Zig AST parse", .{});
+        }
+        return error.BoundaryViolation;
+    }
+
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const scratch_alloc = scratch.allocator();
+
+    const token_tags = tree.tokens.items(.tag);
+    var found_decl = false;
+    var paths: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (paths.items) |p| alloc.free(p);
+        paths.deinit(alloc);
+    }
+
+    for (0..tree.nodes.len) |idx| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(idx));
+        const var_decl = tree.fullVarDecl(node) orelse continue;
+        const name_tok = var_decl.ast.mut_token + 1;
+        if (name_tok >= token_tags.len or token_tags[name_tok] != .identifier) continue;
+        const decl_name = try identName(scratch_alloc, tree.tokenSlice(name_tok));
+        if (!std.mem.eql(u8, decl_name, "pure_freestanding_paths")) continue;
+
+        if (found_decl) {
+            if (log_errors) {
+                std.log.err("audit-boundaries: duplicate pure_freestanding_paths declaration in build.zig", .{});
+            }
+            return error.BoundaryViolation;
+        }
+        found_decl = true;
+
+        const init_node = var_decl.ast.init_node.unwrap() orelse {
+            if (log_errors) {
+                std.log.err("audit-boundaries: pure_freestanding_paths in build.zig has no initializer", .{});
+            }
+            return error.BoundaryViolation;
+        };
+        var arr_buf: [2]std.zig.Ast.Node.Index = undefined;
+        const arr_init = tree.fullArrayInit(&arr_buf, init_node) orelse {
+            if (log_errors) {
+                std.log.err("audit-boundaries: pure_freestanding_paths in build.zig is not an array initializer", .{});
+            }
+            return error.BoundaryViolation;
+        };
+
+        for (arr_init.ast.elements) |elem_node| {
+            var struct_buf: [2]std.zig.Ast.Node.Index = undefined;
+            const struct_init = tree.fullStructInit(&struct_buf, elem_node) orelse {
+                if (log_errors) {
+                    std.log.err("audit-boundaries: pure_freestanding_paths entry in build.zig is not a struct initializer", .{});
+                }
+                return error.BoundaryViolation;
+            };
+
+            var found_path = false;
+            for (struct_init.ast.fields) |field_val| {
+                const first_tok = tree.firstToken(field_val);
+                if (first_tok < 2 or token_tags[first_tok - 1] != .equal) {
+                    if (log_errors) {
+                        std.log.err("audit-boundaries: pure_freestanding_paths entry contains non-named field", .{});
+                    }
+                    return error.BoundaryViolation;
+                }
+                const field_name = try identName(scratch_alloc, tree.tokenSlice(first_tok - 2));
+                if (!std.mem.eql(u8, field_name, "path")) continue;
+
+                if (tree.nodeTag(field_val) != .string_literal) {
+                    if (log_errors) {
+                        std.log.err("audit-boundaries: pure_freestanding_paths .path field is not a string literal", .{});
+                    }
+                    return error.BoundaryViolation;
+                }
+                const parsed_path = try std.zig.string_literal.parseAlloc(
+                    alloc,
+                    tree.tokenSlice(tree.nodeMainToken(field_val)),
+                );
+                errdefer alloc.free(parsed_path);
+                try paths.append(alloc, parsed_path);
+                found_path = true;
+                break;
+            }
+            if (!found_path) {
+                if (log_errors) {
+                    std.log.err("audit-boundaries: pure_freestanding_paths entry is missing .path field", .{});
+                }
+                return error.BoundaryViolation;
+            }
+        }
+    }
+
+    if (!found_decl) {
+        if (log_errors) {
+            std.log.err("audit-boundaries: build.zig is missing pure_freestanding_paths", .{});
+        }
+        return error.BoundaryViolation;
+    }
+    return paths.toOwnedSlice(alloc);
+}
+
+fn checkPureFreestandingRatchet(
+    freestanding_paths: []const []const u8,
+    src_display_paths: []const []const u8,
+    log_errors: bool,
+) !void {
+    for (src_display_paths) |display_path| {
+        if (isPureFreestandingExempt(display_path)) continue;
+        if (!containsString(freestanding_paths, display_path)) {
+            if (log_errors) {
+                std.log.err(
+                    "audit-boundaries: pure module {s} is missing from pure_freestanding_paths in build.zig",
+                    .{display_path},
+                );
+            }
+            return error.BoundaryViolation;
+        }
+    }
+}
+
 fn checkStdMemberChain(
     tree: *const std.zig.Ast,
     alloc: std.mem.Allocator,
@@ -372,13 +514,27 @@ fn checkHygieneRatchet(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocato
 fn runBoundaries(io: std.Io, root_dir: std.Io.Dir, alloc: std.mem.Allocator) !void {
     try checkZeroExternalDeps(io, root_dir, alloc);
 
+    const build_source = try root_dir.readFileAllocOptions(
+        io,
+        "build.zig",
+        alloc,
+        .limited(4 * 1024 * 1024),
+        .of(u8),
+        0,
+    );
+    const freestanding_paths = try extractPureFreestandingPaths(alloc, build_source, true);
+
     var src_files: std.ArrayList(CollectedFile) = .empty;
     try collectZigFiles(io, root_dir, alloc, "src", &src_files);
     std.mem.sort(CollectedFile, src_files.items, {}, fileLessThan);
 
+    var src_display_paths: std.ArrayList([]const u8) = .empty;
     for (src_files.items) |file| {
+        try src_display_paths.append(alloc, file.display_path);
         try checkHygieneRatchet(io, root_dir, alloc, file);
     }
+
+    try checkPureFreestandingRatchet(freestanding_paths, src_display_paths.items, true);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -405,4 +561,146 @@ pub fn main(init: std.process.Init) !void {
         std.log.err("unknown audit_tool mode: '{s}'", .{mode});
         return error.InvalidArguments;
     }
+}
+
+test "extractPureFreestandingPaths parses path strings from build.zig source" {
+    const build_snippet: [:0]const u8 =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b;
+        \\    const pure_freestanding_paths = [_]struct { name: []const u8, path: []const u8, needs_opts: bool }{
+        \\        .{ .name = "hash", .path = "src/hash.zig", .needs_opts = false },
+        \\        .{ .name = "trace", .path = "src/trace.zig", .needs_opts = false },
+        \\        .{ .name = "shadow", .path = "src/shadow.zig", .needs_opts = true },
+        \\    };
+        \\    _ = pure_freestanding_paths;
+        \\}
+    ;
+
+    const alloc = std.testing.allocator;
+    const paths = try extractPureFreestandingPaths(alloc, build_snippet, false);
+    defer {
+        for (paths) |p| alloc.free(p);
+        alloc.free(paths);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), paths.len);
+    try std.testing.expectEqualStrings("src/hash.zig", paths[0]);
+    try std.testing.expectEqualStrings("src/trace.zig", paths[1]);
+    try std.testing.expectEqualStrings("src/shadow.zig", paths[2]);
+}
+
+test "extractPureFreestandingPaths rejects missing or malformed declarations" {
+    const alloc = std.testing.allocator;
+
+    const missing_decl: [:0]const u8 =
+        \\pub fn build() void {}
+    ;
+    try std.testing.expectError(
+        error.BoundaryViolation,
+        extractPureFreestandingPaths(alloc, missing_decl, false),
+    );
+
+    const non_literal_path: [:0]const u8 =
+        \\pub fn build() void {
+        \\    const p = "src/hash.zig";
+        \\    const pure_freestanding_paths = [_]struct { name: []const u8, path: []const u8 }{
+        \\        .{ .name = "hash", .path = p },
+        \\    };
+        \\    _ = pure_freestanding_paths;
+        \\}
+    ;
+    try std.testing.expectError(
+        error.BoundaryViolation,
+        extractPureFreestandingPaths(alloc, non_literal_path, false),
+    );
+
+    const duplicate_decl: [:0]const u8 =
+        \\pub fn build() void {
+        \\    {
+        \\        const pure_freestanding_paths = [_]struct { name: []const u8, path: []const u8 }{
+        \\            .{ .name = "hash", .path = "src/hash.zig" },
+        \\        };
+        \\        _ = pure_freestanding_paths;
+        \\    }
+        \\    {
+        \\        const pure_freestanding_paths = [_]struct { name: []const u8, path: []const u8 }{
+        \\            .{ .name = "trace", .path = "src/trace.zig" },
+        \\        };
+        \\        _ = pure_freestanding_paths;
+        \\    }
+        \\}
+    ;
+    try std.testing.expectError(
+        error.BoundaryViolation,
+        extractPureFreestandingPaths(alloc, duplicate_decl, false),
+    );
+
+    const missing_path_field: [:0]const u8 =
+        \\pub fn build() void {
+        \\    const pure_freestanding_paths = [_]struct { name: []const u8 }{
+        \\        .{ .name = "hash" },
+        \\    };
+        \\    _ = pure_freestanding_paths;
+        \\}
+    ;
+    try std.testing.expectError(
+        error.BoundaryViolation,
+        extractPureFreestandingPaths(alloc, missing_path_field, false),
+    );
+
+    const non_struct_elem: [:0]const u8 =
+        \\pub fn build() void {
+        \\    const pure_freestanding_paths = [_][]const u8{
+        \\        "src/hash.zig",
+        \\    };
+        \\    _ = pure_freestanding_paths;
+        \\}
+    ;
+    try std.testing.expectError(
+        error.BoundaryViolation,
+        extractPureFreestandingPaths(alloc, non_struct_elem, false),
+    );
+
+    const non_array_init: [:0]const u8 =
+        \\pub fn build() void {
+        \\    const pure_freestanding_paths = 42;
+        \\    _ = pure_freestanding_paths;
+        \\}
+    ;
+    try std.testing.expectError(
+        error.BoundaryViolation,
+        extractPureFreestandingPaths(alloc, non_array_init, false),
+    );
+}
+
+test "checkPureFreestandingRatchet allows exempt files and rejects missing pure modules" {
+    const freestanding_paths = [_][]const u8{
+        "src/hash.zig",
+        "src/trace.zig",
+    };
+
+    const valid_src_files = [_][]const u8{
+        "src/bfs_tests.zig",
+        "src/diff.zig",
+        "src/env.zig",
+        "src/hash.zig",
+        "src/root.zig",
+        "src/sbpp.zig",
+        "src/shadow_diag_tests.zig",
+        "src/sim_io.zig",
+        "src/trace.zig",
+    };
+    try checkPureFreestandingRatchet(&freestanding_paths, &valid_src_files, false);
+
+    const missing_pure_src_files = [_][]const u8{
+        "src/hash.zig",
+        "src/new_pure.zig",
+        "src/root.zig",
+        "src/trace.zig",
+    };
+    try std.testing.expectError(
+        error.BoundaryViolation,
+        checkPureFreestandingRatchet(&freestanding_paths, &missing_pure_src_files, false),
+    );
 }
