@@ -12,7 +12,7 @@ Instead of chasing flaky bugs across wall-clock timers, random seeds, and `Relea
 * **Model-Driven Shadow Testing & Fuzzing:** Step a pure reference model alongside your implementation (`ShadowRunner`) under paired near-limit initialization, verify error-path and OOM rollback parity, replay BFS witness corpora (`runCorpus`), audit projection-field sensitivity (`auditSensitivity`), and bridge directly into `std.testing.fuzz` (`fuzzTestOne`). Note: `Sut.init` and `Sut.step` must treat `env.clock` as read-only (`sut_clock_mutation` invariant) and drive clock advances/jumps via `TraceStep.fault_plan`.
 * **Replayable Traces, Offline Conformance & Shrinking:** Shrink long failing traces and action payloads to a fixpoint while preserving the original failure signature (`shrinkTrace`, surfacing `alternate_failures_seen`), decode/validate `.sbtr` traces under checked memory budgets (`decodeTraceWithBudget`, `TraceConformanceChecker` / `checkSteps` / `checkSbtrBytes` for passive offline trace conformance), emit runnable `.zig` regression tests, and format diagnostics via `writeSummary` and `writeJson`.
 * **Cross-Binary Differential Testing:** Compare outputs in-process (`DifferentialOracle` with bit-exact or ULP bounds) or across external oracle binaries over `SBPP` (`SbppDriver` / `SbppChild`, with language-neutral golden wire conformance vectors in `vectors/sbpp_v1.json`) to catch panics, hangs, and silent mismatches.
-* **Declarative Module Contracts & Build Hygiene:** Verify zero-coupling `pub const sinebar_contract = .{ ... };` declarations via `verifyContract` + `addContractAudit` (including `.freestanding` purity compilation), enforce zero comments across Zig sources via `addNoCommentsAudit`, and assert wire/bounded layouts at comptime (`assertWireLayout`, `assertCanonicalState`, `assertBoundedType`).
+* **Declarative Module Contracts & Build Hygiene:** Verify zero-coupling `pub const sinebar_contract = .{ ... };` declarations via `verifyContract` + `addContractAudit` (including `.freestanding` purity compilation), verify static-library C ABI symbol exports, header hygiene, and PIC shared-library linkability via `addCAbiAudit`, enforce zero comments across Zig sources via `addNoCommentsAudit`, and assert wire/bounded layouts at comptime (`assertWireLayout`, `assertCanonicalState`, `assertBoundedType`).
 
 ## Quick Start
 
@@ -80,13 +80,14 @@ pub fn build(b: *std.Build) !void {
 
 Run it with `zig build audit -Denable-audit=true`.
 
-### `addAuditMatrix`, `addContractAudit` & `addNoCommentsAudit`
+### `addAuditMatrix`, `addContractAudit`, `addCAbiAudit` & `addNoCommentsAudit`
 
 * **Unpinned `.optimize` / `.target` for static `imports`:** Modules passed in `.imports` (and their transitive imports) must leave `.optimize` unset (and `.target` unset when `.cross_targets` is non-empty) so each matrix leg inherits its own optimization mode and target.
 * **Dependencies that pin `.optimize` / `.target`:** If an imported dependency pins `.optimize` or `.target` (for example `b.dependency("foo", .{ .target = target, .optimize = optimize })`), pass a `.make_imports` factory callback instead so `addAuditMatrix` builds fresh per-leg imports for each `(target, optimize)` pair.
 * **Per-leg customization:** Use `.configure_module` to attach C libraries, system libraries, or `addOptions` per leg while keeping `sinebar` imports inside `.imports` / `.make_imports`.
 * **Smoke vs. deep budgets:** `addAuditMatrix` injects the `"sinebar_audit_options"` module with the configured `.profile` (`.smoke` or `.deep`). Inside tests, call `sinebar.activeAuditProfile()` (and `.defaultIterationBudget()`, returning `256` for `.smoke` and `4096` for `.deep`) to scale fuzz or simulation iteration budgets automatically.
 * **Contract freestanding purity (`addContractAudit`):** Pass pure modules in `.freestanding_modules` to compile-check their full container graph against `.freestanding` targets, then pass `.freestanding_verified = true` to `sinebar.verifyContract(...)`.
+* **Static-lib C ABI & PIC linkability (`addCAbiAudit`):** Pass a static library (`*std.Build.Step.Compile`), its exported `.symbols`, and an optional `.header` to enforce `.pic = true` at configure time, verify every listed symbol is defined in the emitted static archive's symbol table, compile a strict C11 probe (`-std=c11 -Wall -Wextra -Werror`) against the original header (checking header self-containment and missing/misspelled declarations without checking parameter/return prototype compatibility against Zig exports), and link every archive member into a `.dynamic` shared library (with ELF undefined-symbol rejection) to catch missing `comptime` references and non-PIC relocations across host and cross targets.
 * **Zero-comments enforcement (`addNoCommentsAudit`):** Pass directories or `.zig` files in `.paths` to fail `audit` if any `.zig` file contains `//`, `///`, or `//!` comments (slashes inside string literals are ignored).
 
 ## License

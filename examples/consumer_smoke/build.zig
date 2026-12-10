@@ -46,6 +46,57 @@ pub fn build(b: *std.Build) !void {
         .freestanding_modules = &.{.{ .name = "pure_kernel", .module = pure_kernel_mod }},
     });
 
+    const c_abi_symbols = &.{
+        "consumer_smoke_add",
+        "consumer_smoke_tls_bump",
+    };
+
+    const c_abi_host_lib = b.addLibrary(.{
+        .name = "consumer-c-abi-host-static",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api_root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .pic = true,
+            .link_libc = true,
+        }),
+    });
+    sinebar_build.addCAbiAudit(b, audit_step, .{
+        .name = "consumer-c-abi-host-header",
+        .library = c_abi_host_lib,
+        .header = b.path("include/demo_c_api.h"),
+        .symbols = c_abi_symbols,
+    });
+    sinebar_build.addCAbiAudit(b, audit_step, .{
+        .name = "consumer-c-abi-host-symbols",
+        .library = c_abi_host_lib,
+        .symbols = c_abi_symbols,
+    });
+
+    const arm64_linux_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .linux,
+        .abi = .musl,
+    });
+    const c_abi_arm64_lib = b.addLibrary(.{
+        .name = "consumer-c-abi-arm64-static",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api_root.zig"),
+            .target = arm64_linux_target,
+            .optimize = .safe,
+            .pic = true,
+            .link_libc = true,
+        }),
+    });
+    sinebar_build.addCAbiAudit(b, audit_step, .{
+        .name = "consumer-c-abi-arm64-header",
+        .library = c_abi_arm64_lib,
+        .header = b.path("include/demo_c_api.h"),
+        .symbols = c_abi_symbols,
+    });
+
     sinebar_build.addAuditMatrix(b, audit_step, .{
         .name = "consumer-smoke-audit",
         .root_source_file = b.path("src/smoke_test.zig"),
