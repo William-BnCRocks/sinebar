@@ -11,6 +11,7 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-fault-stream", .source_path = "src/fault_stream.zig" },
     .{ .step_name = "test-sim-io", .source_path = "src/sim_io.zig" },
     .{ .step_name = "test-crash-oracle", .source_path = "src/crash_oracle.zig" },
+    .{ .step_name = "test-sim-net", .source_path = "src/sim_net.zig" },
     .{ .step_name = "test-poisons", .source_path = "src/poisons.zig" },
     .{ .step_name = "test-hash", .source_path = "src/hash.zig" },
     .{ .step_name = "test-trace", .source_path = "src/trace.zig" },
