@@ -773,6 +773,7 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-fault-stream", .source_path = "src/fault_stream.zig", .description = "Run unit tests for src/fault_stream.zig" },
     .{ .step_name = "test-sim-io", .source_path = "src/sim_io.zig", .description = "Run unit tests for src/sim_io.zig" },
     .{ .step_name = "test-crash-oracle", .source_path = "src/crash_oracle.zig", .description = "Run unit tests for src/crash_oracle.zig" },
+    .{ .step_name = "test-sim-net", .source_path = "src/sim_net.zig", .description = "Run unit tests for src/sim_net.zig" },
     .{ .step_name = "test-poisons", .source_path = "src/poisons.zig", .description = "Run unit tests for src/poisons.zig" },
     .{ .step_name = "test-hash", .source_path = "src/hash.zig", .description = "Run unit tests for src/hash.zig" },
     .{ .step_name = "test-trace", .source_path = "src/trace.zig", .description = "Run unit tests for src/trace.zig" },
@@ -1131,6 +1132,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "shadow_sensitivity", .path = "src/shadow_sensitivity.zig", .needs_opts = true },
         .{ .name = "sbpp_wire", .path = "src/sbpp_wire.zig", .needs_opts = false },
         .{ .name = "crash_oracle", .path = "src/crash_oracle.zig", .needs_opts = false },
+        .{ .name = "sim_net", .path = "src/sim_net.zig", .needs_opts = false },
     };
     const default_options_mod = default_options.createModule();
     var pure_freestanding_imports: [pure_freestanding_paths.len]std.Build.Module.Import = undefined;
@@ -1148,9 +1150,41 @@ pub fn build(b: *std.Build) void {
         "check-pure-freestanding",
         "Compile-check pure Sinebar modules on x86_64/aarch64 freestanding targets with refAllDecls",
     );
+    const sim_net_fs_wf = b.addWriteFiles();
+    const sim_net_fs_src = sim_net_fs_wf.add("sim_net_freestanding_fixture.zig",
+        \\const sim_net = @import("sim_net");
+        \\pub const Net = sim_net.SimNetwork(u8, 4, 4);
+        \\pub fn exercise() sim_net.NetError!u8 {
+        \\    var net = try Net.initWithSkews(2, .{}, &.{
+        \\        .{ .drift_ppm = sim_net.min_drift_ppm },
+        \\        .{ .mono_offset_ns = 10 },
+        \\    });
+        \\    try net.sendDelayed(0, 1, 7, 1);
+        \\    _ = try net.apply(.{ .advance_all = .{ .delta_ns = 2 } });
+        \\    var act_buf: [4]sim_net.NetAction = undefined;
+        \\    const acts = net.appendDeliverableActions(&act_buf);
+        \\    if (acts.len == 0) return 0;
+        \\    const out = try net.apply(acts[0]);
+        \\    return switch (out) {
+        \\        .none => 0,
+        \\        .delivered => |env_msg| env_msg.payload,
+        \\    };
+        \\}
+        \\
+    );
+    const sim_net_fs_mod = b.createModule(.{
+        .root_source_file = sim_net_fs_src,
+        .imports = &.{.{ .name = "sim_net", .module = pure_freestanding_imports[pure_freestanding_paths.len - 1].module }},
+    });
+    var all_freestanding_imports: [pure_freestanding_paths.len + 1]std.Build.Module.Import = undefined;
+    @memcpy(all_freestanding_imports[0..pure_freestanding_paths.len], &pure_freestanding_imports);
+    all_freestanding_imports[pure_freestanding_paths.len] = .{
+        .name = "sim_net_fixture",
+        .module = sim_net_fs_mod,
+    };
     addContractAudit(b, check_pure_freestanding_step, .{
         .name = "sinebar-pure",
-        .freestanding_modules = &pure_freestanding_imports,
+        .freestanding_modules = &all_freestanding_imports,
     });
 
     const audit_boundaries_step = b.step("audit-boundaries", "Check formatting, zero external dependencies, freestanding purity, and Layer 3 hygiene ratchet");
