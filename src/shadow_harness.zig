@@ -50,10 +50,13 @@ pub const HarnessVerdict = enum {
     inconclusive,
 };
 
+pub const HarnessError = error{OutOfMemory} || std.Io.Writer.Error;
+
 pub const HarnessInconclusiveReason = enum {
     none,
     planted_bug_survived,
     planted_bug_shrink_failed,
+    insufficient_clean_budget,
     unsatisfied_properties,
     blind_projection_fields,
     excessive_rejections,
@@ -377,19 +380,19 @@ fn emitResultReport(
     allocator: std.mem.Allocator,
     config: HarnessConfig,
     result: HarnessResult(CleanModel, Action),
-) error{OutOfMemory}!void {
+) HarnessError!void {
     if (!config.emit_report) return;
     const fmt = config.report_format_override orelse activeReportFormat();
 
     if (config.report_writer) |writer| {
         switch (fmt) {
             .json => {
-                result.writeJson(writer) catch {};
-                writer.writeByte('\n') catch {};
+                try result.writeJson(writer);
+                try writer.writeByte('\n');
             },
             .text => {
-                result.writeSummary(writer) catch {};
-                writer.writeByte('\n') catch {};
+                try result.writeSummary(writer);
+                try writer.writeByte('\n');
             },
         }
         return;
@@ -417,7 +420,7 @@ pub fn verifyHarness(
         prng: *std.Random.SplitMix64,
         step_idx: usize,
     ) trace.TraceStep(Action),
-) error{OutOfMemory}!HarnessResult(CleanModel, Action) {
+) HarnessError!HarnessResult(CleanModel, Action) {
     const CleanRunner = shadow.ShadowRunner(CleanModel, CleanSut, Action);
     const PlantedRunner = shadow.ShadowRunner(PlantedModel, PlantedSut, Action);
     const Step = trace.TraceStep(Action);
@@ -492,6 +495,14 @@ pub fn verifyHarness(
         return result;
     }
 
+    if (clean_seeds == 0 or config.steps_per_seed == 0) {
+        result.verdict = .inconclusive;
+        result.inconclusive_reason = .insufficient_clean_budget;
+        result.hint = "clean_seeds and steps_per_seed must both be greater than zero to certify survived";
+        try emitResultReport(CleanModel, Action, allocator, config, result);
+        return result;
+    }
+
     var sample_trace: ?[]Step = null;
     defer if (sample_trace) |st| allocator.free(st);
 
@@ -555,6 +566,14 @@ pub fn verifyHarness(
         if (sample_trace == null and config.audit_sensitivity and steps_buf.len > 0) {
             sample_trace = try allocator.dupe(Step, steps_buf);
         }
+    }
+
+    if (result.clean_steps_executed == 0) {
+        result.verdict = .inconclusive;
+        result.inconclusive_reason = .insufficient_clean_budget;
+        result.hint = "zero clean steps were executed; increase clean_seeds and steps_per_seed to certify survived";
+        try emitResultReport(CleanModel, Action, allocator, config, result);
+        return result;
     }
 
     result.rejection_rate_bps = computeRejectionRateBps(
@@ -630,7 +649,7 @@ pub fn verifyFuzzHarness(
     comptime Action: type,
     allocator: std.mem.Allocator,
     config: HarnessConfig,
-) error{OutOfMemory}!HarnessResult(CleanModel, Action) {
+) HarnessError!HarnessResult(CleanModel, Action) {
     const Step = trace.TraceStep(Action);
     const FuzzGen = struct {
         fn next(_: void, prng: *std.Random.SplitMix64, _: usize) Step {

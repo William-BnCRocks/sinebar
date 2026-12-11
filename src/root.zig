@@ -96,6 +96,7 @@ pub const CorpusConfig = shadow.CorpusConfig;
 pub const CorpusRunResult = shadow.CorpusRunResult;
 pub const ReportFormat = shadow_harness.ReportFormat;
 pub const activeReportFormat = shadow_harness.activeReportFormat;
+pub const HarnessError = shadow_harness.HarnessError;
 pub const HarnessVerdict = shadow_harness.HarnessVerdict;
 pub const HarnessInconclusiveReason = shadow_harness.HarnessInconclusiveReason;
 pub const HarnessConfig = shadow_harness.HarnessConfig;
