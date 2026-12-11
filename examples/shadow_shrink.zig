@@ -462,3 +462,46 @@ test "M3 exit gate: two-bug 400-step trace shrinks to <= 5 steps preserving sign
     }
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, child_res.term);
 }
+
+test "dual-polarity verifyHarness certifies JobQueueSut and emits NDJSON when -Dsinebar-report=json" {
+    const alloc = std.testing.allocator;
+    const Gen = struct {
+        fn next(_: void, prng: *std.Random.SplitMix64, _: usize) sinebar.TraceStep(JobAction) {
+            const pick = prng.next() % 10;
+            const slot: u8 = @intCast(prng.next() % 8);
+            return switch (pick) {
+                0, 1, 2 => .{ .action = .{ .submit = .{ .slot = slot, .priority = @intCast((prng.next() % 20) + 1) } } },
+                3, 4 => .{ .action = .{ .promote = slot } },
+                5 => .{ .action = .{ .cancel = slot } },
+                6, 7 => .{ .fault_plan = .{ .mono_delta_ns = 150 }, .action = .tick },
+                8 => .{ .action = .arm_easy_guard },
+                else => .{ .action = .disarm_easy_guard },
+            };
+        }
+    };
+
+    var res = try sinebar.verifyHarness(
+        JobQueueModel(false),
+        JobQueueSut(false),
+        JobQueueModel(true),
+        JobQueueSut(true),
+        JobAction,
+        alloc,
+        .{
+            .name = "job_queue",
+            .planted_seeds = 8,
+            .clean_seeds = 8,
+            .steps_per_seed = 48,
+            .shadow_config = .{ .backing_allocator = alloc },
+            .planted_shadow_config = .{ .backing_allocator = alloc },
+        },
+        {},
+        Gen.next,
+    );
+    defer res.deinit(alloc);
+
+    try res.expectSurvived();
+    try std.testing.expect(res.planted_bug_killed);
+    try std.testing.expect(res.planted_shrunk_len > 0);
+    try std.testing.expect(res.planted_shrunk_len <= 5);
+}

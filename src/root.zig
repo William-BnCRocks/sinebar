@@ -10,6 +10,7 @@ pub const trace = @import("trace.zig");
 pub const bfs = @import("bfs.zig");
 pub const shrink = @import("shrink.zig");
 pub const shadow = @import("shadow.zig");
+pub const shadow_harness = @import("shadow_harness.zig");
 pub const diff = @import("diff.zig");
 pub const sbpp = @import("sbpp.zig");
 pub const conformance = @import("conformance.zig");
@@ -105,6 +106,16 @@ pub const SensitivityReport = shadow.SensitivityReport;
 pub const PropertyTracker = shadow.PropertyTracker;
 pub const CorpusConfig = shadow.CorpusConfig;
 pub const CorpusRunResult = shadow.CorpusRunResult;
+pub const ReportFormat = shadow_harness.ReportFormat;
+pub const activeReportFormat = shadow_harness.activeReportFormat;
+pub const HarnessError = shadow_harness.HarnessError;
+pub const HarnessVerdict = shadow_harness.HarnessVerdict;
+pub const HarnessInconclusiveReason = shadow_harness.HarnessInconclusiveReason;
+pub const HarnessConfig = shadow_harness.HarnessConfig;
+pub const HarnessResult = shadow_harness.HarnessResult;
+pub const actionHasFuzzBounds = shadow_harness.actionHasFuzzBounds;
+pub const verifyHarness = shadow_harness.verifyHarness;
+pub const verifyFuzzHarness = shadow_harness.verifyFuzzHarness;
 
 pub const Tolerance = diff.Tolerance;
 pub const DifferentialOracle = diff.DifferentialOracle;
@@ -176,6 +187,8 @@ test "audit profile propagation and budgets" {
         @as(usize, if (profile == .deep) 4096 else 256),
         profile.defaultIterationBudget(),
     );
+    const report_fmt = activeReportFormat();
+    try std.testing.expect(report_fmt == .text or report_fmt == .json);
 }
 
 test {
@@ -190,6 +203,7 @@ test {
     _ = bfs;
     _ = shrink;
     _ = shadow;
+    _ = shadow_harness;
     _ = diff;
     _ = sbpp;
     _ = conformance;

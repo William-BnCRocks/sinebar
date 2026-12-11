@@ -19,6 +19,8 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-shrink", .source_path = "src/shrink.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow_detail.zig" },
+    .{ .step_name = "test-shadow-harness", .source_path = "src/shadow_harness.zig" },
+    .{ .step_name = "test-shadow-harness", .source_path = "src/shadow_harness_tests.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow_sensitivity.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow_tests.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow_diag_tests.zig" },
@@ -44,11 +46,13 @@ const registered_test_only_modules = [_][]const u8{
     "src/bfs_tests.zig",
     "src/shadow_tests.zig",
     "src/shadow_diag_tests.zig",
+    "src/shadow_harness_tests.zig",
 };
 
 const builtin_allowed_modules = [_][]const u8{
     "src/env.zig",
     "src/shadow.zig",
+    "src/shadow_harness.zig",
 };
 
 const forbidden_std_members = [_][]const u8{
