@@ -51,9 +51,11 @@ pub const SbppCrashAction = crash_oracle.SbppCrashAction;
 pub const NodeId = sim_net.NodeId;
 pub const min_drift_ppm = sim_net.min_drift_ppm;
 pub const max_drift_ppm = sim_net.max_drift_ppm;
+pub const ScaledDelta = sim_net.ScaledDelta;
 pub const NodeClockSkew = sim_net.NodeClockSkew;
 pub const NetError = sim_net.NetError;
 pub const NetAction = sim_net.NetAction;
+pub const isOwnedCanonicalMessage = sim_net.isOwnedCanonicalMessage;
 pub const SimNetwork = sim_net.SimNetwork;
 pub const checkAllAllocationFailures = env.checkAllAllocationFailures;
 
