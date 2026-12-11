@@ -1,5 +1,6 @@
 const std = @import("std");
 const env = @import("env.zig");
+const crash_oracle = @import("crash_oracle.zig");
 const VirtualClock = env.VirtualClock;
 
 pub const HostPolicy = struct {
@@ -52,6 +53,7 @@ pub const SimIo = struct {
     clock: *VirtualClock,
     policy: HostPolicy = .{},
     inner: ?std.Io = null,
+    crash_log: ?*crash_oracle.CrashLog = null,
     host_stats: HostPolicyCounters = .{},
     sleep_calls: u64 = 0,
     total_slept_ns: u64 = 0,
@@ -133,9 +135,18 @@ pub const SimIo = struct {
         vt.dirStatFile = dirStatFile;
         vt.dirCreateFile = dirCreateFile;
         vt.dirCreateFileAtomic = dirCreateFileAtomic;
+        vt.dirDeleteFile = dirDeleteFile;
+        vt.dirDeleteDir = dirDeleteDir;
+        vt.dirRename = dirRename;
+        vt.dirRenamePreserve = dirRenamePreserve;
         vt.dirSetPermissions = dirSetPermissions;
         vt.dirSetFilePermissions = dirSetFilePermissions;
         vt.fileStat = fileStat;
+        vt.fileWritePositional = fileWritePositional;
+        vt.fileWriteFileStreaming = fileWriteFileStreaming;
+        vt.fileWriteFilePositional = fileWriteFilePositional;
+        vt.fileSync = fileSync;
+        vt.fileSetLength = fileSetLength;
         vt.fileSetPermissions = fileSetPermissions;
         vt.netListenIp = netListenIp;
         vt.netBindIp = netBindIp;
@@ -161,11 +172,65 @@ pub const SimIo = struct {
         };
     }
 
+    pub fn attachCrashLog(self: *SimIo, log: ?*crash_oracle.CrashLog) void {
+        self.crash_log = log;
+    }
+
     pub fn io(self: *SimIo) std.Io {
         return .{
             .userdata = self,
             .vtable = &vtable,
         };
+    }
+
+    fn handleId(handle: anytype) u64 {
+        return switch (@typeInfo(@TypeOf(handle))) {
+            .int => |info| @intCast(@as(@Int(.unsigned, info.bits), @bitCast(handle))),
+            .pointer => @intFromPtr(handle),
+            else => 0,
+        };
+    }
+
+    fn flattenWritePayload(
+        out: []u8,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+        max_bytes: usize,
+    ) []const u8 {
+        const limit = @min(out.len, max_bytes);
+        var pos: usize = 0;
+        if (header.len > 0 and pos < limit) {
+            const n = @min(header.len, limit - pos);
+            @memcpy(out[pos .. pos + n], header[0..n]);
+            pos += n;
+        }
+        if (data.len > 0) {
+            const prefix_count = data.len - 1;
+            for (data[0..prefix_count]) |chunk| {
+                if (pos >= limit) break;
+                const n = @min(chunk.len, limit - pos);
+                if (n > 0) {
+                    @memcpy(out[pos .. pos + n], chunk[0..n]);
+                    pos += n;
+                }
+            }
+            const last = data[data.len - 1];
+            var rep: usize = 0;
+            while (rep < splat and pos < limit and last.len > 0) : (rep += 1) {
+                const n = @min(last.len, limit - pos);
+                @memcpy(out[pos .. pos + n], last[0..n]);
+                pos += n;
+            }
+        }
+        return out[0..pos];
+    }
+
+    fn recordCrashOp(self: *SimIo, op_in: crash_oracle.CrashOp, payload: []const u8) void {
+        const log = self.crash_log orelse return;
+        var op = op_in;
+        op.timestamp_mono_ns = self.clock.nowMonoNs();
+        log.recordOpBestEffort(op, payload);
     }
 
     fn isPosixModeDisallowed(perms: std.Io.File.Permissions, max_mode_opt: ?u16) bool {
@@ -215,8 +280,22 @@ pub const SimIo = struct {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         if (self.inner) |inner| {
             switch (operation) {
+                .file_write_streaming => |ws| {
+                    const res = try inner.vtable.operate(inner.userdata, operation);
+                    if (self.crash_log != null) {
+                        if (res.file_write_streaming) |written| {
+                            var scratch: [4096]u8 = undefined;
+                            const payload = flattenWritePayload(&scratch, ws.header, ws.data, ws.splat, written);
+                            self.recordCrashOp(.{
+                                .kind = .write,
+                                .target_id = handleId(ws.file.handle),
+                                .length = written,
+                            }, payload);
+                        } else |_| {}
+                    }
+                    return res;
+                },
                 .file_read_streaming,
-                .file_write_streaming,
                 .net_read,
                 .net_write,
                 .net_receive,
@@ -348,7 +427,17 @@ pub const SimIo = struct {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         try self.checkPosixMode(flags.permissions, self.policy.max_file_mode);
         if (self.inner) |inner| {
-            return inner.vtable.dirCreateFile(inner.userdata, dir, sub_path, flags);
+            const file = try inner.vtable.dirCreateFile(inner.userdata, dir, sub_path, flags);
+            if (self.crash_log != null) {
+                var op: crash_oracle.CrashOp = .{
+                    .kind = .create,
+                    .target_id = handleId(file.handle),
+                    .secondary_target_id = handleId(dir.handle),
+                };
+                op.setPath(sub_path);
+                self.recordCrashOp(op, &.{});
+            }
+            return file;
         }
         return std.Io.failing.vtable.dirCreateFile(std.Io.failing.userdata, dir, sub_path, flags);
     }
@@ -366,23 +455,124 @@ pub const SimIo = struct {
             std.Io.Dir.path.dirname(sub_path) != null and
             isPosixModeDisallowed(.default_dir, self.policy.max_dir_mode);
         if (self.inner) |inner| {
-            if (implicit_dir_disallowed) {
+            const atomic = if (implicit_dir_disallowed) blk: {
                 var no_mkpath = options;
                 no_mkpath.make_path = false;
-                return inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, no_mkpath) catch |err| switch (err) {
+                break :blk inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, no_mkpath) catch |err| switch (err) {
                     error.FileNotFound => {
                         try self.checkPosixMode(.default_dir, self.policy.max_dir_mode);
                         return error.FileNotFound;
                     },
                     else => return err,
                 };
+            } else try inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, options);
+            if (self.crash_log != null) {
+                var op: crash_oracle.CrashOp = .{
+                    .kind = .create,
+                    .target_id = handleId(atomic.file.handle),
+                    .secondary_target_id = handleId(dir.handle),
+                };
+                op.setPath(sub_path);
+                self.recordCrashOp(op, &.{});
             }
-            return inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, options);
+            return atomic;
         }
         if (implicit_dir_disallowed) {
             try self.checkPosixMode(.default_dir, self.policy.max_dir_mode);
         }
         return std.Io.failing.vtable.dirCreateFileAtomic(std.Io.failing.userdata, dir, sub_path, options);
+    }
+
+    fn dirDeleteFile(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        sub_path: []const u8,
+    ) std.Io.Dir.DeleteFileError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.dirDeleteFile(inner.userdata, dir, sub_path);
+            if (self.crash_log != null) {
+                var op: crash_oracle.CrashOp = .{
+                    .kind = .unlink,
+                    .target_id = handleId(dir.handle),
+                };
+                op.setPath(sub_path);
+                self.recordCrashOp(op, &.{});
+            }
+            return;
+        }
+        return std.Io.failing.vtable.dirDeleteFile(std.Io.failing.userdata, dir, sub_path);
+    }
+
+    fn dirDeleteDir(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        sub_path: []const u8,
+    ) std.Io.Dir.DeleteDirError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.dirDeleteDir(inner.userdata, dir, sub_path);
+            if (self.crash_log != null) {
+                var op: crash_oracle.CrashOp = .{
+                    .kind = .unlink,
+                    .target_id = handleId(dir.handle),
+                };
+                op.setPath(sub_path);
+                self.recordCrashOp(op, &.{});
+            }
+            return;
+        }
+        return std.Io.failing.vtable.dirDeleteDir(std.Io.failing.userdata, dir, sub_path);
+    }
+
+    fn dirRename(
+        userdata: ?*anyopaque,
+        old_dir: std.Io.Dir,
+        old_sub_path: []const u8,
+        new_dir: std.Io.Dir,
+        new_sub_path: []const u8,
+    ) std.Io.Dir.RenameError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.dirRename(inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
+            if (self.crash_log != null) {
+                var op: crash_oracle.CrashOp = .{
+                    .kind = .rename,
+                    .target_id = handleId(old_dir.handle),
+                    .secondary_target_id = handleId(new_dir.handle),
+                };
+                op.setPath(old_sub_path);
+                op.setSecondaryPath(new_sub_path);
+                self.recordCrashOp(op, &.{});
+            }
+            return;
+        }
+        return std.Io.failing.vtable.dirRename(std.Io.failing.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
+    }
+
+    fn dirRenamePreserve(
+        userdata: ?*anyopaque,
+        old_dir: std.Io.Dir,
+        old_sub_path: []const u8,
+        new_dir: std.Io.Dir,
+        new_sub_path: []const u8,
+    ) std.Io.Dir.RenamePreserveError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.dirRenamePreserve(inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
+            if (self.crash_log != null) {
+                var op: crash_oracle.CrashOp = .{
+                    .kind = .rename,
+                    .target_id = handleId(old_dir.handle),
+                    .secondary_target_id = handleId(new_dir.handle),
+                };
+                op.setPath(old_sub_path);
+                op.setSecondaryPath(new_sub_path);
+                self.recordCrashOp(op, &.{});
+            }
+            return;
+        }
+        return std.Io.failing.vtable.dirRenamePreserve(std.Io.failing.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
     }
 
     fn dirSetPermissions(
@@ -430,6 +620,109 @@ pub const SimIo = struct {
             return self.makeSyntheticStat(.file, self.policy.injected_file_mode);
         }
         return std.Io.failing.vtable.fileStat(std.Io.failing.userdata, file);
+    }
+
+    fn fileWritePositional(
+        userdata: ?*anyopaque,
+        file: std.Io.File,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+        offset: u64,
+    ) std.Io.File.WritePositionalError!usize {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            const written = try inner.vtable.fileWritePositional(inner.userdata, file, header, data, splat, offset);
+            if (self.crash_log != null) {
+                var scratch: [4096]u8 = undefined;
+                const payload = flattenWritePayload(&scratch, header, data, splat, written);
+                self.recordCrashOp(.{
+                    .kind = .write,
+                    .target_id = handleId(file.handle),
+                    .offset = offset,
+                    .length = written,
+                }, payload);
+            }
+            return written;
+        }
+        return std.Io.failing.vtable.fileWritePositional(std.Io.failing.userdata, file, header, data, splat, offset);
+    }
+
+    fn fileWriteFileStreaming(
+        userdata: ?*anyopaque,
+        file: std.Io.File,
+        header: []const u8,
+        reader: *std.Io.File.Reader,
+        limit: std.Io.Limit,
+    ) std.Io.File.Writer.WriteFileError!usize {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            const written = try inner.vtable.fileWriteFileStreaming(inner.userdata, file, header, reader, limit);
+            if (self.crash_log != null) {
+                self.recordCrashOp(.{
+                    .kind = .write,
+                    .target_id = handleId(file.handle),
+                    .length = written,
+                }, &.{});
+            }
+            return written;
+        }
+        return std.Io.failing.vtable.fileWriteFileStreaming(std.Io.failing.userdata, file, header, reader, limit);
+    }
+
+    fn fileWriteFilePositional(
+        userdata: ?*anyopaque,
+        file: std.Io.File,
+        header: []const u8,
+        reader: *std.Io.File.Reader,
+        limit: std.Io.Limit,
+        offset: u64,
+    ) std.Io.File.WriteFilePositionalError!usize {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            const written = try inner.vtable.fileWriteFilePositional(inner.userdata, file, header, reader, limit, offset);
+            if (self.crash_log != null) {
+                self.recordCrashOp(.{
+                    .kind = .write,
+                    .target_id = handleId(file.handle),
+                    .offset = offset,
+                    .length = written,
+                }, &.{});
+            }
+            return written;
+        }
+        return std.Io.failing.vtable.fileWriteFilePositional(std.Io.failing.userdata, file, header, reader, limit, offset);
+    }
+
+    fn fileSync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.fileSync(inner.userdata, file);
+            if (self.crash_log != null) {
+                self.recordCrashOp(.{
+                    .kind = .fsync,
+                    .target_id = handleId(file.handle),
+                }, &.{});
+            }
+            return;
+        }
+        return std.Io.failing.vtable.fileSync(std.Io.failing.userdata, file);
+    }
+
+    fn fileSetLength(userdata: ?*anyopaque, file: std.Io.File, new_len: u64) std.Io.File.SetLengthError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.fileSetLength(inner.userdata, file, new_len);
+            if (self.crash_log != null) {
+                self.recordCrashOp(.{
+                    .kind = .truncate,
+                    .target_id = handleId(file.handle),
+                    .length = new_len,
+                }, &.{});
+            }
+            return;
+        }
+        return std.Io.failing.vtable.fileSetLength(std.Io.failing.userdata, file, new_len);
     }
 
     fn fileSetPermissions(
@@ -779,4 +1072,81 @@ test "SimIo.initWrapping delegates allowed ops to inner std.Io while injecting i
     child_dir.close(io);
     tree_dir.close(io);
     try sub.deleteTree(io, "tree");
+}
+
+test "SimIo records durability operations into CrashLog and verifies them via CrashOracle" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var clock = VirtualClock.init(1_000, 0);
+    var ops_buf: [32]crash_oracle.CrashOp = undefined;
+    var payload_buf: [256]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+
+    var f = try tmp.dir.createFile(io, "wal.tmp", .{ .read = true });
+    try f.writeStreamingAll(io, "WAL1DATA");
+    try f.setLength(io, 8);
+    try f.sync(io);
+    f.close(io);
+
+    try tmp.dir.rename("wal.tmp", tmp.dir, "wal.live", io);
+    try tmp.dir.deleteFile(io, "wal.live");
+
+    const ops = log.items();
+    try std.testing.expectEqual(@as(usize, 6), ops.len);
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.create, ops[0].kind);
+    try std.testing.expectEqualStrings("wal.tmp", ops[0].path());
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.write, ops[1].kind);
+    try std.testing.expectEqualStrings("WAL1DATA", log.payloadOf(ops[1]));
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.truncate, ops[2].kind);
+    try std.testing.expectEqual(@as(u64, 8), ops[2].length);
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.fsync, ops[3].kind);
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.rename, ops[4].kind);
+    try std.testing.expectEqualStrings("wal.tmp", ops[4].path());
+    try std.testing.expectEqualStrings("wal.live", ops[4].secondaryPath());
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.unlink, ops[5].kind);
+    try std.testing.expectEqualStrings("wal.live", ops[5].path());
+
+    const checkFn = struct {
+        fn check(_: void, state: *const crash_oracle.CrashState) crash_oracle.RecoveryOutcome {
+            var tmp_has_data = false;
+            var live_has_data = false;
+            var live_exists = false;
+            var it = state.visibleOpIterator();
+            while (it.next()) |op| {
+                switch (op.kind) {
+                    .write => {
+                        if (std.mem.eql(u8, state.log.payloadOf(op), "WAL1DATA")) {
+                            tmp_has_data = true;
+                        }
+                    },
+                    .rename => {
+                        if (std.mem.eql(u8, op.secondaryPath(), "wal.live")) {
+                            live_exists = true;
+                            live_has_data = tmp_has_data;
+                        }
+                    },
+                    .unlink => {
+                        if (std.mem.eql(u8, op.path(), "wal.live")) {
+                            live_exists = false;
+                            live_has_data = false;
+                        }
+                    },
+                    else => {},
+                }
+            }
+            if (live_exists and !live_has_data) {
+                return .{ .invariant_failed = "live_file_missing_payload" };
+            }
+            return .ok;
+        }
+    }.check;
+
+    const oracle_res = crash_oracle.CrashOracle.run(&log, .{}, {}, checkFn);
+    try std.testing.expectEqual(crash_oracle.CrashOracleStatus.passed, oracle_res.status);
+    try std.testing.expect(oracle_res.states_checked >= 10);
 }
