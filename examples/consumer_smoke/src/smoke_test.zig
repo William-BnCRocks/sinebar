@@ -146,3 +146,61 @@ test "consumer smoke verifies zero-coupling sinebar.contract module" {
     try std.testing.expect(report.deterministic_replay_checked);
     try std.testing.expect(report.max_memory_checked);
 }
+
+test "consumer smoke exercises activeReportFormat and dual-polarity verifyHarness" {
+    const alloc = std.testing.allocator;
+    const fmt = sinebar.activeReportFormat();
+    try std.testing.expect(fmt == .text or fmt == .json);
+
+    const CleanSut = struct {
+        s: SmokeState = .{},
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), a: SmokeAction) void {
+            SmokeModel.step(&self.s, a);
+        }
+        pub fn projectToModel(self: *const @This()) SmokeState {
+            return self.s;
+        }
+    };
+    const PlantedSut = struct {
+        s: SmokeState = .{},
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), a: SmokeAction) void {
+            SmokeModel.step(&self.s, a);
+            if (self.s.total == 3) self.s.total = 4;
+        }
+        pub fn projectToModel(self: *const @This()) SmokeState {
+            return self.s;
+        }
+    };
+    const Gen = struct {
+        fn next(_: void, prng: *std.Random.SplitMix64, _: usize) sinebar.TraceStep(SmokeAction) {
+            const pick = prng.next() % 4;
+            return sinebar.TraceStep(SmokeAction).init(if (pick == 0) .clear else .{ .add = 1 });
+        }
+    };
+
+    var res = try sinebar.verifyHarness(
+        SmokeModel,
+        CleanSut,
+        SmokeModel,
+        PlantedSut,
+        SmokeAction,
+        alloc,
+        .{
+            .name = "consumer_smoke_counter",
+            .planted_seeds = 4,
+            .clean_seeds = 4,
+            .steps_per_seed = 16,
+            .emit_report = false,
+        },
+        {},
+        Gen.next,
+    );
+    defer res.deinit(alloc);
+    try res.expectSurvived();
+}
