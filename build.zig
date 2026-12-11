@@ -6,6 +6,11 @@ pub const AuditProfile = enum {
     deep,
 };
 
+pub const ReportFormat = enum {
+    text,
+    json,
+};
+
 pub const AuditMatrixOptions = struct {
     name: []const u8 = "sinebar-audit",
     root_source_file: std.Build.LazyPath,
@@ -28,6 +33,7 @@ pub const AuditMatrixOptions = struct {
     cross_targets: []const std.Target.Query = &.{},
     cross_optimize: std.builtin.Optimize = .safe,
     profile: AuditProfile = .smoke,
+    report_format: ReportFormat = .text,
     fmt_paths: []const std.Build.LazyPath = &.{},
 };
 
@@ -421,6 +427,7 @@ pub fn addAuditMatrix(
 
     const profile_options = b.addOptions();
     profile_options.addOption(AuditProfile, "audit_profile", opts.profile);
+    profile_options.addOption(ReportFormat, "report_format", opts.report_format);
     const profile_mod = profile_options.createModule();
 
     validateStaticImports(
@@ -771,6 +778,7 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-bfs", .source_path = "src/bfs.zig", .description = "Run unit tests for src/bfs.zig" },
     .{ .step_name = "test-shrink", .source_path = "src/shrink.zig", .description = "Run unit tests for src/shrink.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow.zig", .description = "Run unit tests for src/shadow.zig" },
+    .{ .step_name = "test-shadow-harness", .source_path = "src/shadow_harness.zig", .description = "Run unit tests for src/shadow_harness.zig" },
     .{ .step_name = "test-diff", .source_path = "src/diff.zig", .description = "Run unit tests for src/diff.zig" },
     .{ .step_name = "test-sbpp", .source_path = "src/sbpp.zig", .description = "Run unit tests for src/sbpp.zig" },
     .{ .step_name = "test-conformance", .source_path = "src/conformance.zig", .description = "Run unit tests for src/conformance.zig" },
@@ -879,9 +887,15 @@ pub fn build(b: *std.Build) void {
         "audit-profile",
         "Time budget profile for audit suites (smoke or deep)",
     ) orelse .smoke;
+    const report_format = b.option(
+        ReportFormat,
+        "sinebar-report",
+        "Report output format for verification harnesses (text or json)",
+    ) orelse .text;
 
     const default_options = b.addOptions();
     default_options.addOption(AuditProfile, "audit_profile", profile);
+    default_options.addOption(ReportFormat, "report_format", report_format);
 
     const sinebar_mod = b.addModule("sinebar", .{
         .root_source_file = b.path("src/root.zig"),
@@ -1112,6 +1126,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "fault_stream", .path = "src/fault_stream.zig", .needs_opts = false },
         .{ .name = "shadow", .path = "src/shadow.zig", .needs_opts = true },
         .{ .name = "shadow_detail", .path = "src/shadow_detail.zig", .needs_opts = false },
+        .{ .name = "shadow_harness", .path = "src/shadow_harness.zig", .needs_opts = true },
         .{ .name = "shadow_sensitivity", .path = "src/shadow_sensitivity.zig", .needs_opts = true },
         .{ .name = "sbpp_wire", .path = "src/sbpp_wire.zig", .needs_opts = false },
     };
@@ -1204,6 +1219,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .profile = profile,
+        .report_format = report_format,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-alloc-store-audit",
@@ -1211,6 +1227,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
         .profile = profile,
+        .report_format = report_format,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-shadow-shrink-audit",
@@ -1221,6 +1238,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "shadow_shrink_options", .module = shadow_shrink_options_mod },
         },
         .profile = profile,
+        .report_format = report_format,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-lease-expiry-audit",
@@ -1229,6 +1247,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
         .make_imports = makeLeaseReplayImports,
         .profile = profile,
+        .report_format = report_format,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-raster-diff-audit",
@@ -1237,6 +1256,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
         .configure_module = configureRasterDiffModule,
         .profile = profile,
+        .report_format = report_format,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-sbpp-conformance-audit",
@@ -1245,5 +1265,6 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
         .configure_module = configureSbppConformanceModule,
         .profile = profile,
+        .report_format = report_format,
     });
 }
