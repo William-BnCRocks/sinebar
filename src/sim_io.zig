@@ -49,6 +49,17 @@ pub fn isLoopbackIp(address: *const std.Io.net.IpAddress) bool {
     };
 }
 
+pub const max_tracked_handles: usize = 256;
+
+const TrackedHandle = struct {
+    raw_handle: u64 = 0,
+    is_dir: bool = false,
+    id: u64 = 0,
+    offset: u64 = 0,
+    offset_known: bool = true,
+    active: bool = false,
+};
+
 pub const SimIo = struct {
     clock: *VirtualClock,
     policy: HostPolicy = .{},
@@ -59,6 +70,8 @@ pub const SimIo = struct {
     total_slept_ns: u64 = 0,
     canceled: bool = false,
     max_sleep_calls: ?u64 = null,
+    next_handle_id: u64 = 1,
+    tracked_handles: [max_tracked_handles]TrackedHandle = @splat(.{}),
 
     fn forwardSlot(comptime field_name: []const u8) @FieldType(std.Io.VTable, field_name) {
         const FnPtr = @FieldType(std.Io.VTable, field_name);
@@ -131,10 +144,13 @@ pub const SimIo = struct {
         vt.dirCreateDir = dirCreateDir;
         vt.dirCreateDirPath = dirCreateDirPath;
         vt.dirCreateDirPathOpen = dirCreateDirPathOpen;
+        vt.dirOpenDir = dirOpenDir;
         vt.dirStat = dirStat;
         vt.dirStatFile = dirStatFile;
         vt.dirCreateFile = dirCreateFile;
         vt.dirCreateFileAtomic = dirCreateFileAtomic;
+        vt.dirOpenFile = dirOpenFile;
+        vt.dirClose = dirClose;
         vt.dirDeleteFile = dirDeleteFile;
         vt.dirDeleteDir = dirDeleteDir;
         vt.dirRename = dirRename;
@@ -142,12 +158,17 @@ pub const SimIo = struct {
         vt.dirSetPermissions = dirSetPermissions;
         vt.dirSetFilePermissions = dirSetFilePermissions;
         vt.fileStat = fileStat;
+        vt.fileClose = fileClose;
         vt.fileWritePositional = fileWritePositional;
         vt.fileWriteFileStreaming = fileWriteFileStreaming;
         vt.fileWriteFilePositional = fileWriteFilePositional;
+        vt.fileSeekBy = fileSeekBy;
+        vt.fileSeekTo = fileSeekTo;
         vt.fileSync = fileSync;
         vt.fileSetLength = fileSetLength;
         vt.fileSetPermissions = fileSetPermissions;
+        vt.fileHardLink = fileHardLink;
+        vt.fileMemoryMapWrite = fileMemoryMapWrite;
         vt.netListenIp = netListenIp;
         vt.netBindIp = netBindIp;
         break :blk vt;
@@ -183,7 +204,7 @@ pub const SimIo = struct {
         };
     }
 
-    fn handleId(handle: anytype) u64 {
+    fn rawHandleKey(handle: anytype) u64 {
         return switch (@typeInfo(@TypeOf(handle))) {
             .int => |info| @intCast(@as(@Int(.unsigned, info.bits), @bitCast(handle))),
             .pointer => @intFromPtr(handle),
@@ -191,39 +212,69 @@ pub const SimIo = struct {
         };
     }
 
-    fn flattenWritePayload(
-        out: []u8,
-        header: []const u8,
-        data: []const []const u8,
-        splat: usize,
-        max_bytes: usize,
-    ) []const u8 {
-        const limit = @min(out.len, max_bytes);
-        var pos: usize = 0;
-        if (header.len > 0 and pos < limit) {
-            const n = @min(header.len, limit - pos);
-            @memcpy(out[pos .. pos + n], header[0..n]);
-            pos += n;
-        }
-        if (data.len > 0) {
-            const prefix_count = data.len - 1;
-            for (data[0..prefix_count]) |chunk| {
-                if (pos >= limit) break;
-                const n = @min(chunk.len, limit - pos);
-                if (n > 0) {
-                    @memcpy(out[pos .. pos + n], chunk[0..n]);
-                    pos += n;
-                }
-            }
-            const last = data[data.len - 1];
-            var rep: usize = 0;
-            while (rep < splat and pos < limit and last.len > 0) : (rep += 1) {
-                const n = @min(last.len, limit - pos);
-                @memcpy(out[pos .. pos + n], last[0..n]);
-                pos += n;
+    fn findHandleEntry(self: *SimIo, raw: u64, is_dir: bool) ?*TrackedHandle {
+        for (&self.tracked_handles) |*entry| {
+            if (entry.active and entry.is_dir == is_dir and entry.raw_handle == raw) {
+                return entry;
             }
         }
-        return out[0..pos];
+        return null;
+    }
+
+    fn registerHandle(
+        self: *SimIo,
+        handle: anytype,
+        is_dir: bool,
+        initial_offset: u64,
+        offset_known: bool,
+    ) u64 {
+        const raw = rawHandleKey(handle);
+        const id = self.next_handle_id;
+        self.next_handle_id +|= 1;
+
+        if (self.findHandleEntry(raw, is_dir)) |existing| {
+            existing.* = .{
+                .raw_handle = raw,
+                .is_dir = is_dir,
+                .id = id,
+                .offset = initial_offset,
+                .offset_known = offset_known,
+                .active = true,
+            };
+            return id;
+        }
+        for (&self.tracked_handles) |*entry| {
+            if (!entry.active) {
+                entry.* = .{
+                    .raw_handle = raw,
+                    .is_dir = is_dir,
+                    .id = id,
+                    .offset = initial_offset,
+                    .offset_known = offset_known,
+                    .active = true,
+                };
+                return id;
+            }
+        }
+        if (self.crash_log) |log| {
+            log.recordUnsupportedOp();
+        }
+        return id;
+    }
+
+    fn resolveHandleId(self: *SimIo, handle: anytype, is_dir: bool) u64 {
+        const raw = rawHandleKey(handle);
+        if (self.findHandleEntry(raw, is_dir)) |entry| {
+            return entry.id;
+        }
+        return self.registerHandle(handle, is_dir, 0, is_dir);
+    }
+
+    fn retireHandle(self: *SimIo, handle: anytype, is_dir: bool) void {
+        const raw = rawHandleKey(handle);
+        if (self.findHandleEntry(raw, is_dir)) |entry| {
+            entry.active = false;
+        }
     }
 
     fn recordCrashOp(self: *SimIo, op_in: crash_oracle.CrashOp, payload: []const u8) void {
@@ -231,6 +282,44 @@ pub const SimIo = struct {
         var op = op_in;
         op.timestamp_mono_ns = self.clock.nowMonoNs();
         log.recordOpBestEffort(op, payload);
+    }
+
+    fn recordCrashWriteVectors(
+        self: *SimIo,
+        op_in: crash_oracle.CrashOp,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+        written: usize,
+    ) void {
+        const log = self.crash_log orelse return;
+        var op = op_in;
+        op.timestamp_mono_ns = self.clock.nowMonoNs();
+        log.recordWriteVectorsBestEffort(op, header, data, splat, written);
+    }
+
+    fn inspectBatchBeforeAwait(self: *SimIo, batch: *std.Io.Batch) void {
+        var idx = batch.submitted.head;
+        while (idx != .none) {
+            const sub = batch.storage[idx.toIndex()].submission;
+            switch (sub.operation) {
+                .file_write_streaming => |ws| {
+                    if (self.findHandleEntry(rawHandleKey(ws.file.handle), false)) |entry| {
+                        entry.offset_known = false;
+                    }
+                    if (self.crash_log) |log| {
+                        log.recordUnsupportedOp();
+                    }
+                },
+                .file_read_streaming => |rs| {
+                    if (self.findHandleEntry(rawHandleKey(rs.file.handle), false)) |entry| {
+                        entry.offset_known = false;
+                    }
+                },
+                else => {},
+            }
+            idx = sub.node.next;
+        }
     }
 
     fn isPosixModeDisallowed(perms: std.Io.File.Permissions, max_mode_opt: ?u16) bool {
@@ -282,20 +371,53 @@ pub const SimIo = struct {
             switch (operation) {
                 .file_write_streaming => |ws| {
                     const res = try inner.vtable.operate(inner.userdata, operation);
-                    if (self.crash_log != null) {
-                        if (res.file_write_streaming) |written| {
-                            var scratch: [4096]u8 = undefined;
-                            const payload = flattenWritePayload(&scratch, ws.header, ws.data, ws.splat, written);
-                            self.recordCrashOp(.{
+                    if (res.file_write_streaming) |written| {
+                        const raw = rawHandleKey(ws.file.handle);
+                        if (self.findHandleEntry(raw, false)) |entry| {
+                            if (entry.offset_known) {
+                                const write_offset = entry.offset;
+                                entry.offset +|= written;
+                                if (self.crash_log != null) {
+                                    self.recordCrashWriteVectors(.{
+                                        .kind = .write,
+                                        .target_id = entry.id,
+                                        .offset = write_offset,
+                                        .length = written,
+                                    }, ws.header, ws.data, ws.splat, written);
+                                }
+                            } else if (self.crash_log) |log| {
+                                log.recordUnsupportedOp();
+                                self.recordCrashWriteVectors(.{
+                                    .kind = .write,
+                                    .target_id = entry.id,
+                                    .offset = 0,
+                                    .length = written,
+                                }, ws.header, ws.data, ws.splat, written);
+                            }
+                        } else if (self.crash_log) |log| {
+                            const id = self.resolveHandleId(ws.file.handle, false);
+                            log.recordUnsupportedOp();
+                            self.recordCrashWriteVectors(.{
                                 .kind = .write,
-                                .target_id = handleId(ws.file.handle),
+                                .target_id = id,
+                                .offset = 0,
                                 .length = written,
-                            }, payload);
-                        } else |_| {}
-                    }
+                            }, ws.header, ws.data, ws.splat, written);
+                        }
+                    } else |_| {}
                     return res;
                 },
-                .file_read_streaming,
+                .file_read_streaming => |rs| {
+                    const res = try inner.vtable.operate(inner.userdata, operation);
+                    if (res.file_read_streaming) |read_bytes| {
+                        if (self.findHandleEntry(rawHandleKey(rs.file.handle), false)) |entry| {
+                            if (entry.offset_known) {
+                                entry.offset +|= read_bytes;
+                            }
+                        }
+                    } else |_| {}
+                    return res;
+                },
                 .net_read,
                 .net_write,
                 .net_receive,
@@ -310,6 +432,7 @@ pub const SimIo = struct {
     fn batchAwaitAsync(userdata: ?*anyopaque, batch: *std.Io.Batch) std.Io.Cancelable!void {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         if (self.inner) |inner| {
+            self.inspectBatchBeforeAwait(batch);
             return inner.vtable.batchAwaitAsync(inner.userdata, batch);
         }
         return error.Canceled;
@@ -322,6 +445,7 @@ pub const SimIo = struct {
     ) std.Io.Batch.AwaitConcurrentError!void {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         if (self.inner) |inner| {
+            self.inspectBatchBeforeAwait(batch);
             return inner.vtable.batchAwaitConcurrent(inner.userdata, batch, timeout);
         }
         return error.ConcurrencyUnavailable;
@@ -372,9 +496,36 @@ pub const SimIo = struct {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         try self.checkPosixMode(permissions, self.policy.max_dir_mode);
         if (self.inner) |inner| {
-            return inner.vtable.dirCreateDirPathOpen(inner.userdata, dir, sub_path, permissions, open_options);
+            const opened = try inner.vtable.dirCreateDirPathOpen(inner.userdata, dir, sub_path, permissions, open_options);
+            _ = self.registerHandle(opened.handle, true, 0, true);
+            return opened;
         }
         return std.Io.failing.vtable.dirCreateDirPathOpen(std.Io.failing.userdata, dir, sub_path, permissions, open_options);
+    }
+
+    fn dirOpenDir(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        sub_path: []const u8,
+        open_options: std.Io.Dir.OpenOptions,
+    ) std.Io.Dir.OpenError!std.Io.Dir {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            const opened = try inner.vtable.dirOpenDir(inner.userdata, dir, sub_path, open_options);
+            _ = self.registerHandle(opened.handle, true, 0, true);
+            return opened;
+        }
+        return std.Io.failing.vtable.dirOpenDir(std.Io.failing.userdata, dir, sub_path, open_options);
+    }
+
+    fn dirClose(userdata: ?*anyopaque, dirs: []const std.Io.Dir) void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            inner.vtable.dirClose(inner.userdata, dirs);
+        }
+        for (dirs) |d| {
+            self.retireHandle(d.handle, true);
+        }
     }
 
     fn dirStat(userdata: ?*anyopaque, dir: std.Io.Dir) std.Io.Dir.StatError!std.Io.Dir.Stat {
@@ -428,11 +579,12 @@ pub const SimIo = struct {
         try self.checkPosixMode(flags.permissions, self.policy.max_file_mode);
         if (self.inner) |inner| {
             const file = try inner.vtable.dirCreateFile(inner.userdata, dir, sub_path, flags);
+            const file_id = self.registerHandle(file.handle, false, 0, true);
             if (self.crash_log != null) {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .create,
-                    .target_id = handleId(file.handle),
-                    .secondary_target_id = handleId(dir.handle),
+                    .target_id = file_id,
+                    .secondary_target_id = self.resolveHandleId(dir.handle, true),
                 };
                 op.setPath(sub_path);
                 self.recordCrashOp(op, &.{});
@@ -440,6 +592,21 @@ pub const SimIo = struct {
             return file;
         }
         return std.Io.failing.vtable.dirCreateFile(std.Io.failing.userdata, dir, sub_path, flags);
+    }
+
+    fn dirOpenFile(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        sub_path: []const u8,
+        flags: std.Io.Dir.OpenFileOptions,
+    ) std.Io.File.OpenError!std.Io.File {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            const file = try inner.vtable.dirOpenFile(inner.userdata, dir, sub_path, flags);
+            _ = self.registerHandle(file.handle, false, 0, true);
+            return file;
+        }
+        return std.Io.failing.vtable.dirOpenFile(std.Io.failing.userdata, dir, sub_path, flags);
     }
 
     fn dirCreateFileAtomic(
@@ -466,13 +633,16 @@ pub const SimIo = struct {
                     else => return err,
                 };
             } else try inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, options);
-            if (self.crash_log != null) {
+            const file_id = self.registerHandle(atomic.file.handle, false, 0, true);
+            const atomic_dir_id = self.resolveHandleId(atomic.dir.handle, true);
+            if (self.crash_log != null and atomic.file_exists) {
+                const tmp_sub_path = std.fmt.hex(atomic.file_basename_hex);
                 var op: crash_oracle.CrashOp = .{
                     .kind = .create,
-                    .target_id = handleId(atomic.file.handle),
-                    .secondary_target_id = handleId(dir.handle),
+                    .target_id = file_id,
+                    .secondary_target_id = atomic_dir_id,
                 };
-                op.setPath(sub_path);
+                op.setPath(&tmp_sub_path);
                 self.recordCrashOp(op, &.{});
             }
             return atomic;
@@ -494,7 +664,7 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .unlink,
-                    .target_id = handleId(dir.handle),
+                    .target_id = self.resolveHandleId(dir.handle, true),
                 };
                 op.setPath(sub_path);
                 self.recordCrashOp(op, &.{});
@@ -515,7 +685,7 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .unlink,
-                    .target_id = handleId(dir.handle),
+                    .target_id = self.resolveHandleId(dir.handle, true),
                 };
                 op.setPath(sub_path);
                 self.recordCrashOp(op, &.{});
@@ -538,8 +708,8 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .rename,
-                    .target_id = handleId(old_dir.handle),
-                    .secondary_target_id = handleId(new_dir.handle),
+                    .target_id = self.resolveHandleId(old_dir.handle, true),
+                    .secondary_target_id = self.resolveHandleId(new_dir.handle, true),
                 };
                 op.setPath(old_sub_path);
                 op.setSecondaryPath(new_sub_path);
@@ -563,8 +733,8 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .rename,
-                    .target_id = handleId(old_dir.handle),
-                    .secondary_target_id = handleId(new_dir.handle),
+                    .target_id = self.resolveHandleId(old_dir.handle, true),
+                    .secondary_target_id = self.resolveHandleId(new_dir.handle, true),
                 };
                 op.setPath(old_sub_path);
                 op.setSecondaryPath(new_sub_path);
@@ -622,6 +792,52 @@ pub const SimIo = struct {
         return std.Io.failing.vtable.fileStat(std.Io.failing.userdata, file);
     }
 
+    fn fileClose(userdata: ?*anyopaque, files: []const std.Io.File) void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            inner.vtable.fileClose(inner.userdata, files);
+        }
+        for (files) |f| {
+            self.retireHandle(f.handle, false);
+        }
+    }
+
+    fn fileSeekTo(userdata: ?*anyopaque, file: std.Io.File, absolute_offset: u64) std.Io.File.SeekError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.fileSeekTo(inner.userdata, file, absolute_offset);
+            if (self.findHandleEntry(rawHandleKey(file.handle), false)) |entry| {
+                entry.offset = absolute_offset;
+                entry.offset_known = true;
+            }
+            return;
+        }
+        return std.Io.failing.vtable.fileSeekTo(std.Io.failing.userdata, file, absolute_offset);
+    }
+
+    fn fileSeekBy(userdata: ?*anyopaque, file: std.Io.File, relative_offset: i64) std.Io.File.SeekError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.fileSeekBy(inner.userdata, file, relative_offset);
+            if (self.findHandleEntry(rawHandleKey(file.handle), false)) |entry| {
+                if (entry.offset_known) {
+                    if (relative_offset >= 0) {
+                        entry.offset +|= @intCast(relative_offset);
+                    } else {
+                        const back: u64 = @intCast(-@as(i128, relative_offset));
+                        if (back <= entry.offset) {
+                            entry.offset -= back;
+                        } else {
+                            entry.offset_known = false;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        return std.Io.failing.vtable.fileSeekBy(std.Io.failing.userdata, file, relative_offset);
+    }
+
     fn fileWritePositional(
         userdata: ?*anyopaque,
         file: std.Io.File,
@@ -634,14 +850,12 @@ pub const SimIo = struct {
         if (self.inner) |inner| {
             const written = try inner.vtable.fileWritePositional(inner.userdata, file, header, data, splat, offset);
             if (self.crash_log != null) {
-                var scratch: [4096]u8 = undefined;
-                const payload = flattenWritePayload(&scratch, header, data, splat, written);
-                self.recordCrashOp(.{
+                self.recordCrashWriteVectors(.{
                     .kind = .write,
-                    .target_id = handleId(file.handle),
+                    .target_id = self.resolveHandleId(file.handle, false),
                     .offset = offset,
                     .length = written,
-                }, payload);
+                }, header, data, splat, written);
             }
             return written;
         }
@@ -658,11 +872,23 @@ pub const SimIo = struct {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         if (self.inner) |inner| {
             const written = try inner.vtable.fileWriteFileStreaming(inner.userdata, file, header, reader, limit);
-            if (self.crash_log != null) {
+            var write_offset: u64 = 0;
+            if (self.findHandleEntry(rawHandleKey(file.handle), false)) |entry| {
+                if (entry.offset_known) {
+                    write_offset = entry.offset;
+                    entry.offset +|= written;
+                }
+            }
+            if (self.crash_log) |log| {
+                if (written > 0) {
+                    log.recordUnsupportedOp();
+                }
                 self.recordCrashOp(.{
                     .kind = .write,
-                    .target_id = handleId(file.handle),
+                    .target_id = self.resolveHandleId(file.handle, false),
+                    .offset = write_offset,
                     .length = written,
+                    .payload_truncated = written > 0,
                 }, &.{});
             }
             return written;
@@ -681,12 +907,16 @@ pub const SimIo = struct {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         if (self.inner) |inner| {
             const written = try inner.vtable.fileWriteFilePositional(inner.userdata, file, header, reader, limit, offset);
-            if (self.crash_log != null) {
+            if (self.crash_log) |log| {
+                if (written > 0) {
+                    log.recordUnsupportedOp();
+                }
                 self.recordCrashOp(.{
                     .kind = .write,
-                    .target_id = handleId(file.handle),
+                    .target_id = self.resolveHandleId(file.handle, false),
                     .offset = offset,
                     .length = written,
+                    .payload_truncated = written > 0,
                 }, &.{});
             }
             return written;
@@ -701,7 +931,7 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 self.recordCrashOp(.{
                     .kind = .fsync,
-                    .target_id = handleId(file.handle),
+                    .target_id = self.resolveHandleId(file.handle, false),
                 }, &.{});
             }
             return;
@@ -716,13 +946,52 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 self.recordCrashOp(.{
                     .kind = .truncate,
-                    .target_id = handleId(file.handle),
+                    .target_id = self.resolveHandleId(file.handle, false),
                     .length = new_len,
                 }, &.{});
             }
             return;
         }
         return std.Io.failing.vtable.fileSetLength(std.Io.failing.userdata, file, new_len);
+    }
+
+    fn fileHardLink(
+        userdata: ?*anyopaque,
+        file: std.Io.File,
+        dir: std.Io.Dir,
+        sub_path: []const u8,
+        options: std.Io.File.HardLinkOptions,
+    ) std.Io.File.HardLinkError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.fileHardLink(inner.userdata, file, dir, sub_path, options);
+            if (self.crash_log != null) {
+                var op: crash_oracle.CrashOp = .{
+                    .kind = .create,
+                    .target_id = self.resolveHandleId(file.handle, false),
+                    .secondary_target_id = self.resolveHandleId(dir.handle, true),
+                };
+                op.setPath(sub_path);
+                self.recordCrashOp(op, &.{});
+            }
+            return;
+        }
+        return std.Io.failing.vtable.fileHardLink(std.Io.failing.userdata, file, dir, sub_path, options);
+    }
+
+    fn fileMemoryMapWrite(
+        userdata: ?*anyopaque,
+        mm: *std.Io.File.MemoryMap,
+    ) std.Io.File.WritePositionalError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.fileMemoryMapWrite(inner.userdata, mm);
+            if (self.crash_log) |log| {
+                log.recordUnsupportedOp();
+            }
+            return;
+        }
+        return std.Io.failing.vtable.fileMemoryMapWrite(std.Io.failing.userdata, mm);
     }
 
     fn fileSetPermissions(
@@ -1149,4 +1418,190 @@ test "SimIo records durability operations into CrashLog and verifies them via Cr
     const oracle_res = crash_oracle.CrashOracle.run(&log, .{}, {}, checkFn);
     try std.testing.expectEqual(crash_oracle.CrashOracleStatus.passed, oracle_res.status);
     try std.testing.expect(oracle_res.states_checked >= 10);
+}
+
+test "SimIo assigns deterministic monotonic handle IDs without aliasing on close and reopen" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var clock = VirtualClock.init(1_000, 0);
+    var ops_buf: [16]crash_oracle.CrashOp = undefined;
+    var payload_buf: [128]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+
+    var f1 = try tmp.dir.createFile(io, "first.bin", .{});
+    try f1.writeStreamingAll(io, "AAA");
+    f1.close(io);
+
+    var f2 = try tmp.dir.createFile(io, "second.bin", .{});
+    try f2.writeStreamingAll(io, "BBB");
+    f2.close(io);
+
+    const ops = log.items();
+    try std.testing.expectEqual(@as(usize, 4), ops.len);
+    try std.testing.expectEqual(@as(u64, 1), ops[0].target_id);
+    try std.testing.expectEqual(@as(u64, 1), ops[1].target_id);
+    try std.testing.expect(ops[2].target_id != ops[0].target_id);
+    try std.testing.expectEqual(ops[2].target_id, ops[3].target_id);
+    try std.testing.expect(ops[2].target_id > ops[0].target_id);
+}
+
+test "SimIo tracks streaming write offsets across sequential writes and seeks" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var clock = VirtualClock.init(1_000, 0);
+    var ops_buf: [16]crash_oracle.CrashOp = undefined;
+    var payload_buf: [128]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+
+    var f = try tmp.dir.createFile(io, "stream.bin", .{ .read = true });
+    defer f.close(io);
+
+    try f.writeStreamingAll(io, "ABCD");
+    try f.writeStreamingAll(io, "EFGH");
+    try io.vtable.fileSeekTo(io.userdata, f, 2);
+    try f.writeStreamingAll(io, "ZZ");
+    try io.vtable.fileSeekBy(io.userdata, f, 4);
+    try f.writeStreamingAll(io, "99");
+
+    const ops = log.items();
+    try std.testing.expectEqual(@as(usize, 5), ops.len);
+    try std.testing.expectEqual(@as(u64, 0), ops[1].offset);
+    try std.testing.expectEqualStrings("ABCD", log.payloadOf(ops[1]));
+    try std.testing.expectEqual(@as(u64, 4), ops[2].offset);
+    try std.testing.expectEqualStrings("EFGH", log.payloadOf(ops[2]));
+    try std.testing.expectEqual(@as(u64, 2), ops[3].offset);
+    try std.testing.expectEqualStrings("ZZ", log.payloadOf(ops[3]));
+    try std.testing.expectEqual(@as(u64, 8), ops[4].offset);
+    try std.testing.expectEqualStrings("99", log.payloadOf(ops[4]));
+    try std.testing.expect(log.isComplete());
+}
+
+test "SimIo captures writes larger than 4096 bytes without silent truncation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var clock = VirtualClock.init(1_000, 0);
+    var ops_buf: [8]crash_oracle.CrashOp = undefined;
+    var payload_buf: [8192]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+
+    var big_data: [5000]u8 = undefined;
+    for (&big_data, 0..) |*b, i| {
+        b.* = @intCast(i % 251);
+    }
+
+    var f = try tmp.dir.createFile(io, "large.bin", .{});
+    defer f.close(io);
+    try f.writeStreamingAll(io, &big_data);
+
+    try std.testing.expect(log.isComplete());
+    var total_captured: usize = 0;
+    for (log.items()) |op| {
+        if (op.kind == .write) {
+            const p = log.payloadOf(op);
+            try std.testing.expectEqual(@as(usize, @intCast(op.length)), p.len);
+            try std.testing.expectEqualSlices(u8, big_data[total_captured .. total_captured + p.len], p);
+            total_captured += p.len;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5000), total_captured);
+}
+
+test "SimIo dirCreateFileAtomic logs temporary hex path before replace and unlinks temp on abort" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var clock = VirtualClock.init(1_000, 0);
+    var ops_buf: [16]crash_oracle.CrashOp = undefined;
+    var payload_buf: [256]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+
+    var aborted = try tmp.dir.createFileAtomic(io, "never_live.bin", .{ .replace = true });
+    try aborted.file.writeStreamingAll(io, "TEMP");
+    aborted.deinit(io);
+
+    const abort_ops = log.items();
+    try std.testing.expectEqual(@as(usize, 3), abort_ops.len);
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.create, abort_ops[0].kind);
+    try std.testing.expect(!std.mem.eql(u8, abort_ops[0].path(), "never_live.bin"));
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.unlink, abort_ops[2].kind);
+    try std.testing.expectEqualStrings(abort_ops[0].path(), abort_ops[2].path());
+
+    log.reset();
+
+    var committed = try tmp.dir.createFileAtomic(io, "live.bin", .{ .replace = true });
+    defer committed.deinit(io);
+    try committed.file.writeStreamingAll(io, "GOOD");
+    try committed.file.sync(io);
+    try committed.replace(io);
+
+    const commit_ops = log.items();
+    try std.testing.expectEqual(@as(usize, 4), commit_ops.len);
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.create, commit_ops[0].kind);
+    try std.testing.expect(!std.mem.eql(u8, commit_ops[0].path(), "live.bin"));
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.rename, commit_ops[3].kind);
+    try std.testing.expectEqualStrings(commit_ops[0].path(), commit_ops[3].path());
+    try std.testing.expectEqualStrings("live.bin", commit_ops[3].secondaryPath());
+    try std.testing.expectEqual(commit_ops[0].secondary_target_id, commit_ops[3].target_id);
+}
+
+test "SimIo marks batched file writes unsupported so CrashOracle fails closed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var clock = VirtualClock.init(1_000, 0);
+    var ops_buf: [16]crash_oracle.CrashOp = undefined;
+    var payload_buf: [128]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+
+    var f = try tmp.dir.createFile(io, "batched.bin", .{});
+    defer f.close(io);
+
+    var storage: [1]std.Io.Operation.Storage = undefined;
+    var batch = std.Io.Batch.init(&storage);
+    const chunks = [_][]const u8{"BATCH"};
+    _ = batch.add(.{
+        .file_write_streaming = .{
+            .file = f,
+            .header = &.{},
+            .data = &chunks,
+            .splat = 1,
+        },
+    });
+    try batch.awaitAsync(io);
+    _ = batch.next();
+
+    try std.testing.expect(!log.isComplete());
+    try std.testing.expect(log.unsupported_ops >= 1);
+
+    const alwaysOk = struct {
+        fn check(_: void, _: *const crash_oracle.CrashState) crash_oracle.RecoveryOutcome {
+            return .ok;
+        }
+    }.check;
+    const res = crash_oracle.CrashOracle.run(&log, .{}, {}, alwaysOk);
+    try std.testing.expectEqual(crash_oracle.CrashOracleStatus.failed, res.status);
+    try std.testing.expectEqualStrings("crash_log_unsupported_op", res.failure.?.error_code.?);
 }

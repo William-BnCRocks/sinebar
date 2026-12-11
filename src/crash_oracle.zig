@@ -80,6 +80,8 @@ pub const CrashLog = struct {
     current_epoch: u32 = 0,
     dropped_ops: u64 = 0,
     payload_bytes_truncated: u64 = 0,
+    paths_truncated: u64 = 0,
+    unsupported_ops: u64 = 0,
 
     pub const RecordError = error{LogFull};
 
@@ -108,8 +110,8 @@ pub const CrashLog = struct {
 
     pub fn deinit(self: *CrashLog, allocator: std.mem.Allocator) void {
         if (self.owns_buffers) {
-            allocator.free(self.ops_buf);
             allocator.free(self.payload_buf);
+            allocator.free(self.ops_buf);
         }
         self.* = .{
             .ops_buf = &.{},
@@ -124,6 +126,26 @@ pub const CrashLog = struct {
         self.current_epoch = 0;
         self.dropped_ops = 0;
         self.payload_bytes_truncated = 0;
+        self.paths_truncated = 0;
+        self.unsupported_ops = 0;
+    }
+
+    pub fn recordUnsupportedOp(self: *CrashLog) void {
+        self.unsupported_ops +|= 1;
+    }
+
+    pub fn isComplete(self: *const CrashLog) bool {
+        if (self.dropped_ops > 0 or
+            self.payload_bytes_truncated > 0 or
+            self.paths_truncated > 0 or
+            self.unsupported_ops > 0)
+        {
+            return false;
+        }
+        for (self.items()) |op| {
+            if (op.payload_truncated or op.path_truncated) return false;
+        }
+        return true;
     }
 
     pub fn len(self: *const CrashLog) usize {
@@ -159,8 +181,11 @@ pub const CrashLog = struct {
 
         const avail = self.payload_buf.len - self.payload_len;
         const max_u32_payload = std.math.maxInt(u32);
-        const can_store = @min(@min(payload.len, avail), max_u32_payload);
-        if (can_store > 0 and self.payload_len <= max_u32_payload) {
+        const can_store = if (self.payload_len <= max_u32_payload)
+            @min(@min(payload.len, avail), max_u32_payload)
+        else
+            0;
+        if (can_store > 0) {
             op.payload_offset = @intCast(self.payload_len);
             op.payload_len = @intCast(can_store);
             @memcpy(self.payload_buf[self.payload_len .. self.payload_len + can_store], payload[0..can_store]);
@@ -169,9 +194,17 @@ pub const CrashLog = struct {
             op.payload_offset = 0;
             op.payload_len = 0;
         }
-        if (payload.len > can_store) {
+        if (op.path_truncated) {
+            self.paths_truncated +|= 1;
+        }
+        const expected_payload_len: u64 = if (op.kind == .write)
+            @max(op.length, @as(u64, payload.len))
+        else
+            @as(u64, payload.len);
+        if (expected_payload_len > can_store or op.payload_truncated) {
             op.payload_truncated = true;
-            self.payload_bytes_truncated +|= @intCast(payload.len - can_store);
+            const lost = expected_payload_len - @min(expected_payload_len, @as(u64, can_store));
+            self.payload_bytes_truncated +|= if (lost > 0) lost else 1;
         }
 
         self.ops_buf[self.ops_len] = op;
@@ -184,6 +217,94 @@ pub const CrashLog = struct {
 
     pub fn recordOpBestEffort(self: *CrashLog, op_in: CrashOp, payload: []const u8) void {
         self.recordOp(op_in, payload) catch {};
+    }
+
+    pub fn recordWriteVectors(
+        self: *CrashLog,
+        op_in: CrashOp,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+        written: usize,
+    ) RecordError!void {
+        if (self.ops_len >= self.ops_buf.len) {
+            self.dropped_ops +|= 1;
+            return error.LogFull;
+        }
+        var op = op_in;
+        op.seq = self.next_seq;
+        op.epoch = self.current_epoch;
+        op.length = written;
+        self.next_seq +|= 1;
+
+        if (op.path_truncated) {
+            self.paths_truncated +|= 1;
+        }
+
+        const avail = self.payload_buf.len - self.payload_len;
+        const max_u32_payload = std.math.maxInt(u32);
+        const can_store = if (self.payload_len <= max_u32_payload)
+            @min(@min(written, avail), max_u32_payload)
+        else
+            0;
+
+        var pos: usize = 0;
+        if (can_store > 0) {
+            const dst = self.payload_buf[self.payload_len .. self.payload_len + can_store];
+            if (header.len > 0 and pos < can_store) {
+                const n = @min(header.len, can_store - pos);
+                @memcpy(dst[pos .. pos + n], header[0..n]);
+                pos += n;
+            }
+            if (data.len > 0) {
+                const prefix_count = data.len - 1;
+                for (data[0..prefix_count]) |chunk| {
+                    if (pos >= can_store) break;
+                    const n = @min(chunk.len, can_store - pos);
+                    if (n > 0) {
+                        @memcpy(dst[pos .. pos + n], chunk[0..n]);
+                        pos += n;
+                    }
+                }
+                const last = data[data.len - 1];
+                var rep: usize = 0;
+                while (rep < splat and pos < can_store and last.len > 0) : (rep += 1) {
+                    const n = @min(last.len, can_store - pos);
+                    @memcpy(dst[pos .. pos + n], last[0..n]);
+                    pos += n;
+                }
+            }
+            op.payload_offset = @intCast(self.payload_len);
+            op.payload_len = @intCast(pos);
+            self.payload_len += pos;
+        } else {
+            op.payload_offset = 0;
+            op.payload_len = 0;
+        }
+
+        if (written > pos or op.payload_truncated) {
+            op.payload_truncated = true;
+            const lost: u64 = @intCast(written - @min(written, pos));
+            self.payload_bytes_truncated +|= if (lost > 0) lost else 1;
+        }
+
+        self.ops_buf[self.ops_len] = op;
+        self.ops_len += 1;
+
+        if (op.kind.isBarrier()) {
+            self.current_epoch +|= 1;
+        }
+    }
+
+    pub fn recordWriteVectorsBestEffort(
+        self: *CrashLog,
+        op_in: CrashOp,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+        written: usize,
+    ) void {
+        self.recordWriteVectors(op_in, header, data, splat, written) catch {};
     }
 
     pub fn recordWrite(
@@ -273,6 +394,21 @@ pub const CrashLog = struct {
         return self.recordOp(op, &.{});
     }
 
+    pub fn recordCreateInDir(
+        self: *CrashLog,
+        target_id: u64,
+        dir_id: u64,
+        path: []const u8,
+    ) RecordError!void {
+        var op: CrashOp = .{
+            .kind = .create,
+            .target_id = target_id,
+            .secondary_target_id = dir_id,
+        };
+        op.setPath(path);
+        return self.recordOp(op, &.{});
+    }
+
     pub fn recordFsync(
         self: *CrashLog,
         target_id: u64,
@@ -334,10 +470,57 @@ pub const RecoveryOutcome = union(enum) {
     recovery_error: []const u8,
 };
 
+fn isOpDurableAt(ops: []const CrashOp, idx: usize, up_to: usize) bool {
+    if (idx >= up_to) return false;
+    const op = ops[idx];
+    switch (op.kind) {
+        .fsync, .dir_fsync => return true,
+        .write, .truncate, .metadata => {
+            for (ops[idx + 1 .. up_to]) |later| {
+                if (later.kind == .fsync and later.target_id == op.target_id) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        .create => {
+            const dir_id = if (op.secondary_target_id != 0) op.secondary_target_id else op.target_id;
+            for (ops[idx + 1 .. up_to]) |later| {
+                if (later.kind == .dir_fsync and later.target_id == dir_id) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        .unlink => {
+            for (ops[idx + 1 .. up_to]) |later| {
+                if (later.kind == .dir_fsync and later.target_id == op.target_id) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        .rename => {
+            var old_synced = false;
+            var new_synced = (op.secondary_target_id == 0 or op.secondary_target_id == op.target_id);
+            for (ops[idx + 1 .. up_to]) |later| {
+                if (later.kind == .dir_fsync) {
+                    if (later.target_id == op.target_id) old_synced = true;
+                    if (later.target_id == op.secondary_target_id) new_synced = true;
+                    if (old_synced and new_synced) return true;
+                }
+            }
+            return false;
+        },
+    }
+}
+
 pub const CrashState = struct {
     log: *const CrashLog,
     epoch_index: u32,
     durable_prefix_len: usize,
+    durable_count: usize,
+    epoch_end: usize,
     pending_start: usize,
     pending_len: usize,
     applied_op_mask: u64,
@@ -346,12 +529,16 @@ pub const CrashState = struct {
     applied_ops_slice: []const usize,
     is_reorder: bool,
 
+    pub fn isOpDurable(self: *const CrashState, op_idx: usize) bool {
+        return isOpDurableAt(self.log.items(), op_idx, self.durable_prefix_len);
+    }
+
     pub fn durableOps(self: *const CrashState) []const CrashOp {
         return self.log.items()[0..self.durable_prefix_len];
     }
 
     pub fn pendingOps(self: *const CrashState) []const CrashOp {
-        return self.log.items()[self.pending_start .. self.pending_start + self.pending_len];
+        return self.log.items()[self.pending_start..self.epoch_end];
     }
 
     pub fn appliedOps(self: *const CrashState) []const usize {
@@ -369,28 +556,25 @@ pub const CrashState = struct {
 
     pub const VisibleOpIterator = struct {
         state: *const CrashState,
-        durable_idx: usize = 0,
-        pending_cursor: usize = 0,
+        cursor: usize = 0,
+        pending_seen: usize = 0,
 
         pub fn next(self: *VisibleOpIterator) ?CrashOp {
             const all_ops = self.state.log.items();
-            if (self.durable_idx < self.state.durable_prefix_len) {
-                const op = all_ops[self.durable_idx];
-                self.durable_idx += 1;
-                return op;
-            }
-            if (self.state.prefix_count) |k| {
-                if (self.pending_cursor < k) {
-                    const op = all_ops[self.state.pending_start + self.pending_cursor];
-                    self.pending_cursor += 1;
+            while (self.cursor < self.state.epoch_end) {
+                const idx = self.cursor;
+                self.cursor += 1;
+                const op = all_ops[idx];
+                if (idx < self.state.durable_prefix_len and isOpDurableAt(all_ops, idx, self.state.durable_prefix_len)) {
                     return op;
                 }
-                return null;
-            }
-            if (self.pending_cursor < self.state.applied_ops_slice.len) {
-                const idx = self.state.applied_ops_slice[self.pending_cursor];
-                self.pending_cursor += 1;
-                return all_ops[idx];
+                if (!op.kind.isBarrier()) {
+                    const rank = self.pending_seen;
+                    self.pending_seen += 1;
+                    if (self.state.isPendingOpApplied(rank)) {
+                        return op;
+                    }
+                }
             }
             return null;
         }
@@ -405,6 +589,7 @@ pub const CrashFailure = struct {
     epoch_index: u32 = 0,
     durable_prefix_len: usize = 0,
     applied_op_mask: u64 = 0,
+    applied_count: usize = 0,
     applied_ops_len: usize = 0,
     applied_ops: [max_tracked_applied_ops]usize = @splat(0),
     is_reorder: bool = false,
@@ -438,9 +623,10 @@ pub const CrashOracleResult = struct {
         }
         try writer.writeAll(")");
         if (self.failure) |f| {
-            try writer.print(" at epoch={d} durable_prefix={d} mask=0x{x}", .{
+            try writer.print(" at epoch={d} durable_prefix={d} applied={d} mask=0x{x}", .{
                 f.epoch_index,
                 f.durable_prefix_len,
+                f.applied_count,
                 f.applied_op_mask,
             });
             if (f.is_reorder) {
@@ -471,11 +657,12 @@ pub const CrashOracleResult = struct {
         );
         if (self.failure) |f| {
             try writer.print(
-                "{{\"epoch_index\":{d},\"durable_prefix_len\":{d},\"applied_op_mask\":{d},\"applied_ops\":[",
+                "{{\"epoch_index\":{d},\"durable_prefix_len\":{d},\"applied_op_mask\":{d},\"applied_count\":{d},\"applied_ops\":[",
                 .{
                     f.epoch_index,
                     f.durable_prefix_len,
                     f.applied_op_mask,
+                    f.applied_count,
                 },
             );
             for (f.appliedOps(), 0..) |op_idx, i| {
@@ -556,6 +743,7 @@ fn buildFailure(state: *const CrashState, outcome: RecoveryOutcome) CrashFailure
         .epoch_index = state.epoch_index,
         .durable_prefix_len = state.durable_prefix_len,
         .applied_op_mask = state.applied_op_mask,
+        .applied_count = state.applied_count,
         .is_reorder = state.is_reorder,
     };
     const copy_len = @min(state.applied_ops_slice.len, max_tracked_applied_ops);
@@ -572,21 +760,35 @@ fn buildFailure(state: *const CrashState, outcome: RecoveryOutcome) CrashFailure
 }
 
 pub const CrashOracle = struct {
+    fn checkLogCompleteness(log: *const CrashLog) ?[]const u8 {
+        if (log.dropped_ops > 0) return "crash_log_overflow";
+        if (log.unsupported_ops > 0) return "crash_log_unsupported_op";
+        if (log.payload_bytes_truncated > 0) return "crash_log_payload_truncated";
+        if (log.paths_truncated > 0) return "crash_log_path_truncated";
+        for (log.items()) |op| {
+            if (op.payload_truncated) return "crash_log_payload_truncated";
+            if (op.path_truncated) return "crash_log_path_truncated";
+        }
+        return null;
+    }
+
     pub fn run(
         log: *const CrashLog,
         config: CrashOracleConfig,
         context: anytype,
         comptime checkFn: fn (@TypeOf(context), *const CrashState) RecoveryOutcome,
     ) CrashOracleResult {
-        if (config.fail_on_dropped_ops and log.dropped_ops > 0) {
-            return .{
-                .status = .failed,
-                .failure = .{
-                    .epoch_index = log.current_epoch,
-                    .durable_prefix_len = log.len(),
-                    .error_code = "crash_log_overflow",
-                },
-            };
+        if (config.fail_on_dropped_ops) {
+            if (checkLogCompleteness(log)) |err_code| {
+                return .{
+                    .status = .failed,
+                    .failure = .{
+                        .epoch_index = log.current_epoch,
+                        .durable_prefix_len = log.len(),
+                        .error_code = err_code,
+                    },
+                };
+            }
         }
 
         const ops = log.items();
@@ -594,6 +796,7 @@ pub const CrashOracle = struct {
             .status = .passed,
         };
         var applied_buf: [max_tracked_applied_ops]usize = undefined;
+        var pending_indices_buf: [max_tracked_applied_ops]usize = undefined;
 
         if (ops.len == 0) {
             if (result.states_checked >= config.max_states) {
@@ -604,6 +807,8 @@ pub const CrashOracle = struct {
                 .log = log,
                 .epoch_index = 0,
                 .durable_prefix_len = 0,
+                .durable_count = 0,
+                .epoch_end = 0,
                 .pending_start = 0,
                 .pending_len = 0,
                 .applied_op_mask = 0,
@@ -626,13 +831,26 @@ pub const CrashOracle = struct {
         var epoch_index: u32 = 0;
 
         while (true) {
-            const epoch_start = cursor;
+            const durable_frontier = cursor;
             while (cursor < ops.len and !ops[cursor].kind.isBarrier()) {
                 cursor += 1;
             }
-            const pending_len = cursor - epoch_start;
+            const epoch_end = cursor;
             const hit_barrier = cursor < ops.len;
             result.epochs_checked = epoch_index + 1;
+
+            var durable_count: usize = 0;
+            var pending_len: usize = 0;
+            for (0..epoch_end) |idx| {
+                if (idx < durable_frontier and isOpDurableAt(ops, idx, durable_frontier)) {
+                    durable_count += 1;
+                } else if (!ops[idx].kind.isBarrier()) {
+                    if (pending_len < max_tracked_applied_ops) {
+                        pending_indices_buf[pending_len] = idx;
+                    }
+                    pending_len += 1;
+                }
+            }
 
             for (0..pending_len + 1) |k| {
                 if (result.states_checked >= config.max_states) {
@@ -640,14 +858,16 @@ pub const CrashOracle = struct {
                     return result;
                 }
                 const tracked = @min(k, max_tracked_applied_ops);
-                for (0..tracked) |i| {
-                    applied_buf[i] = epoch_start + i;
+                if (tracked > 0) {
+                    @memcpy(applied_buf[0..tracked], pending_indices_buf[0..tracked]);
                 }
                 const state: CrashState = .{
                     .log = log,
                     .epoch_index = epoch_index,
-                    .durable_prefix_len = epoch_start,
-                    .pending_start = epoch_start,
+                    .durable_prefix_len = durable_frontier,
+                    .durable_count = durable_count,
+                    .epoch_end = epoch_end,
+                    .pending_start = durable_frontier,
                     .pending_len = pending_len,
                     .applied_op_mask = prefixMask(k),
                     .applied_count = k,
@@ -679,15 +899,17 @@ pub const CrashOracle = struct {
                     var count: usize = 0;
                     for (0..bit_limit) |bit| {
                         if (((mask >> @intCast(bit)) & 1) != 0) {
-                            applied_buf[count] = epoch_start + bit;
+                            applied_buf[count] = pending_indices_buf[bit];
                             count += 1;
                         }
                     }
                     const state: CrashState = .{
                         .log = log,
                         .epoch_index = epoch_index,
-                        .durable_prefix_len = epoch_start,
-                        .pending_start = epoch_start,
+                        .durable_prefix_len = durable_frontier,
+                        .durable_count = durable_count,
+                        .epoch_end = epoch_end,
+                        .pending_start = durable_frontier,
                         .pending_len = pending_len,
                         .applied_op_mask = mask,
                         .applied_count = count,
@@ -713,33 +935,6 @@ pub const CrashOracle = struct {
             if (hit_barrier) {
                 cursor += 1;
                 epoch_index +|= 1;
-                if (cursor == ops.len) {
-                    if (result.states_checked >= config.max_states) {
-                        result.status = .budget_exhausted;
-                        return result;
-                    }
-                    const post_barrier_state: CrashState = .{
-                        .log = log,
-                        .epoch_index = epoch_index,
-                        .durable_prefix_len = ops.len,
-                        .pending_start = ops.len,
-                        .pending_len = 0,
-                        .applied_op_mask = 0,
-                        .applied_count = 0,
-                        .prefix_count = 0,
-                        .applied_ops_slice = applied_buf[0..0],
-                        .is_reorder = false,
-                    };
-                    result.states_checked += 1;
-                    result.epochs_checked = epoch_index + 1;
-                    const outcome = checkFn(context, &post_barrier_state);
-                    if (outcome != .ok) {
-                        result.status = .failed;
-                        result.failure = buildFailure(&post_barrier_state, outcome);
-                        return result;
-                    }
-                    break;
-                }
             } else {
                 break;
             }
@@ -883,7 +1078,7 @@ test "CrashOracle passes clean atomic temp-write + fsync + rename + dir_fsync pr
     var record = [_]u8{ 'S', 'I', 'N', 'E', 'B', 'A', 'R', 0 };
     record[7] = TestDiskModel.checksum(record[0..7]);
 
-    try log.recordCreate(@backingInt(TestFileSlot.data_tmp), "state.tmp");
+    try log.recordCreateInDir(@backingInt(TestFileSlot.data_tmp), @backingInt(TestFileSlot.dir_root), "state.tmp");
     try log.recordWrite(@backingInt(TestFileSlot.data_tmp), "state.tmp", 0, &record);
     try log.recordFsync(@backingInt(TestFileSlot.data_tmp), "state.tmp");
     try log.recordRename(@backingInt(TestFileSlot.dir_root), "state.tmp", @backingInt(TestFileSlot.dir_root), "state.bin");
@@ -897,7 +1092,7 @@ test "CrashOracle passes clean atomic temp-write + fsync + rename + dir_fsync pr
     try std.testing.expectEqual(@as(?CrashFailure, null), res.failure);
     try std.testing.expectEqual(@as(u32, 4), res.epochs_checked);
     try std.testing.expect(res.states_checked >= 8);
-    try std.testing.expectEqual(@as(usize, 1), res.reorder_states_checked);
+    try std.testing.expectEqual(@as(usize, 2), res.reorder_states_checked);
 
     var summary_buf: [256]u8 = undefined;
     var summary_writer = std.Io.Writer.fixed(&summary_buf);
@@ -1075,4 +1270,158 @@ test "CrashOracle SBPP adapter encodes crash steps and translates StepResultPayl
     try std.testing.expectEqual(CrashOracleStatus.failed, fail_res.status);
     try std.testing.expect(fail_res.failure.?.is_reorder);
     try std.testing.expectEqualStrings("sbpp_invariant_fail", fail_res.failure.?.failed_invariant_id.?);
+}
+
+test "CrashOracle does not treat single-file fsync as a global barrier across files" {
+    var ops_storage: [8]CrashOp = undefined;
+    var payload_storage: [64]u8 = undefined;
+    var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+
+    try log.recordWrite(1, "data.bin", 0, "DATA");
+    try log.recordWrite(2, "commit.bin", 0, "OK");
+    try log.recordFsync(2, "commit.bin");
+
+    const Checker = struct {
+        saw_commit_without_data_post_fsync: bool = false,
+
+        fn check(self: *@This(), state: *const CrashState) RecoveryOutcome {
+            var has_data = false;
+            var has_commit = false;
+            var it = state.visibleOpIterator();
+            while (it.next()) |op| {
+                if (op.kind == .write and op.target_id == 1) has_data = true;
+                if (op.kind == .write and op.target_id == 2) has_commit = true;
+            }
+            if (state.epoch_index == 1 and has_commit and !has_data) {
+                self.saw_commit_without_data_post_fsync = true;
+                return .{ .invariant_failed = "commit_durable_without_data" };
+            }
+            return .ok;
+        }
+    };
+
+    var checker: Checker = .{};
+    const res = CrashOracle.run(&log, .{ .enable_reorders = false }, &checker, Checker.check);
+    try std.testing.expectEqual(CrashOracleStatus.failed, res.status);
+    try std.testing.expect(checker.saw_commit_without_data_post_fsync);
+    try std.testing.expectEqualStrings("commit_durable_without_data", res.failure.?.failed_invariant_id.?);
+}
+
+test "CrashOracle does not let file fsync make parent directory create durable" {
+    var ops_storage: [8]CrashOp = undefined;
+    var payload_storage: [64]u8 = undefined;
+    var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+
+    try log.recordCreateInDir(10, 99, "entry.bin");
+    try log.recordWrite(10, "entry.bin", 0, "payload");
+    try log.recordFsync(10, "entry.bin");
+
+    const Checker = struct {
+        saw_missing_create_after_file_fsync: bool = false,
+
+        fn check(self: *@This(), state: *const CrashState) RecoveryOutcome {
+            var saw_create = false;
+            var saw_write = false;
+            var it = state.visibleOpIterator();
+            while (it.next()) |op| {
+                if (op.kind == .create and op.target_id == 10) saw_create = true;
+                if (op.kind == .write and op.target_id == 10) saw_write = true;
+            }
+            if (state.epoch_index == 1 and saw_write and !saw_create) {
+                self.saw_missing_create_after_file_fsync = true;
+            }
+            return .ok;
+        }
+    };
+
+    var checker: Checker = .{};
+    const res = CrashOracle.run(&log, .{ .enable_reorders = false }, &checker, Checker.check);
+    try std.testing.expectEqual(CrashOracleStatus.passed, res.status);
+    try std.testing.expect(checker.saw_missing_create_after_file_fsync);
+}
+
+test "CrashOracle fails closed on truncated payloads, truncated paths, and unsupported ops" {
+    const alwaysOk = struct {
+        fn check(_: void, _: *const CrashState) RecoveryOutcome {
+            return .ok;
+        }
+    }.check;
+
+    {
+        var ops_storage: [4]CrashOp = undefined;
+        var payload_storage: [4]u8 = undefined;
+        var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+        try log.recordWrite(1, "a.bin", 0, "01234567");
+        try std.testing.expect(!log.isComplete());
+        const res = CrashOracle.run(&log, .{}, {}, alwaysOk);
+        try std.testing.expectEqual(CrashOracleStatus.failed, res.status);
+        try std.testing.expectEqualStrings("crash_log_payload_truncated", res.failure.?.error_code.?);
+    }
+
+    {
+        var ops_storage: [4]CrashOp = undefined;
+        var payload_storage: [16]u8 = undefined;
+        var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+        const long_path: [max_inline_path_len + 8]u8 = @splat('a');
+        try log.recordCreate(1, &long_path);
+        try std.testing.expect(!log.isComplete());
+        const res = CrashOracle.run(&log, .{}, {}, alwaysOk);
+        try std.testing.expectEqual(CrashOracleStatus.failed, res.status);
+        try std.testing.expectEqualStrings("crash_log_path_truncated", res.failure.?.error_code.?);
+    }
+
+    {
+        var ops_storage: [4]CrashOp = undefined;
+        var payload_storage: [16]u8 = undefined;
+        var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+        log.recordUnsupportedOp();
+        try std.testing.expect(!log.isComplete());
+        const res = CrashOracle.run(&log, .{}, {}, alwaysOk);
+        try std.testing.expectEqual(CrashOracleStatus.failed, res.status);
+        try std.testing.expectEqualStrings("crash_log_unsupported_op", res.failure.?.error_code.?);
+    }
+}
+
+test "CrashFailure preserves exact applied_count for prefixes exceeding 64 ops" {
+    var ops_storage: [80]CrashOp = undefined;
+    var payload_storage: [256]u8 = undefined;
+    var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+
+    for (0..70) |i| {
+        try log.recordWrite(1, "big.log", @intCast(i), "x");
+    }
+
+    const Checker = struct {
+        fn check(_: void, state: *const CrashState) RecoveryOutcome {
+            if (state.applied_count == 68) {
+                return .{ .invariant_failed = "prefix_68_fail" };
+            }
+            return .ok;
+        }
+    };
+
+    const res = CrashOracle.run(&log, .{ .enable_reorders = false, .max_states = 128 }, {}, Checker.check);
+    try std.testing.expectEqual(CrashOracleStatus.failed, res.status);
+    const f = res.failure.?;
+    try std.testing.expectEqual(@as(usize, 68), f.applied_count);
+    try std.testing.expectEqual(@as(usize, max_tracked_applied_ops), f.appliedOps().len);
+
+    var summary_buf: [256]u8 = undefined;
+    var summary_writer = std.Io.Writer.fixed(&summary_buf);
+    try res.writeSummary(&summary_writer);
+    try std.testing.expect(std.mem.indexOf(u8, summary_writer.buffered(), "applied=68") != null);
+
+    var json_buf: [1024]u8 = undefined;
+    var json_writer = std.Io.Writer.fixed(&json_buf);
+    try res.writeJson(&json_writer);
+    try std.testing.expect(std.mem.indexOf(u8, json_writer.buffered(), "\"applied_count\":68") != null);
+}
+
+test "CrashLog.initCapacity and deinit free in LIFO order" {
+    var backing: [4096]u8 align(@alignOf(CrashOp)) = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    var log = try CrashLog.initCapacity(fba.allocator(), 4, 64);
+    try std.testing.expect(fba.end_index > 0);
+    log.deinit(fba.allocator());
+    try std.testing.expectEqual(@as(usize, 0), fba.end_index);
 }
