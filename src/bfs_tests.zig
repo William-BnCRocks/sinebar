@@ -2258,3 +2258,47 @@ test "cost sidecar widens before summing and ignores zero cycles" {
     try std.testing.expectEqual(BfsStatus.cost_exceeded, r.status);
     try std.testing.expectEqual(@as(?u128, 2 * std.math.maxInt(u64)), r.max_cost_reached);
 }
+
+test "cost sidecar ignores unrelated declarations and accepts by-value state" {
+    const Action = enum { advance };
+    const Fixture = struct {
+        const Snapshot = struct { n: u8 = 0 };
+        fn unrelated(_: u32) u64 {
+            return 42;
+        }
+        fn byValue(before: Snapshot, _: Action, after: Snapshot) u64 {
+            return 7 * (after.n - before.n);
+        }
+        fn model(comptime hook: anytype) type {
+            return struct {
+                pub const State = Snapshot;
+                pub const transitionCost = hook;
+                pub fn init() State {
+                    return .{};
+                }
+                pub fn isTerminal(s: *const State) bool {
+                    return s.n == 1;
+                }
+                pub fn actions(_: *const State, out: []Action) []const Action {
+                    out[0] = .advance;
+                    return out[0..1];
+                }
+                pub fn step(s: *State, _: Action) void {
+                    s.n += 1;
+                }
+            };
+        }
+    };
+    const alloc = std.testing.allocator;
+    inline for (.{ Fixture.unrelated, 42, Fixture.byValue }, .{ 1, 1, 7 }) |hook, expected| {
+        const Checker = BfsModelChecker(Fixture.model(hook), Action);
+        var plain = try Checker.check(alloc, .{});
+        defer plain.deinit(alloc);
+        try std.testing.expectEqual(BfsStatus.completed, plain.status);
+        try std.testing.expectEqual(@as(?u128, null), plain.max_cost_reached);
+        var weighted = try Checker.check(alloc, .{ .max_cost = 1 });
+        defer weighted.deinit(alloc);
+        try std.testing.expectEqual(@as(?u128, expected), weighted.max_cost_reached);
+        try std.testing.expectEqual(if (expected == 1) BfsStatus.completed else BfsStatus.cost_exceeded, weighted.status);
+    }
+}

@@ -666,6 +666,20 @@ fn isStepStateRejected(
     return func(before_arg, after_arg, action_arg);
 }
 
+fn edgeCost(comptime Model: type, before: *const Model.State, action: anytype, after: *const Model.State) u64 {
+    if (!@hasDecl(Model, "transitionCost")) return 1;
+    const State = Model.State;
+    const Hook = @TypeOf(Model.transitionCost);
+    inline for (.{ *const State, State }) |Before| {
+        inline for (.{ *const State, State }) |After| {
+            if (Hook == fn (Before, @TypeOf(action), After) u64) {
+                return Model.transitionCost(if (Before == State) before.* else before, action, if (After == State) after.* else after);
+            }
+        }
+    }
+    return 1;
+}
+
 fn applyModelStep(
     comptime Model: type,
     state_ptr: *Model.State,
@@ -1714,7 +1728,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         try cost_edges.append(allocator, .{
                             .from = curr_idx,
                             .to = target,
-                            .weight = if (@hasDecl(Model, "transitionCost")) Model.transitionCost(&curr_state, action, &next_state) else 1,
+                            .weight = edgeCost(Model, &curr_state, action, &next_state),
                         });
                     }
                     if (config.record_witness_corpus and

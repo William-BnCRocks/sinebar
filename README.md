@@ -92,7 +92,7 @@ Run it with `zig build audit -Denable-audit=true`.
 
 ## Checking cumulative cost
 
-Pass `.max_cost = limit` to `BfsModelChecker(Model, Action).check` to bound the sum of accepted transition costs. Each edge costs one by default. For weighted models, define `pub fn transitionCost(before: *const State, action: Action, after: *const State) u64`. Costs must be deterministic and invariant under any symmetry reduction. The sidecar records edges separately from visited keys. Disabled by default, it allocates no cost storage unless a limit is set.
+Pass `.max_cost = limit` to `BfsModelChecker(Model, Action).check` to bound the sum of accepted transition costs. Each edge costs one by default. For weighted models, define `pub fn transitionCost(before: *const State, action: Action, after: *const State) u64`. Either state parameter may also be passed by value. Declarations with other signatures are ignored and the unit cost applies. Costs must be deterministic and invariant under any symmetry reduction. The sidecar records edges separately from visited keys. Disabled by default, it allocates no cost storage unless a limit is set.
 
 An exact limit is allowed. A finite excess returns `.cost_exceeded` with a widened `max_cost_reached`. A reachable positive-cost cycle returns `.positive_cost_cycle` with a null peak, even if a finite prefix already exceeds the limit. Zero-cost cycles are harmless. The analysis covers the explored graph including accepted edges to the budget frontier. Depth controls discovery, not how often an edge can be traversed. A truncated search cannot certify the unexplored portion. Earlier safety and liveness failures take precedence. The relaxation pass uses O(V + E) storage and O(VE) worst-case time.
 
