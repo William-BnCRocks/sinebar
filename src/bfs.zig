@@ -12,11 +12,14 @@ pub const BfsStatus = enum {
     rejected_step,
     insufficient_coverage,
     unsatisfied_property,
+    cost_exceeded,
+    positive_cost_cycle,
 };
 
 pub fn BfsConfig(comptime State: type) type {
     return struct {
         initial_state: ?State = null,
+        max_cost: ?u64 = null,
         max_states: usize = 4096,
         max_depth: u32 = 32,
         min_depth_reached: u32 = 0,
@@ -174,6 +177,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
     const CorpusEntry = WitnessEntry(Action);
     return struct {
         status: BfsStatus,
+        max_cost_reached: ?u128 = null,
         explored_states: usize,
         explored_transitions: usize,
         max_depth_reached: u32,
@@ -252,6 +256,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
                     self.max_depth_reached,
                 },
             );
+            if (self.max_cost_reached) |cost| try writer.print(" max_cost_reached={d}", .{cost});
             if (self.properties_total > 0) {
                 try writer.print(" properties={d}/{d}", .{ self.properties_reached, self.properties_total });
             }
@@ -282,6 +287,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
         pub fn writeJson(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.writeAll("{\"status\":");
             try trace.writeJsonString(writer, @tagName(self.status));
+            if (self.max_cost_reached) |cost| try writer.print(",\"max_cost_reached\":{d}", .{cost});
             try writer.print(
                 ",\"explored_states\":{d},\"explored_transitions\":{d},\"transitions_rejected\":{d},\"invariants_checked\":{d},\"max_depth_reached\":{d},\"failed_invariant\":",
                 .{
@@ -783,6 +789,33 @@ fn checkPropertyCanonicalInvariance(
         {
             return decl_name;
         }
+    }
+    return null;
+}
+
+const CostEdge = struct {
+    from: u32,
+    to: ?u32,
+    weight: u64,
+};
+
+fn longestCost(allocator: std.mem.Allocator, count: usize, edges: []const CostEdge) !?u128 {
+    const costs = try allocator.alloc(u128, count);
+    defer allocator.free(costs);
+    @memset(costs, 0);
+    var peak: u128 = 0;
+    for (0..count) |_| {
+        var changed = false;
+        for (edges) |edge| {
+            const candidate = std.math.add(u128, costs[edge.from], edge.weight) catch return null;
+            peak = @max(peak, candidate);
+            const target = edge.to orelse continue;
+            if (candidate > costs[target]) {
+                costs[target] = candidate;
+                changed = true;
+            }
+        }
+        if (!changed) return peak;
     }
     return null;
 }
@@ -1364,6 +1397,9 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
             const stutter_enabled = (comptime hasProgressMetric(Model)) and (config.max_stutter_steps > 0);
 
+            var cost_edges: std.ArrayList(CostEdge) = .empty;
+            defer cost_edges.deinit(allocator);
+
             var visited: VisitedMap = .empty;
             defer visited.deinit(allocator);
 
@@ -1671,7 +1707,16 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         .is_terminal = next_is_terminal,
                     };
 
-                    const already_visited = visited.getIndexContext(next_key, .{}) != null;
+                    const existing = visited.getIndexContext(next_key, .{});
+                    const already_visited = existing != null;
+                    if (config.max_cost != null) {
+                        const target: ?u32 = if (existing) |idx| @intCast(idx) else if (curr_meta.depth < config.max_depth and visited.count() < config.max_states) @intCast(visited.count()) else null;
+                        try cost_edges.append(allocator, .{
+                            .from = curr_idx,
+                            .to = target,
+                            .weight = if (@hasDecl(Model, "transitionCost")) Model.transitionCost(&curr_state, action, &next_state) else 1,
+                        });
+                    }
                     if (config.record_witness_corpus and
                         curr_meta.depth < config.max_depth and
                         (already_visited or visited.count() < config.max_states))
@@ -1800,7 +1845,12 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             }
 
             const unreached = firstUnreachedProperty(witnesses);
-            const final_status: BfsStatus = if (had_unexplored_successor and max_depth_reached < config.min_depth_reached)
+            const peak = if (config.max_cost != null) try longestCost(allocator, visited.count(), cost_edges.items) else null;
+            const final_status: BfsStatus = if (config.max_cost != null and peak == null)
+                .positive_cost_cycle
+            else if (config.max_cost != null and peak.? > config.max_cost.?)
+                .cost_exceeded
+            else if (had_unexplored_successor and max_depth_reached < config.min_depth_reached)
                 .insufficient_coverage
             else if (unreached != null)
                 .unsatisfied_property
@@ -1818,6 +1868,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
             return .{
                 .status = final_status,
+                .max_cost_reached = peak,
                 .explored_states = visited.count(),
                 .explored_transitions = explored_transitions,
                 .max_depth_reached = max_depth_reached,

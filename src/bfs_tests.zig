@@ -2173,3 +2173,88 @@ test "bfs: unrelated Model.isRejected helper does not collide with witnessIsReje
     try std.testing.expect(saw_accept);
     try std.testing.expect(!saw_reject);
 }
+
+test "cost sidecar propagates later paths, excludes rejected transitions and detects cycles" {
+    const Action = enum { direct, detour, finish, idle, reject };
+    const Model = struct {
+        pub const State = struct { at: u8 = 0, cycle: u64 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn isTerminal(s: *const State) bool {
+            return s.at == 3;
+        }
+        pub fn actions(s: *const State, out: []Action) []const Action {
+            if (s.at == 0) {
+                out[0..3].* = .{ .direct, .detour, .reject };
+                return out[0..3];
+            }
+            if (s.at == 2) {
+                out[0] = .direct;
+                return out[0..1];
+            }
+            out[0..2].* = .{ .finish, .idle };
+            return out[0..2];
+        }
+        pub fn step(s: *State, a: Action) bool {
+            switch (a) {
+                .reject => return false,
+                .direct => s.at = 1,
+                .detour => s.at = 2,
+                .finish => s.at = 3,
+                .idle => {},
+            }
+            return true;
+        }
+        pub fn transitionCost(s: *const State, a: Action, _: *const State) u64 {
+            return switch (a) {
+                .reject => 100,
+                .idle => s.cycle,
+                .detour => 5,
+                else => 2,
+            };
+        }
+    };
+    const Checker = BfsModelChecker(Model, Action);
+    const alloc = std.testing.allocator;
+    for ([_]?u64{ null, 9, 8 }, [_]BfsStatus{ .completed, .completed, .cost_exceeded }) |limit, status| {
+        var r = try Checker.check(alloc, .{ .max_cost = limit });
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(status, r.status);
+        try std.testing.expectEqual(@as(usize, 4), r.explored_states);
+        try std.testing.expectEqual(@as(?u128, if (limit != null) 9 else null), r.max_cost_reached);
+    }
+    var cycle = try Checker.check(alloc, .{ .max_cost = std.math.maxInt(u64), .initial_state = .{ .cycle = 1 } });
+    defer cycle.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.positive_cost_cycle, cycle.status);
+    var frontier = try Checker.check(alloc, .{ .max_cost = 4, .max_depth = 0 });
+    defer frontier.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.cost_exceeded, frontier.status);
+}
+
+test "cost sidecar widens before summing and ignores zero cycles" {
+    const Action = enum { advance, idle };
+    const Model = struct {
+        pub const State = struct { n: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0..2].* = .{ .idle, .advance };
+            return out[0..2];
+        }
+        pub fn step(s: *State, a: Action) void {
+            if (a == .advance) s.n += 1;
+        }
+        pub fn isTerminal(s: *const State) bool {
+            return s.n == 2;
+        }
+        pub fn transitionCost(_: *const State, a: Action, _: *const State) u64 {
+            return if (a == .idle) 0 else std.math.maxInt(u64);
+        }
+    };
+    var r = try BfsModelChecker(Model, Action).check(std.testing.allocator, .{ .max_cost = std.math.maxInt(u64) });
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expectEqual(BfsStatus.cost_exceeded, r.status);
+    try std.testing.expectEqual(@as(?u128, 2 * std.math.maxInt(u64)), r.max_cost_reached);
+}

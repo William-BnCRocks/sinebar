@@ -90,6 +90,26 @@ Run it with `zig build audit -Denable-audit=true`.
 * **Static-lib C ABI & PIC linkability (`addCAbiAudit`):** Pass a static library (`*std.Build.Step.Compile`), its exported `.symbols`, and an optional `.header` to enforce `.pic = true` at configure time, verify every listed symbol is defined in the emitted static archive's symbol table, compile a strict C11 probe (`-std=c11 -Wall -Wextra -Werror`) against the original header (checking header self-containment and missing/misspelled declarations without checking parameter/return prototype compatibility against Zig exports), and link every archive member into a `.dynamic` shared library (with ELF undefined-symbol rejection) to catch missing `comptime` references and non-PIC relocations across host and cross targets.
 * **Zero-comments enforcement (`addNoCommentsAudit`):** Pass directories or `.zig` files in `.paths` to fail `audit` if any `.zig` file contains `//`, `///`, or `//!` comments (slashes inside string literals are ignored).
 
+## Checking cumulative cost
+
+Pass `.max_cost = limit` to `BfsModelChecker(Model, Action).check` to bound the sum of accepted transition costs. Each edge costs one by default. For weighted models, define `pub fn transitionCost(before: *const State, action: Action, after: *const State) u64`. Costs must be deterministic and invariant under any symmetry reduction. The sidecar records edges separately from visited keys. Disabled by default, it allocates no cost storage unless a limit is set.
+
+An exact limit is allowed. A finite excess returns `.cost_exceeded` with a widened `max_cost_reached`. A reachable positive-cost cycle returns `.positive_cost_cycle` with a null peak, even if a finite prefix already exceeds the limit. Zero-cost cycles are harmless. The analysis covers the explored graph including accepted edges to the budget frontier. Depth controls discovery, not how often an edge can be traversed. A truncated search cannot certify the unexplored portion. Earlier safety and liveness failures take precedence. The relaxation pass uses O(V + E) storage and O(VE) worst-case time.
+
+## Checking concurrent histories
+
+`LinearizabilityChecker(Spec)` takes a value-state sequential specification with `State`, `Input`, `Output`, and `pub fn step(state: *State, input: Input, output: Output) bool`. Apply the operation to the private state copy and return whether the observed output matches. Keep all mutable state in that value.
+
+Supply completed operations in nondecreasing call order. A response strictly before a call forces that order. Equal timestamps may overlap. Each connected group of overlapping intervals may contain up to 64 operations. The checker can backtrack across gaps if a later observation rules out an earlier ordering.
+
+```zig
+const Checker = sinebar.LinearizabilityChecker(Spec);
+var scratch: [history.len]Checker.Frame = undefined;
+const status = Checker.check(initial, &history, &scratch, 100_000);
+```
+
+For a fixed-size history array, the example supplies one frame per operation. On `.linearizable`, each frame's `chosen` field gives the original operation index in serial order. Only `.not_linearizable` disproves a valid history. Handle `.invalid_history`, `.partition_too_large`, `.insufficient_scratch`, and `.budget_exhausted` separately. The final argument bounds calls to `Spec.step` during potentially exponential search. The checker uses no heap or recursion.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
