@@ -141,6 +141,7 @@ pub const SbppDiffStatus = diff.DiffStatus;
 pub const ConformanceStatus = conformance.ConformanceStatus;
 pub const ConformanceConfig = conformance.ConformanceConfig;
 pub const ConformanceResult = conformance.ConformanceResult;
+pub const LinearizabilityChecker = conformance.LinearizabilityChecker;
 pub const TraceConformanceChecker = conformance.TraceConformanceChecker;
 pub const checkSteps = conformance.checkSteps;
 pub const checkSbtrBytes = conformance.checkSbtrBytes;

@@ -1054,3 +1054,162 @@ test "conformance: ConformanceResult writeSummary and writeJson produce valid JS
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("failed_step_index").?.integer);
     try std.testing.expectEqualStrings("inv_ok", parsed.value.object.get("failed_invariant").?.string);
 }
+
+pub fn LinearizabilityChecker(comptime Spec: type) type {
+    return struct {
+        pub const Operation = struct {
+            call: u64,
+            response: u64,
+            input: Spec.Input,
+            output: Spec.Output,
+        };
+
+        pub const Frame = struct {
+            start: usize,
+            end: usize,
+            predecessors: u64,
+            state: Spec.State,
+            done: u64,
+            remaining: u64,
+            chosen: usize,
+        };
+
+        pub const Status = enum {
+            linearizable,
+            not_linearizable,
+            invalid_history,
+            partition_too_large,
+            insufficient_scratch,
+            budget_exhausted,
+        };
+
+        fn bit(i: usize) u64 {
+            return @as(u64, 1) << @intCast(i);
+        }
+
+        fn enter(frame: *Frame, state: Spec.State, done: u64) void {
+            frame.state = state;
+            frame.done = done;
+            frame.remaining = (@as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - (frame.end - frame.start)))) & ~done;
+        }
+
+        pub fn check(initial: Spec.State, history: []const Operation, scratch: []Frame, max_attempts: usize) Status {
+            if (history.len == 0) return .linearizable;
+            if (scratch.len < history.len) return .insufficient_scratch;
+            for (history, 0..) |op, i| {
+                if (op.call > op.response or (i > 0 and history[i - 1].call > op.call)) return .invalid_history;
+            }
+            var start: usize = 0;
+            while (start < history.len) {
+                var end = start + 1;
+                var last = history[start].response;
+                while (end < history.len and history[end].call <= last) : (end += 1) {
+                    last = @max(last, history[end].response);
+                }
+                if (end - start > 64) return .partition_too_large;
+                for (scratch[start..end], history[start..end]) |*frame, op| {
+                    frame.start = start;
+                    frame.end = end;
+                    frame.predecessors = 0;
+                    for (history[start..end], 0..) |other, j| {
+                        if (other.response < op.call) frame.predecessors |= bit(j);
+                    }
+                }
+                start = end;
+            }
+            var depth: usize = 0;
+            var attempts: usize = 0;
+            enter(&scratch[0], initial, 0);
+            while (true) {
+                const frame = &scratch[depth];
+                if (frame.remaining == 0) {
+                    if (depth == 0) return .not_linearizable;
+                    depth -= 1;
+                    continue;
+                }
+                const offset = @ctz(frame.remaining);
+                const mask = bit(offset);
+                frame.remaining &= ~mask;
+                const idx = frame.start + offset;
+                if (scratch[idx].predecessors & ~frame.done != 0) continue;
+                if (attempts == max_attempts) return .budget_exhausted;
+                attempts += 1;
+                const op = history[idx];
+                var next = frame.state;
+                if (!Spec.step(&next, op.input, op.output)) continue;
+                frame.chosen = idx;
+                depth += 1;
+                if (depth == history.len) return .linearizable;
+                enter(&scratch[depth], next, if (depth == frame.end) 0 else frame.done | mask);
+            }
+        }
+    };
+}
+
+test "linearizability preserves real time and backtracks across quiescent boundaries" {
+    const Checker = LinearizabilityChecker(struct {
+        pub const State = u8;
+        pub const Input = ?u8;
+        pub const Output = u8;
+        pub fn step(s: *State, write: Input, observed: Output) bool {
+            if (write) |value| s.* = value;
+            return s.* == observed;
+        }
+    });
+    const Op = Checker.Operation;
+    var ops = [_]Op{
+        .{ .call = 0, .response = 2, .input = 1, .output = 1 },
+        .{ .call = 1, .response = 3, .input = 2, .output = 2 },
+        .{ .call = 4, .response = 5, .input = null, .output = 1 },
+    };
+    var frames: [3]Checker.Frame = undefined;
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &ops, &frames, 10));
+    try std.testing.expectEqual(@as(usize, 1), frames[0].chosen);
+    try std.testing.expectEqual(Checker.Status.budget_exhausted, Checker.check(0, &ops, &frames, 2));
+    try std.testing.expectEqual(Checker.Status.insufficient_scratch, Checker.check(0, &ops, frames[0..2], 10));
+    ops[0].response = 0;
+    try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &ops, &frames, 10));
+    ops[0].response = 1;
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &ops, &frames, 10));
+    ops[2].response = 3;
+    try std.testing.expectEqual(Checker.Status.invalid_history, Checker.check(0, &ops, &frames, 10));
+}
+
+test "linearizability uses all 64 bits and resets the mask between partitions" {
+    const Checker = LinearizabilityChecker(struct {
+        pub const State = u8;
+        pub const Input = void;
+        pub const Output = void;
+        pub fn step(_: *State, _: Input, _: Output) bool {
+            return true;
+        }
+    });
+    var ops: [65]Checker.Operation = @splat(.{ .call = 0, .response = 1, .input = {}, .output = {} });
+    var frames: [65]Checker.Frame = undefined;
+    try std.testing.expectEqual(Checker.Status.partition_too_large, Checker.check(0, &ops, &frames, 65));
+    ops[64].call = 2;
+    ops[64].response = 2;
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &ops, &frames, 65));
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &.{}, &.{}, 0));
+}
+
+test "a bridging operation cannot erase precedence within a partition" {
+    const Checker = LinearizabilityChecker(struct {
+        pub const State = u8;
+        pub const Input = ?u8;
+        pub const Output = u8;
+        pub fn step(s: *State, write: Input, observed: Output) bool {
+            if (write) |v| s.* = v;
+            return s.* == observed;
+        }
+    });
+    var frames: [3]Checker.Frame = undefined;
+    var ops = [_]Checker.Operation{
+        .{ .call = 0, .response = 9, .input = null, .output = 0 },
+        .{ .call = 1, .response = 2, .input = 1, .output = 1 },
+        .{ .call = 3, .response = 4, .input = null, .output = 0 },
+    };
+    try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &ops, &frames, 24));
+    ops[2].call = 0;
+    try std.testing.expectEqual(Checker.Status.invalid_history, Checker.check(0, &ops, &frames, 24));
+}
