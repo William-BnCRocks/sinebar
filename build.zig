@@ -1050,9 +1050,16 @@ fn configureRasterDiffModule(
     mod.addOptions("sbpp_worker_options", mode_worker_opts);
 }
 
+pub const NoCommentsAllow = struct {
+    safety: bool = false,
+    doc_comments: bool = false,
+    zig_fmt: bool = false,
+};
+
 pub const NoCommentsAuditOptions = struct {
     name: []const u8 = "no-comments",
     paths: []const std.Build.LazyPath,
+    allow: NoCommentsAllow = .{},
 };
 
 pub fn addNoCommentsAudit(
@@ -1078,6 +1085,9 @@ pub fn addNoCommentsAudit(
         .use_lld = preferSelfHostedBackend(b.graph.host),
     });
     const run_tool = b.addRunArtifact(tool_exe);
+    inline for (@typeInfo(NoCommentsAllow).@"struct".field_names) |field| {
+        if (@field(opts.allow, field)) run_tool.addArg("--allow=" ++ field);
+    }
     for (opts.paths) |p| {
         run_tool.addDirectoryArg(p);
     }
@@ -1563,6 +1573,27 @@ pub fn build(b: *std.Build) void {
         "exports 'consumer_smoke_tls_bump', which is missing from .symbols",
     }) |needle| c_abi_mutation_cmd.expectStdErrMatch(needle);
 
+    const no_comments_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "no-comments-probe",
+        "-Denable-audit=true",
+        "--summary",
+        "all",
+        "--cache-dir",
+    });
+    no_comments_cmd.setName("no-comments audit lists every violation and honors its allowlist");
+    no_comments_cmd.addDirectoryArg(consumer_cache_dir);
+    no_comments_cmd.setCwd(b.path("examples/consumer_smoke"));
+    no_comments_cmd.expectExitCode(1);
+    for ([_][]const u8{
+        "first.zig:1 contains a forbidden comment",
+        "first.zig:3 contains a forbidden comment",
+        "second.zig:1 contains a forbidden doc comment",
+        "no-comments: 3 violation(s) in 2 file(s)",
+        "run exe allowed-comments-tool success",
+    }) |needle| no_comments_cmd.expectStdErrMatch(needle);
+
     const offline_lazy_files = b.addWriteFiles();
     _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/build.zig"), "build.zig");
     _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/src/plain_test.zig"), "src/plain_test.zig");
@@ -1606,6 +1637,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&gate_probe_cmd.step);
     audit_step.dependOn(&c_abi_mutation_cmd.step);
     audit_step.dependOn(&zero_match_cmd.step);
+    audit_step.dependOn(&no_comments_cmd.step);
     audit_step.dependOn(&consumer_audit_cmd.step);
     audit_step.dependOn(&consumer_offline_lazy_cmd.step);
     addAuditMatrix(b, audit_step, .{

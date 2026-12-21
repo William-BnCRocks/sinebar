@@ -1,46 +1,93 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
-pub const Violation = struct {
-    line: usize,
+pub const CommentKind = enum {
+    comment,
+    doc_comment,
+    container_doc_comment,
 };
 
-pub fn findFirstCommentViolation(alloc: std.mem.Allocator, source: [:0]const u8) !?Violation {
+pub const Allow = struct {
+    safety: bool = false,
+    doc_comments: bool = false,
+    zig_fmt: bool = false,
+};
+
+pub const Violation = struct {
+    line: usize,
+    kind: CommentKind,
+};
+
+pub fn collectCommentViolations(
+    alloc: std.mem.Allocator,
+    source: [:0]const u8,
+    allow: Allow,
+) ![]Violation {
     var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
     defer tree.deinit(alloc);
     if (tree.errors.len > 0) return error.ZigParseFailed;
 
+    var found: std.ArrayList(Violation) = .empty;
+    errdefer found.deinit(alloc);
     const tags = tree.tokens.items(.tag);
     const starts = tree.tokens.items(.start);
 
+    var line: usize = 1;
     var prev_end: usize = 0;
     for (0..tags.len) |tok| {
         const tok_start: usize = starts[tok];
-        if (findCommentInGap(source, prev_end, tok_start)) |line_no| {
-            return .{ .line = line_no };
+        try collectGap(alloc, &found, source[prev_end..tok_start], line, allow);
+        line += std.mem.countScalar(u8, source[prev_end..tok_start], '\n');
+        const kind: ?CommentKind = switch (tags[tok]) {
+            .doc_comment => .doc_comment,
+            .container_doc_comment => .container_doc_comment,
+            else => null,
+        };
+        if (kind) |k| {
+            if (!allow.doc_comments) try found.append(alloc, .{ .line = line, .kind = k });
         }
-        if (tags[tok] == .doc_comment or tags[tok] == .container_doc_comment) {
-            const loc = tree.tokenLocation(0, @intCast(tok));
-            return .{ .line = loc.line + 1 };
-        }
-        prev_end = tok_start + tree.tokenSlice(@intCast(tok)).len;
+        const tok_end = tok_start + tree.tokenSlice(@intCast(tok)).len;
+        line += std.mem.countScalar(u8, source[tok_start..tok_end], '\n');
+        prev_end = tok_end;
     }
-    if (findCommentInGap(source, prev_end, source.len)) |line_no| {
-        return .{ .line = line_no };
-    }
-    return null;
+    try collectGap(alloc, &found, source[prev_end..], line, allow);
+    return found.toOwnedSlice(alloc);
 }
 
-fn findCommentInGap(source: []const u8, start: usize, end: usize) ?usize {
-    if (start >= end) return null;
-    var i: usize = start;
-    while (i + 1 < end) : (i += 1) {
-        if (source[i] == '/' and source[i + 1] == '/') {
-            return std.mem.count(u8, source[0..i], "\n") + 1;
+fn collectGap(
+    alloc: std.mem.Allocator,
+    found: *std.ArrayList(Violation),
+    gap: []const u8,
+    first_line: usize,
+    allow: Allow,
+) !void {
+    var in_safety_block = false;
+    var line = first_line;
+    var it = std.mem.splitScalar(u8, gap, '\n');
+    while (it.next()) |text| : (line += 1) {
+        const start = std.mem.find(u8, text, "//") orelse {
+            in_safety_block = false;
+            continue;
+        };
+        const body = std.mem.trim(u8, text[start + 2 ..], " \t\r");
+        if (allow.safety and std.mem.startsWith(u8, body, "SAFETY:")) {
+            in_safety_block = std.mem.trim(u8, body["SAFETY:".len..], " \t").len > 0;
+            if (in_safety_block) continue;
         }
+        if (in_safety_block) continue;
+        if (allow.zig_fmt and (std.mem.eql(u8, body, "zig fmt: off") or std.mem.eql(u8, body, "zig fmt: on"))) continue;
+        try found.append(alloc, .{ .line = line, .kind = .comment });
     }
-    return null;
 }
+
+const Audit = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    allow: Allow = .{},
+    log_errors: bool = true,
+    violations: usize = 0,
+    bad_files: usize = 0,
+};
 
 fn isIgnoredDirName(name: []const u8) bool {
     return std.mem.eql(u8, name, ".git") or
@@ -49,20 +96,13 @@ fn isIgnoredDirName(name: []const u8) bool {
         std.mem.eql(u8, name, "zig-pkg");
 }
 
-fn checkFile(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    dir: std.Io.Dir,
-    sub_path: []const u8,
-    display_path: []const u8,
-    log_errors: bool,
-) !void {
-    var file_arena = std.heap.ArenaAllocator.init(gpa);
+fn checkFile(audit: *Audit, dir: std.Io.Dir, sub_path: []const u8, display_path: []const u8) !void {
+    var file_arena = std.heap.ArenaAllocator.init(audit.gpa);
     defer file_arena.deinit();
     const file_alloc = file_arena.allocator();
 
     const source = try dir.readFileAllocOptions(
-        io,
+        audit.io,
         sub_path,
         file_alloc,
         .limited(16 * 1024 * 1024),
@@ -70,17 +110,29 @@ fn checkFile(
         0,
     );
 
-    const violation = findFirstCommentViolation(file_alloc, source) catch |err| {
-        if (log_errors) {
+    const found = collectCommentViolations(file_alloc, source, audit.allow) catch |err| {
+        if (err != error.ZigParseFailed) return err;
+        audit.violations += 1;
+        audit.bad_files += 1;
+        if (audit.log_errors) {
             std.log.err("no-comments: {s} failed Zig AST parse ({s})", .{ display_path, @errorName(err) });
         }
-        return error.CommentViolation;
+        return;
     };
-    if (violation) |v| {
-        if (log_errors) {
-            std.log.err("no-comments: {s}:{d} contains a forbidden comment", .{ display_path, v.line });
-        }
-        return error.CommentViolation;
+    if (found.len == 0) return;
+    audit.violations += found.len;
+    audit.bad_files += 1;
+    if (!audit.log_errors) return;
+    for (found) |v| {
+        std.log.err("no-comments: {s}:{d} contains a forbidden {s}", .{
+            display_path,
+            v.line,
+            switch (v.kind) {
+                .comment => "comment",
+                .doc_comment => "doc comment",
+                .container_doc_comment => "container doc comment",
+            },
+        });
     }
 }
 
@@ -89,11 +141,13 @@ const DirStackEntry = struct {
     prefix: []u8,
 };
 
-fn checkPath(io: std.Io, gpa: std.mem.Allocator, raw_path: []const u8, log_errors: bool) !void {
+fn checkPath(audit: *Audit, raw_path: []const u8) !void {
+    const io = audit.io;
+    const gpa = audit.gpa;
     const root_dir = std.Io.Dir.cwd().openDir(io, raw_path, .{ .iterate = true }) catch |err| switch (err) {
         error.NotDir => {
             if (std.mem.endsWith(u8, raw_path, ".zig")) {
-                try checkFile(io, gpa, std.Io.Dir.cwd(), raw_path, raw_path, log_errors);
+                try checkFile(audit, std.Io.Dir.cwd(), raw_path, raw_path);
             }
             return;
         },
@@ -139,7 +193,7 @@ fn checkPath(io: std.Io, gpa: std.mem.Allocator, raw_path: []const u8, log_error
                 if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
                 const display = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ top.prefix, entry.name });
                 defer gpa.free(display);
-                try checkFile(io, gpa, current_dir, entry.name, display, log_errors);
+                try checkFile(audit, current_dir, entry.name, display);
             }
         }
     }
@@ -152,19 +206,43 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(args_arena.allocator());
     _ = args.next();
 
+    var audit: Audit = .{ .io = init.io, .gpa = init.gpa };
     var count: usize = 0;
     while (args.next()) |arg| {
+        if (std.mem.startsWith(u8, arg, "--allow=")) {
+            const name = arg["--allow=".len..];
+            inline for (@typeInfo(Allow).@"struct".field_names) |field| {
+                if (std.mem.eql(u8, name, field)) {
+                    @field(audit.allow, field) = true;
+                    break;
+                }
+            } else {
+                std.log.err("no-comments: unknown allowance '{s}'", .{name});
+                return error.InvalidArguments;
+            }
+            continue;
+        }
         count += 1;
-        try checkPath(init.io, init.gpa, arg, true);
+        try checkPath(&audit, arg);
     }
     if (count == 0) {
-        std.log.err("usage: no_comments_tool <file-or-dir>...", .{});
+        std.log.err("usage: no_comments_tool [--allow=safety|doc_comments|zig_fmt]... <file-or-dir>...", .{});
         return error.InvalidArguments;
+    }
+    if (audit.violations > 0) {
+        std.log.err("no-comments: {d} violation(s) in {d} file(s)", .{ audit.violations, audit.bad_files });
+        std.process.exit(1);
     }
 }
 
+fn expectViolations(source: [:0]const u8, allow: Allow, expected: []const Violation) !void {
+    const found = try collectCommentViolations(std.testing.allocator, source, allow);
+    defer std.testing.allocator.free(found);
+    try std.testing.expectEqualSlices(Violation, expected, found);
+}
+
 test "allows clean zig code including slashes inside strings" {
-    const clean: [:0]const u8 =
+    try expectViolations(
         \\const url = "https://example.com/a//b";
         \\const multi =
         \\    \\// not a comment
@@ -174,34 +252,61 @@ test "allows clean zig code including slashes inside strings" {
         \\    _ = multi;
         \\    return a + b;
         \\}
-    ;
-    try std.testing.expectEqual(@as(?Violation, null), try findFirstCommentViolation(std.testing.allocator, clean));
+    , .{}, &.{});
 }
 
-test "rejects line, trailing, doc, and container doc comments" {
-    const line_comment: [:0]const u8 =
-        \\const x: u32 = 1;
-        \\// forbidden
-        \\const y: u32 = 2;
-    ;
-    try std.testing.expectEqual(@as(?Violation, .{ .line = 2 }), try findFirstCommentViolation(std.testing.allocator, line_comment));
-
-    const trailing_comment: [:0]const u8 =
-        \\const x: u32 = 1; // trailing
-    ;
-    try std.testing.expectEqual(@as(?Violation, .{ .line = 1 }), try findFirstCommentViolation(std.testing.allocator, trailing_comment));
-
-    const doc_comment: [:0]const u8 =
-        \\/// doc
-        \\pub const x: u32 = 1;
-    ;
-    try std.testing.expectEqual(@as(?Violation, .{ .line = 1 }), try findFirstCommentViolation(std.testing.allocator, doc_comment));
-
-    const container_doc: [:0]const u8 =
+test "reports every line, trailing, doc, and container doc comment in one pass" {
+    try expectViolations(
         \\//! module doc
-        \\pub const x: u32 = 1;
+        \\const multi =
+        \\    \\text
+        \\;
+        \\// first
+        \\// second
+        \\const x: u32 = 1; // trailing
+        \\/// doc
+        \\pub const y: u32 = 2;
+        \\// last
+    , .{}, &.{
+        .{ .line = 1, .kind = .container_doc_comment },
+        .{ .line = 5, .kind = .comment },
+        .{ .line = 6, .kind = .comment },
+        .{ .line = 7, .kind = .comment },
+        .{ .line = 8, .kind = .doc_comment },
+        .{ .line = 10, .kind = .comment },
+    });
+}
+
+test "allowances accept only their own comment forms" {
+    const source: [:0]const u8 =
+        \\//! module doc
+        \\// SAFETY: the pointer outlives the call
+        \\// because the caller owns it.
+        \\const x: u32 = 1;
+        \\// zig fmt: off
+        \\const y: u32 = 2;
+        \\// zig fmt: on
+        \\/// doc
+        \\const z: u32 = 3; // SAFETY: trailing
+        \\// SAFETY:
+        \\const w: u32 = 4;
+        \\// SAFETY: block ends at the blank line
+        \\
+        \\// unrelated
+        \\const v: u32 = 5;
     ;
-    try std.testing.expectEqual(@as(?Violation, .{ .line = 1 }), try findFirstCommentViolation(std.testing.allocator, container_doc));
+    try expectViolations(source, .{ .safety = true, .doc_comments = true, .zig_fmt = true }, &.{
+        .{ .line = 10, .kind = .comment },
+        .{ .line = 14, .kind = .comment },
+    });
+    try expectViolations(source, .{ .safety = true }, &.{
+        .{ .line = 1, .kind = .container_doc_comment },
+        .{ .line = 5, .kind = .comment },
+        .{ .line = 7, .kind = .comment },
+        .{ .line = 8, .kind = .doc_comment },
+        .{ .line = 10, .kind = .comment },
+        .{ .line = 14, .kind = .comment },
+    });
 }
 
 test "checkPath prunes ignored directories and catches symlinked zig files" {
@@ -216,7 +321,16 @@ test "checkPath prunes ignored directories and catches symlinked zig files" {
     const root_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root_path);
 
-    try checkPath(io, std.testing.allocator, root_path, false);
+    var audit: Audit = .{ .io = io, .gpa = std.testing.allocator, .log_errors = false };
+    try checkPath(&audit, root_path);
+    try std.testing.expectEqual(@as(usize, 0), audit.violations);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "// one\nconst x: u32 = 1; // two\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "/// three\nconst x: u32 = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken.zig", .data = "const = ;\n" });
+    try checkPath(&audit, root_path);
+    try std.testing.expectEqual(@as(usize, 4), audit.violations);
+    try std.testing.expectEqual(@as(usize, 3), audit.bad_files);
 
     if (builtin.os.tag != .windows) {
         try tmp.dir.writeFile(io, .{ .sub_path = "target_bad.txt", .data = "// symlinked\nconst y: u32 = 2;\n" });
@@ -224,6 +338,7 @@ test "checkPath prunes ignored directories and catches symlinked zig files" {
             error.AccessDenied => return,
             else => return err,
         };
-        try std.testing.expectError(error.CommentViolation, checkPath(io, std.testing.allocator, root_path, false));
+        try checkPath(&audit, root_path);
+        try std.testing.expectEqual(@as(usize, 9), audit.violations);
     }
 }

@@ -60,6 +60,20 @@ pub fn build(b: *std.Build) !void {
         .paths = &.{ b.path("src"), b.path("build.zig") },
     });
 
+    const commented_files = b.addWriteFiles();
+    const commented_first = commented_files.add("first.zig", "// SAFETY: one\nconst a: u32 = 1;\nconst b: u32 = 2; // zig fmt: off\n");
+    const commented_second = commented_files.add("second.zig", "/// three\npub const c: u32 = 3;\n");
+    const no_comments_probe_step = b.step("no-comments-probe", "No-comments audits: one must list three violations, one must allow them");
+    sinebar_build.addNoCommentsAudit(b, no_comments_probe_step, .{
+        .name = "forbidden-comments",
+        .paths = &.{ commented_first, commented_second },
+    });
+    sinebar_build.addNoCommentsAudit(b, no_comments_probe_step, .{
+        .name = "allowed-comments",
+        .paths = &.{ commented_first, commented_second },
+        .allow = .{ .safety = true, .doc_comments = true, .zig_fmt = true },
+    });
+
     sinebar_build.addContractAudit(b, audit_step, .{
         .name = "consumer-pure-kernel",
         .freestanding_modules = &.{.{ .name = "pure_kernel", .module = pure_kernel_mod }},
