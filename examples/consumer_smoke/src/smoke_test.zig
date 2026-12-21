@@ -137,10 +137,20 @@ test "consumer smoke verifies zero-coupling sinebar.contract module" {
             return self.acc;
         }
     };
-    const report = try sinebar.verifyContract(pure_kernel, Driver, std.testing.allocator, .{
-        .freestanding_verified = true,
+    const attestation = @import("freestanding_attestation");
+    const report = try sinebar.verifyAttestedContract(pure_kernel, Driver, attestation, std.testing.allocator, .{
         .default_steps = 8,
     });
+    try std.testing.expect(report.freestanding_attested);
+    try std.testing.expectEqual(@as(usize, 2), attestation.targets.len);
+
+    const Unlisted = struct {
+        pub const sinebar_contract = .{ .pure_freestanding = true };
+    };
+    try std.testing.expectError(
+        error.FreestandingNotAttested,
+        sinebar.verifyAttestedContract(Unlisted, struct {}, attestation, std.testing.allocator, .{}),
+    );
     try std.testing.expect(report.freestanding_checked);
     try std.testing.expect(report.zero_alloc_step_checked);
     try std.testing.expect(report.deterministic_replay_checked);

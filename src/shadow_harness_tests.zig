@@ -803,6 +803,13 @@ test "replayVerdictJson rejects older schemas, missing repros and mismatched fai
         error.ActionSchemaMismatch,
         shadow_harness.replayVerdictJson(OtherModel, OtherSut, OtherAction, alloc, out.written(), .clean, .{}),
     );
+    var diag: trace.DecodeDiagnostic = undefined;
+    try std.testing.expectError(
+        error.ActionSchemaMismatch,
+        shadow_harness.replayVerdictJsonWithDiag(OtherModel, OtherSut, OtherAction, alloc, out.written(), .clean, .{}, &diag),
+    );
+    try std.testing.expectEqual(@as(?u64, trace.actionSchemaHash(OtherAction)), diag.expected_schema_hash);
+    try std.testing.expectEqual(@as(?u64, trace.actionSchemaHash(H.Action)), diag.actual_schema_hash);
     try std.testing.expectError(
         error.UnsupportedVerdictSchema,
         shadow_harness.replayVerdictJson(H.Model, H.Sut, H.Action, alloc, "{\"schema\":\"sinebar.harness_verdict.v1\"}", .clean, .{}),

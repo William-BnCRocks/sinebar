@@ -74,10 +74,33 @@ pub fn build(b: *std.Build) !void {
         .allow = .{ .safety = true, .doc_comments = true, .zig_fmt = true },
     });
 
-    sinebar_build.addContractAudit(b, audit_step, .{
+    const attestation_mod = sinebar_build.addAttestedContractAudit(b, audit_step, .{
         .name = "consumer-pure-kernel",
         .freestanding_modules = &.{.{ .name = "pure_kernel", .module = pure_kernel_mod }},
     });
+
+    const impure_kernel_mod = b.createModule(.{
+        .root_source_file = b.path("src/impure_kernel.zig"),
+    });
+    const attestation_probe_step = b.step("attestation-probe", "Contract test that must never compile because its module is not freestanding");
+    const withheld_attestation_mod = sinebar_build.addAttestedContractAudit(b, attestation_probe_step, .{
+        .name = "consumer-impure-kernel",
+        .freestanding_modules = &.{.{ .name = "impure_kernel", .module = impure_kernel_mod }},
+    });
+    const attestation_probe_tests = b.addTest(.{
+        .name = "attestation-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/attestation_probe.zig"),
+            .target = target,
+            .optimize = .debug,
+            .imports = &.{
+                .{ .name = "sinebar", .module = sinebar_mod },
+                .{ .name = "impure_kernel", .module = impure_kernel_mod },
+                .{ .name = "freestanding_attestation", .module = withheld_attestation_mod },
+            },
+        }),
+    });
+    attestation_probe_step.dependOn(&b.addRunArtifact(attestation_probe_tests).step);
 
     const c_abi_symbols = &.{
         "consumer_smoke_add",
@@ -162,6 +185,7 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{
             .{ .name = "sinebar", .module = sinebar_mod },
             .{ .name = "pure_kernel", .module = pure_kernel_mod },
+            .{ .name = "freestanding_attestation", .module = attestation_mod },
         },
         .profile = .smoke,
     });
@@ -189,6 +213,7 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{
             .{ .name = "sinebar", .module = sinebar_mod },
             .{ .name = "pure_kernel", .module = pure_kernel_mod },
+            .{ .name = "freestanding_attestation", .module = attestation_mod },
         },
     });
 

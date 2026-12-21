@@ -39,6 +39,8 @@ pub fn ConformanceResult(comptime State: type, comptime Action: type) type {
         failed_step_index: ?usize = null,
         failed_byte_offset: ?usize = null,
         decode_error: ?trace.TraceError = null,
+        expected_schema_hash: ?u64 = null,
+        actual_schema_hash: ?u64 = null,
         failed_invariant: ?[]const u8 = null,
         error_name: ?[]const u8 = null,
         failed_step: ?Step = null,
@@ -69,7 +71,10 @@ pub fn ConformanceResult(comptime State: type, comptime Action: type) type {
             } else if (self.error_name) |ename| {
                 try writer.print(" (error={s})", .{ename});
             } else if (self.decode_error) |derr| {
-                try writer.print(" (decode_error={s})", .{@errorName(derr)});
+                try writer.print(" (decode_error={s}", .{@errorName(derr)});
+                if (self.expected_schema_hash) |h| try writer.print(" expected_schema_hash=0x{x:0>16}", .{h});
+                if (self.actual_schema_hash) |h| try writer.print(" actual_schema_hash=0x{x:0>16}", .{h});
+                try writer.writeByte(')');
             }
         }
 
@@ -101,6 +106,10 @@ pub fn ConformanceResult(comptime State: type, comptime Action: type) type {
             } else {
                 try writer.writeAll("null");
             }
+            try writer.writeAll(",\"expected_schema_hash\":");
+            try trace.writeOptSchemaHashJson(writer, self.expected_schema_hash);
+            try writer.writeAll(",\"actual_schema_hash\":");
+            try trace.writeOptSchemaHashJson(writer, self.actual_schema_hash);
             try writer.writeAll(",\"failed_invariant\":");
             if (self.failed_invariant) |inv| {
                 try trace.writeJsonString(writer, inv);
@@ -472,10 +481,13 @@ pub fn checkSbtrBytes(
     config: ConformanceConfig(Model.State),
 ) ConformanceResult(Model.State, Action) {
     var iter = trace.TraceIterator(Action).init(sbtr_bytes) catch |err| {
+        const mismatch = trace.schemaMismatch(Action, sbtr_bytes);
         return .{
             .status = .decode_error,
             .failed_byte_offset = 0,
             .decode_error = err,
+            .expected_schema_hash = if (mismatch) |m| m.expected else null,
+            .actual_schema_hash = if (mismatch) |m| m.actual else null,
         };
     };
 
@@ -777,6 +789,24 @@ test "conformance: checkSbtrBytes reports exact step index and byte offset on de
     try std.testing.expectEqual(@as(?trace.TraceError, error.InvalidTraceMagic), bad_magic.decode_error);
     try std.testing.expectEqual(@as(?usize, 0), bad_magic.failed_byte_offset);
     try std.testing.expectEqual(@as(?SimpleModel.State, null), bad_magic.final_state);
+    try std.testing.expectEqual(@as(?u64, null), bad_magic.expected_schema_hash);
+
+    const OtherAction = enum(u8) { a, b, c };
+    var other_buf: [64]u8 = undefined;
+    const other_trace = try trace.encodeTraceInto(OtherAction, &.{.init(.a)}, &other_buf);
+    const mismatch = checkSbtrBytes(SimpleModel, Action, other_trace, .{});
+    try std.testing.expectEqual(@as(?trace.TraceError, error.ActionSchemaMismatch), mismatch.decode_error);
+    try std.testing.expectEqual(@as(?u64, trace.actionSchemaHash(Action)), mismatch.expected_schema_hash);
+    try std.testing.expectEqual(@as(?u64, trace.actionSchemaHash(OtherAction)), mismatch.actual_schema_hash);
+    var text_buf: [512]u8 = undefined;
+    var hash_buf: [96]u8 = undefined;
+    const hashes = try std.fmt.bufPrint(&hash_buf, "expected_schema_hash=0x{x:0>16} actual_schema_hash=0x{x:0>16})", .{
+        trace.actionSchemaHash(Action), trace.actionSchemaHash(OtherAction),
+    });
+    try std.testing.expect(std.mem.endsWith(u8, try std.fmt.bufPrint(&text_buf, "{f}", .{mismatch}), hashes));
+    var json_writer: std.Io.Writer = .fixed(&text_buf);
+    try mismatch.writeJson(&json_writer);
+    try std.testing.expect(std.mem.find(u8, json_writer.buffered(), "\"actual_schema_hash\":\"0x") != null);
 
     const Step = trace.TraceStep(Action);
     const steps = [_]Step{ Step.init(.a), Step.init(.b) };

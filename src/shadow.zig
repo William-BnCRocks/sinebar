@@ -1747,7 +1747,16 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             sbtr_base64: []const u8,
             config: ShadowConfig,
         ) (trace.TraceDecodeError || error{InvalidTraceBase64})!RunSummary {
-            const steps = try trace.decodeTraceBase64(Action, allocator, sbtr_base64);
+            return replaySbtrBase64WithDiag(allocator, sbtr_base64, config, null);
+        }
+
+        pub fn replaySbtrBase64WithDiag(
+            allocator: std.mem.Allocator,
+            sbtr_base64: []const u8,
+            config: ShadowConfig,
+            diag_out: ?*trace.DecodeDiagnostic,
+        ) (trace.TraceDecodeError || error{InvalidTraceBase64})!RunSummary {
+            const steps = try trace.decodeTraceBase64WithDiag(Action, allocator, sbtr_base64, diag_out);
             defer allocator.free(steps);
             return runTrace(steps, config);
         }

@@ -291,6 +291,19 @@ pub fn replayVerdictJson(
     side: VerdictSide,
     base_config: shadow.ShadowConfig,
 ) VerdictReplayError!VerdictReplay {
+    return replayVerdictJsonWithDiag(Model, Sut, Action, allocator, verdict_json, side, base_config, null);
+}
+
+pub fn replayVerdictJsonWithDiag(
+    comptime Model: type,
+    comptime Sut: type,
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    verdict_json: []const u8,
+    side: VerdictSide,
+    base_config: shadow.ShadowConfig,
+    diag_out: ?*trace.DecodeDiagnostic,
+) VerdictReplayError!VerdictReplay {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, verdict_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidVerdictJson,
@@ -313,7 +326,7 @@ pub fn replayVerdictJson(
     const config = try shadow.applyShadowConfigJson(base_config, try verdictField(repro, "shadow_config"));
     const recorded = try verdictField(repro, "signature");
 
-    const summary = try shadow.ShadowRunner(Model, Sut, Action).replaySbtrBase64(allocator, sbtr.string, config);
+    const summary = try shadow.ShadowRunner(Model, Sut, Action).replaySbtrBase64WithDiag(allocator, sbtr.string, config, diag_out);
     return .{
         .summary = summary,
         .reproduced = if (summary.signature()) |sig| sig.matchesJson(recorded) else false,

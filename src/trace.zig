@@ -652,6 +652,22 @@ pub fn decodeHeader(comptime Action: type, bytes: []const u8) TraceError!TraceHe
     };
 }
 
+pub const SchemaMismatch = struct {
+    expected: u64,
+    actual: u64,
+};
+
+pub fn schemaMismatch(comptime Action: type, bytes: []const u8) ?SchemaMismatch {
+    _ = decodeHeader(Action, bytes) catch |err| {
+        if (err != error.ActionSchemaMismatch) return null;
+        return .{
+            .expected = actionSchemaHash(Action),
+            .actual = std.mem.readInt(u64, bytes[6..14], .little),
+        };
+    };
+    return null;
+}
+
 pub fn TraceIterator(comptime Action: type) type {
     comptime validateActionType(Action);
     return struct {
@@ -885,17 +901,26 @@ pub fn writeTraceBase64(
     try stream.finish();
 }
 
-pub fn decodeTraceBase64(
+pub fn decodeTraceBase64WithDiag(
     comptime Action: type,
     allocator: std.mem.Allocator,
     text: []const u8,
+    diag_out: ?*DecodeDiagnostic,
 ) (TraceDecodeError || error{InvalidTraceBase64})![]TraceStep(Action) {
     const decoder = std.base64.standard.Decoder;
     const byte_len = decoder.calcSizeForSlice(text) catch return error.InvalidTraceBase64;
     const bytes = try allocator.alloc(u8, byte_len);
     defer allocator.free(bytes);
     decoder.decode(bytes, text) catch return error.InvalidTraceBase64;
-    return decodeTrace(Action, allocator, bytes);
+    return decodeTraceWithDiag(Action, allocator, bytes, diag_out);
+}
+
+pub fn decodeTraceBase64(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    text: []const u8,
+) (TraceDecodeError || error{InvalidTraceBase64})![]TraceStep(Action) {
+    return decodeTraceBase64WithDiag(Action, allocator, text, null);
 }
 
 fn stepsAreEncodable(comptime Action: type, steps: []const TraceStep(Action)) bool {
@@ -933,11 +958,30 @@ pub fn writeTraceJson(
     try writer.writeByte('}');
 }
 
+pub fn writeOptSchemaHashJson(writer: *std.Io.Writer, schema_hash: ?u64) std.Io.Writer.Error!void {
+    if (schema_hash) |h| {
+        try writer.print("\"0x{x:0>16}\"", .{h});
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
 pub const DecodeDiagnostic = struct {
     err: TraceDecodeError,
     record_index: ?u32 = null,
     byte_offset: usize = 0,
     declared_steps: ?u32 = null,
+    expected_schema_hash: ?u64 = null,
+    actual_schema_hash: ?u64 = null,
+
+    fn forHeader(comptime Action: type, bytes: []const u8, err: TraceError) DecodeDiagnostic {
+        const mismatch = schemaMismatch(Action, bytes);
+        return .{
+            .err = err,
+            .expected_schema_hash = if (mismatch) |m| m.expected else null,
+            .actual_schema_hash = if (mismatch) |m| m.actual else null,
+        };
+    }
 
     pub fn writeSummary(self: DecodeDiagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("sbtr_decode_error error={s} byte_offset={d}", .{
@@ -949,6 +993,12 @@ pub const DecodeDiagnostic = struct {
         }
         if (self.declared_steps) |n| {
             try writer.print(" declared_steps={d}", .{n});
+        }
+        if (self.expected_schema_hash) |h| {
+            try writer.print(" expected_schema_hash=0x{x:0>16}", .{h});
+        }
+        if (self.actual_schema_hash) |h| {
+            try writer.print(" actual_schema_hash=0x{x:0>16}", .{h});
         }
     }
 
@@ -971,6 +1021,10 @@ pub const DecodeDiagnostic = struct {
         } else {
             try writer.writeAll("null");
         }
+        try writer.writeAll(",\"expected_schema_hash\":");
+        try writeOptSchemaHashJson(writer, self.expected_schema_hash);
+        try writer.writeAll(",\"actual_schema_hash\":");
+        try writeOptSchemaHashJson(writer, self.actual_schema_hash);
         try writer.writeByte('}');
     }
 };
@@ -982,12 +1036,7 @@ pub fn decodeTraceIntoWithDiag(
     diag_out: ?*DecodeDiagnostic,
 ) TraceError![]TraceStep(Action) {
     var iter = TraceIterator(Action).init(bytes) catch |err| {
-        if (diag_out) |d| d.* = .{
-            .err = err,
-            .record_index = null,
-            .byte_offset = 0,
-            .declared_steps = null,
-        };
+        if (diag_out) |d| d.* = .forHeader(Action, bytes, err);
         return err;
     };
     if (iter.header.step_count > out_steps.len) {
@@ -1048,24 +1097,14 @@ pub fn decodeTraceWithBudget(
     diag_out: ?*DecodeDiagnostic,
 ) TraceDecodeError![]TraceStep(Action) {
     const hdr = decodeHeader(Action, bytes) catch |err| {
-        if (diag_out) |d| d.* = .{
-            .err = err,
-            .record_index = null,
-            .byte_offset = 0,
-            .declared_steps = null,
-        };
+        if (diag_out) |d| d.* = .forHeader(Action, bytes, err);
         return err;
     };
     const max_possible_steps = (bytes.len - header_byte_len) / (4 + fault_plan_byte_len);
     if (hdr.step_count > max_possible_steps) {
         if (diag_out) |d| {
             var it = TraceIterator(Action).init(bytes) catch |err| {
-                d.* = .{
-                    .err = err,
-                    .record_index = null,
-                    .byte_offset = 0,
-                    .declared_steps = null,
-                };
+                d.* = .forHeader(Action, bytes, err);
                 return err;
             };
             while (true) {
@@ -2248,4 +2287,41 @@ test "writeTraceJson reports null sbtr_base64 for a fault plan that cannot be en
     try writeTraceJson(Action, &out.writer, &.{.withFault(.tick, plan)});
     try std.testing.expect(std.mem.find(u8, out.written(), "\"kind\":238") != null);
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "\"sbtr_base64\":null}"));
+}
+
+test "trace: a schema mismatch reports the expected and actual action schema hashes" {
+    const Old = union(enum) { add: u8 };
+    const New = union(enum) { add: u16 };
+    const alloc = std.testing.allocator;
+    const encoded = try encodeTrace(Old, alloc, &.{.init(.{ .add = 1 })});
+    defer alloc.free(encoded);
+
+    var diag: DecodeDiagnostic = undefined;
+    try std.testing.expectError(error.ActionSchemaMismatch, decodeTraceWithDiag(New, alloc, encoded, &diag));
+    try std.testing.expectEqual(@as(?u64, actionSchemaHash(New)), diag.expected_schema_hash);
+    try std.testing.expectEqual(@as(?u64, actionSchemaHash(Old)), diag.actual_schema_hash);
+
+    var into: [1]TraceStep(New) = undefined;
+    var into_diag: DecodeDiagnostic = undefined;
+    try std.testing.expectError(error.ActionSchemaMismatch, decodeTraceIntoWithDiag(New, encoded, &into, &into_diag));
+    try std.testing.expectEqual(diag, into_diag);
+
+    var buf: [512]u8 = undefined;
+    var expected_buf: [128]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{f}", .{diag});
+    const expected_text = try std.fmt.bufPrint(&expected_buf, " expected_schema_hash=0x{x:0>16} actual_schema_hash=0x{x:0>16}", .{
+        actionSchemaHash(New), actionSchemaHash(Old),
+    });
+    try std.testing.expect(std.mem.endsWith(u8, text, expected_text));
+
+    var writer: std.Io.Writer = .fixed(&buf);
+    try diag.writeJson(&writer);
+    const expected_json = try std.fmt.bufPrint(&expected_buf, ",\"expected_schema_hash\":\"0x{x:0>16}\",\"actual_schema_hash\":\"0x{x:0>16}\"}}", .{
+        actionSchemaHash(New), actionSchemaHash(Old),
+    });
+    try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), expected_json));
+
+    try std.testing.expectError(error.InvalidTraceMagic, decodeTraceWithDiag(New, alloc, "NOPE00000000000000", &diag));
+    try std.testing.expectEqual(@as(?u64, null), diag.expected_schema_hash);
+    try std.testing.expectEqual(@as(?SchemaMismatch, null), schemaMismatch(Old, encoded));
 }

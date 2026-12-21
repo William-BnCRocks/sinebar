@@ -641,6 +641,10 @@ pub const default_freestanding_targets = [_]std.Target.Query{
     .{ .cpu_arch = .aarch64, .os_tag = .freestanding, .abi = .none },
 };
 
+pub const default_32bit_freestanding_targets = [_]std.Target.Query{
+    .{ .cpu_arch = .x86, .os_tag = .freestanding, .abi = .none },
+};
+
 pub const ContractAuditOptions = struct {
     name: []const u8 = "sinebar-contract",
     freestanding_modules: []const std.Build.Module.Import = &.{},
@@ -654,6 +658,14 @@ pub fn addContractAudit(
     parent_step: *std.Build.Step,
     opts: ContractAuditOptions,
 ) void {
+    _ = addAttestedContractAudit(b, parent_step, opts);
+}
+
+pub fn addAttestedContractAudit(
+    b: *std.Build,
+    parent_step: *std.Build.Step,
+    opts: ContractAuditOptions,
+) *std.Build.Module {
     if (opts.freestanding_modules.len == 0) {
         @panic("addContractAudit: freestanding_modules cannot be empty");
     }
@@ -734,6 +746,31 @@ pub fn addContractAudit(
         \\
     );
 
+    const attestation = b.addWriteFiles();
+    var source: std.Io.Writer.Allocating = .init(b.allocator);
+    source.writer.writeAll("const modules = .{\n") catch @panic("OOM");
+    for (opts.freestanding_modules) |imp| {
+        source.writer.print("    @import(\"{f}\"),\n", .{std.zig.fmtString(imp.name)}) catch @panic("OOM");
+    }
+    source.writer.writeAll(
+        \\};
+        \\
+        \\pub fn covers(comptime Module: type) bool {
+        \\    inline for (modules) |attested| {
+        \\        if (Module == attested) return true;
+        \\    }
+        \\    return false;
+        \\}
+        \\
+        \\pub const targets = [_][]const u8{
+        \\
+    ) catch @panic("OOM");
+    for (resolved_targets) |fs_target| {
+        const triple = fs_target.result.zigTriple(b.allocator) catch @panic("OOM");
+        source.writer.print("    \"{s}\",\n", .{triple}) catch @panic("OOM");
+    }
+    source.writer.writeAll("};\n") catch @panic("OOM");
+
     for (opts.freestanding_modules) |imp| {
         for (resolved_targets, 0..) |fs_target, idx| {
             const mod = b.createModule(.{
@@ -752,8 +789,13 @@ pub fn addContractAudit(
             _ = obj.getEmittedBin();
             dependOnAll(&obj.step, opts.prerequisites);
             parent_step.dependOn(&obj.step);
+            attestation.step.dependOn(&obj.step);
         }
     }
+    return b.createModule(.{
+        .root_source_file = attestation.add("freestanding_attestation.zig", source.written()),
+        .imports = opts.freestanding_modules,
+    });
 }
 
 pub const default_c_abi_flags: []const []const u8 = &.{
@@ -1493,10 +1535,34 @@ pub fn build(b: *std.Build) void {
         .prerequisites = &.{check_rules_step},
     });
 
+    const check_32bit_step = b.step(
+        "check-32bit",
+        "Compile the pure modules for x86 freestanding and every unit test for x86 Linux",
+    );
+    addContractAudit(b, check_32bit_step, .{
+        .name = "sinebar-pure-32bit",
+        .freestanding_modules = &all_freestanding_imports,
+        .freestanding_targets = &default_32bit_freestanding_targets,
+        .freestanding_optimize = .debug,
+        .prerequisites = &.{check_rules_step},
+    });
+    const tests_32bit = b.addTest(.{
+        .name = "sinebar-test-x86-linux",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86, .os_tag = .linux, .abi = .musl }),
+            .optimize = .debug,
+            .imports = &.{.{ .name = "sinebar_audit_options", .module = default_options_mod }},
+        }),
+    });
+    tests_32bit.step.dependOn(check_rules_step);
+    check_32bit_step.dependOn(&tests_32bit.step);
+
     const audit_boundaries_step = b.step("audit-boundaries", "Check formatting, zero external dependencies, freestanding purity, and Layer 3 hygiene ratchet");
     audit_boundaries_step.dependOn(check_rules_step);
     audit_boundaries_step.dependOn(&run_audit_tool_tests.step);
     audit_boundaries_step.dependOn(check_pure_freestanding_step);
+    audit_boundaries_step.dependOn(check_32bit_step);
 
     const consumer_cache_dir = std.Build.LazyPath.cache_root.path(b, "consumer-smoke-cache");
     const consumer_plain_cmd = b.addSystemCommand(&.{
@@ -1594,6 +1660,25 @@ pub fn build(b: *std.Build) void {
         "run exe allowed-comments-tool success",
     }) |needle| no_comments_cmd.expectStdErrMatch(needle);
 
+    const attestation_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "attestation-probe",
+        "-Denable-audit=true",
+        "--summary",
+        "all",
+        "--cache-dir",
+    });
+    attestation_cmd.setName("a failed freestanding compile withholds the contract attestation");
+    attestation_cmd.addDirectoryArg(consumer_cache_dir);
+    attestation_cmd.setCwd(b.path("examples/consumer_smoke"));
+    attestation_cmd.expectExitCode(1);
+    for ([_][]const u8{
+        "impure_kernel cannot build without an operating system",
+        "WriteFile freestanding_attestation.zig transitive failure",
+        "compile test attestation-probe debug native transitive failure",
+    }) |needle| attestation_cmd.expectStdErrMatch(needle);
+
     const offline_lazy_files = b.addWriteFiles();
     _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/build.zig"), "build.zig");
     _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/src/plain_test.zig"), "src/plain_test.zig");
@@ -1638,6 +1723,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&c_abi_mutation_cmd.step);
     audit_step.dependOn(&zero_match_cmd.step);
     audit_step.dependOn(&no_comments_cmd.step);
+    audit_step.dependOn(&attestation_cmd.step);
     audit_step.dependOn(&consumer_audit_cmd.step);
     audit_step.dependOn(&consumer_offline_lazy_cmd.step);
     addAuditMatrix(b, audit_step, .{

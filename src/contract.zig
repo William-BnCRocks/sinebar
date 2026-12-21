@@ -22,6 +22,7 @@ pub const ContractReport = struct {
     replay_hash: ?u64 = null,
     peak_memory_bytes: usize = 0,
     freestanding_checked: bool = false,
+    freestanding_attested: bool = false,
     zero_alloc_step_checked: bool = false,
     deterministic_replay_checked: bool = false,
     max_memory_checked: bool = false,
@@ -31,6 +32,7 @@ pub const ContractReport = struct {
 pub const VerifyError = error{
     InvalidVerifyOptions,
     FreestandingCheckNotWired,
+    FreestandingNotAttested,
     UnexpectedStepAllocation,
     MemoryBudgetExceeded,
     MemoryLeakDetected,
@@ -450,6 +452,24 @@ const ContractAllocator = struct {
         self.backing.rawFree(memory, alignment, ret_addr);
     }
 };
+
+pub fn verifyAttestedContract(
+    comptime Module: type,
+    comptime Driver: type,
+    comptime Attestation: type,
+    allocator: std.mem.Allocator,
+    options: VerifyOptions,
+) VerifyError!ContractReport {
+    const attested = comptime Attestation.covers(Module);
+    if (comptime parseContract(Module).pure_freestanding) {
+        if (!attested) return error.FreestandingNotAttested;
+    }
+    var attested_options = options;
+    attested_options.freestanding_verified = attested;
+    var report = try verifyContract(Module, Driver, allocator, attested_options);
+    report.freestanding_attested = report.freestanding_checked;
+    return report;
+}
 
 pub fn verifyContract(
     comptime Module: type,
@@ -1185,6 +1205,25 @@ test "contract: fails closed on default_steps == 0, unwired freestanding, and no
         error.FreestandingCheckNotWired,
         verifyContract(FreeMod, struct {}, std.testing.allocator, .{ .freestanding_verified = false }),
     );
+
+    const CoversNothing = struct {
+        pub fn covers(comptime _: type) bool {
+            return false;
+        }
+    };
+    const CoversFree = struct {
+        pub fn covers(comptime Module: type) bool {
+            return Module == FreeMod;
+        }
+    };
+    try std.testing.expectError(
+        error.FreestandingNotAttested,
+        verifyAttestedContract(FreeMod, struct {}, CoversNothing, std.testing.allocator, .{ .freestanding_verified = true }),
+    );
+    const attested = try verifyAttestedContract(FreeMod, struct {}, CoversFree, std.testing.allocator, .{});
+    try std.testing.expect(attested.freestanding_checked and attested.freestanding_attested);
+    const by_hand = try verifyContract(FreeMod, struct {}, std.testing.allocator, .{ .freestanding_verified = true });
+    try std.testing.expect(by_hand.freestanding_checked and !by_hand.freestanding_attested);
 
     const ZeroStepMod = struct {
         pub const sinebar_contract = .{ .zero_alloc_step = true };
