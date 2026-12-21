@@ -308,8 +308,18 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
                 if (i > 0) try writer.writeByte(',');
                 try writeActionJsonLabel(Action, writer, step.action);
             }
+            try writer.writeAll("],\"counterexample_trace\":");
+            const has_counterexample = self.counterexample.len > 0 or switch (self.status) {
+                .safety_violation, .deadlock, .livelock, .rejected_step, .cost_exceeded, .positive_cost_cycle => true,
+                .completed, .budget_exhausted, .insufficient_coverage, .unsatisfied_property => false,
+            };
+            if (has_counterexample) {
+                try trace.writeTraceJson(Action, writer, self.counterexample);
+            } else {
+                try writer.writeAll("null");
+            }
             try writer.print(
-                "],\"properties_reached\":{d},\"properties_total\":{d},\"unreached_property\":",
+                ",\"properties_reached\":{d},\"properties_total\":{d},\"unreached_property\":",
                 .{ self.properties_reached, self.properties_total },
             );
             if (self.unreached_property) |prop| {

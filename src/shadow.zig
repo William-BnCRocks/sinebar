@@ -26,6 +26,63 @@ pub const ShadowConfig = struct {
     detail_buffer: ?[]u8 = null,
 };
 
+pub fn writeShadowConfigJson(writer: *std.Io.Writer, config: ShadowConfig) std.Io.Writer.Error!void {
+    try writer.print(
+        "{{\"seed\":\"{d}\",\"initial_mono_ns\":\"{d}\",\"initial_wall_ns\":\"{d}\",\"check_initial_state\":{any},\"custom_allocators\":{any},\"near_limit\":",
+        .{
+            config.seed,
+            config.initial_mono_ns,
+            config.initial_wall_ns,
+            config.check_initial_state,
+            config.backing_allocator != null or config.model_allocator != null,
+        },
+    );
+    if (config.near_limit) |limit| {
+        try writer.print(
+            "{{\"u32_id_start\":\"{d}\",\"u64_incarnation_start\":\"{d}\",\"capacity_slack\":\"{d}\"}}",
+            .{ limit.u32_id_start, limit.u64_incarnation_start, limit.capacity_slack },
+        );
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeByte('}');
+}
+
+fn configJsonField(obj: std.json.ObjectMap, name: []const u8) error{InvalidShadowConfigJson}!std.json.Value {
+    return obj.get(name) orelse error.InvalidShadowConfigJson;
+}
+
+fn configJsonInt(comptime T: type, obj: std.json.ObjectMap, name: []const u8) error{InvalidShadowConfigJson}!T {
+    const value = try configJsonField(obj, name);
+    if (value != .string) return error.InvalidShadowConfigJson;
+    return std.fmt.parseInt(T, value.string, 10) catch error.InvalidShadowConfigJson;
+}
+
+pub fn applyShadowConfigJson(
+    base: ShadowConfig,
+    value: std.json.Value,
+) error{InvalidShadowConfigJson}!ShadowConfig {
+    if (value != .object) return error.InvalidShadowConfigJson;
+    const obj = value.object;
+    var out = base;
+    out.seed = try configJsonInt(u64, obj, "seed");
+    out.initial_mono_ns = try configJsonInt(u64, obj, "initial_mono_ns");
+    out.initial_wall_ns = try configJsonInt(i64, obj, "initial_wall_ns");
+    const check_initial = try configJsonField(obj, "check_initial_state");
+    if (check_initial != .bool) return error.InvalidShadowConfigJson;
+    out.check_initial_state = check_initial.bool;
+    out.near_limit = switch (try configJsonField(obj, "near_limit")) {
+        .null => null,
+        .object => |limit| .{
+            .u32_id_start = try configJsonInt(u32, limit, "u32_id_start"),
+            .u64_incarnation_start = try configJsonInt(u64, limit, "u64_incarnation_start"),
+            .capacity_slack = try configJsonInt(usize, limit, "capacity_slack"),
+        },
+        else => return error.InvalidShadowConfigJson,
+    };
+    return out;
+}
+
 pub const default_id_buffer_len: usize = 256;
 
 pub const default_detail_buffer_len: usize = 512;
@@ -248,6 +305,8 @@ pub fn SeededRunResult(comptime Action: type) type {
             try RunSummary.writeJsonOptSeed(writer, self.summary.shadow_seed);
             try writer.print(",\"trace_len\":{d},\"summary\":", .{self.steps.len});
             try self.summary.writeJson(writer);
+            try writer.writeAll(",\"trace\":");
+            try trace.writeTraceJson(Action, writer, self.steps);
             try writer.writeByte('}');
         }
     };
@@ -1622,6 +1681,26 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             tracker: *PropertyTracker(Model),
         ) RunSummary {
             return runTraceInternal(steps, config, tracker, null);
+        }
+
+        pub fn replaySbtr(
+            allocator: std.mem.Allocator,
+            sbtr_bytes: []const u8,
+            config: ShadowConfig,
+        ) trace.TraceDecodeError!RunSummary {
+            const steps = try trace.decodeTrace(Action, allocator, sbtr_bytes);
+            defer allocator.free(steps);
+            return runTrace(steps, config);
+        }
+
+        pub fn replaySbtrBase64(
+            allocator: std.mem.Allocator,
+            sbtr_base64: []const u8,
+            config: ShadowConfig,
+        ) (trace.TraceDecodeError || error{InvalidTraceBase64})!RunSummary {
+            const steps = try trace.decodeTraceBase64(Action, allocator, sbtr_base64);
+            defer allocator.free(steps);
+            return runTrace(steps, config);
         }
 
         pub fn runCorpus(

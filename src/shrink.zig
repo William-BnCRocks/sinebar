@@ -149,6 +149,29 @@ pub const FailureSignature = struct {
         }
         try writer.writeByte('}');
     }
+
+    pub fn matchesJson(self: FailureSignature, value: std.json.Value) bool {
+        if (value != .object) return false;
+        const obj = value.object;
+        const strings = [_]struct { []const u8, []const u8 }{
+            .{ "failure_kind", @tagName(self.failure_kind) },
+            .{ "origin", @tagName(self.origin) },
+            .{ "failed_invariant_id", self.failed_invariant_id },
+            .{ "error_code", self.error_code },
+            .{ "expected_error_code", self.expected_error_code },
+        };
+        for (strings) |entry| {
+            const field = obj.get(entry[0]) orelse return false;
+            if (field != .string or !std.mem.eql(u8, field.string, entry[1])) return false;
+        }
+        const oom = obj.get("oom_injected") orelse return false;
+        if (oom != .bool or oom.bool != self.oom_injected) return false;
+        const exit = obj.get("exit_code") orelse return false;
+        return if (self.exit_code) |code|
+            exit == .integer and exit.integer == code
+        else
+            exit == .null;
+    }
 };
 
 pub const ShrinkConfig = struct {
@@ -231,6 +254,8 @@ pub fn ShrinkResult(comptime Action: type) type {
             } else {
                 try writer.writeAll("null");
             }
+            try writer.writeAll(",\"trace\":");
+            try trace.writeTraceJson(Action, writer, self.steps);
             try writer.writeByte('}');
         }
     };
@@ -2203,7 +2228,7 @@ test "shrink: FailureSignature and ShrinkResult writeSummary and writeJson produ
     try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "original_len=20 shrunk_len=3") != null);
     try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "rejected_other_signature=2") != null);
 
-    var json_buf: [512]u8 = undefined;
+    var json_buf: [2048]u8 = undefined;
     var jw = std.Io.Writer.fixed(&json_buf);
     try res.writeJson(&jw);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, jw.buffered(), .{});
@@ -2431,4 +2456,41 @@ test "shrink: alternate-failure deduplication confirms exact equality on hash64 
         }
     };
     try std.testing.checkAllAllocationFailures(alloc, OomCollisionCase.run, .{&original});
+}
+
+test "shrink: ShrinkResult JSON carries steps that replay to a signature matching the JSON" {
+    const alloc = std.testing.allocator;
+    const Action = union(enum) { add: u32, noop };
+    const Step = trace.TraceStep(Action);
+    const Oracle = struct {
+        fn run(_: void, steps: []const Step) ?FailureSignature {
+            var sum: u64 = 0;
+            for (steps) |step| {
+                sum += step.monoDeltaNs();
+                switch (step.action) {
+                    .add => |v| sum += v,
+                    .noop => {},
+                }
+            }
+            return if (sum >= 50) .{ .failure_kind = .invariant_violation, .origin = .sut, .failed_invariant_id = "sum_bound" } else null;
+        }
+    };
+    const original = [_]Step{ .init(.noop), .init(.{ .add = 30 }), .withFault(.noop, .withClock(9, 0)), .init(.{ .add = 25 }), .init(.noop) };
+    var res = try shrinkTrace(Action, alloc, &original, null, .{}, {}, Oracle.run);
+    defer res.deinit(alloc);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try res.writeJson(&out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const decoded = try trace.decodeTraceBase64(Action, alloc, obj.get("trace").?.object.get("sbtr_base64").?.string);
+    defer alloc.free(decoded);
+    try std.testing.expectEqual(res.shrunk_len, decoded.len);
+    const replayed = Oracle.run({}, decoded).?;
+    try std.testing.expect(replayed.eql(res.signature));
+    try std.testing.expect(replayed.matchesJson(obj.get("signature").?));
+    var other = replayed;
+    other.exit_code = 1;
+    try std.testing.expect(!other.matchesJson(obj.get("signature").?));
 }

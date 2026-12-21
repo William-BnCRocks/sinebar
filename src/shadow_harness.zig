@@ -6,9 +6,9 @@ const shadow = @import("shadow.zig");
 
 pub const sut_clock_mutation_hint = "SUT mutated env.clock; treat env.clock as read-only and drive clock advances or wall jumps via TraceStep.fault_plan";
 
-fn emitReportLine(line: []const u8) void {
+fn emitReport(text: []const u8) void {
     if (comptime builtin.os.tag != .freestanding) {
-        std.debug.print("{s}\n", .{line});
+        std.debug.print("{s}", .{text});
     }
 }
 
@@ -55,11 +55,20 @@ pub const HarnessError = error{OutOfMemory} || std.Io.Writer.Error;
 pub const HarnessInconclusiveReason = enum {
     none,
     planted_bug_survived,
+    planted_startup_failure,
     planted_bug_shrink_failed,
     insufficient_clean_budget,
     unsatisfied_properties,
     blind_projection_fields,
     excessive_rejections,
+};
+
+pub const harness_verdict_schema = "sinebar.harness_verdict.v2";
+
+pub const ReproInfo = struct {
+    shadow_config: shadow.ShadowConfig,
+    shrunk: bool = false,
+    shrink_error: []const u8 = "",
 };
 
 pub const HarnessConfig = struct {
@@ -73,6 +82,7 @@ pub const HarnessConfig = struct {
     shrink_config: shrink.ShrinkConfig = .{},
     planted_expected_kind: ?shadow.FailureKind = null,
     planted_expected_invariant: ?[]const u8 = null,
+    planted_expect_startup_failure: bool = false,
     require_all_properties: bool = true,
     audit_sensitivity: bool = true,
     require_sensitive_projection: bool = true,
@@ -199,6 +209,87 @@ fn writeOptSeedJson(writer: *std.Io.Writer, seed: ?u64) std.Io.Writer.Error!void
     }
 }
 
+fn writeReproJson(
+    comptime Action: type,
+    writer: *std.Io.Writer,
+    repro: ?ReproInfo,
+    steps: []const trace.TraceStep(Action),
+) std.Io.Writer.Error!void {
+    const info = repro orelse return writer.writeAll("null");
+    try writer.print("{{\"shrunk\":{any},\"shrink_error\":", .{info.shrunk});
+    if (info.shrink_error.len > 0) {
+        try trace.writeJsonString(writer, info.shrink_error);
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeAll(",\"shadow_config\":");
+    try shadow.writeShadowConfigJson(writer, info.shadow_config);
+    try writer.writeAll(",\"trace\":");
+    try trace.writeTraceJson(Action, writer, steps);
+    try writer.writeByte('}');
+}
+
+pub const VerdictSide = enum { planted, clean };
+
+pub const VerdictReplay = struct {
+    summary: shadow.RunSummary,
+    reproduced: bool,
+};
+
+pub const VerdictReplayError = trace.TraceDecodeError || error{
+    InvalidTraceBase64,
+    InvalidShadowConfigJson,
+    InvalidVerdictJson,
+    UnsupportedVerdictSchema,
+    VerdictHasNoRepro,
+};
+
+fn verdictField(value: std.json.Value, name: []const u8) error{InvalidVerdictJson}!std.json.Value {
+    if (value != .object) return error.InvalidVerdictJson;
+    return value.object.get(name) orelse error.InvalidVerdictJson;
+}
+
+pub fn replayVerdictJson(
+    comptime Model: type,
+    comptime Sut: type,
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    verdict_json: []const u8,
+    side: VerdictSide,
+    base_config: shadow.ShadowConfig,
+) VerdictReplayError!VerdictReplay {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, verdict_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidVerdictJson,
+    };
+    defer parsed.deinit();
+    const root = parsed.value;
+
+    const schema = try verdictField(root, "schema");
+    if (schema != .string) return error.InvalidVerdictJson;
+    if (!std.mem.eql(u8, schema.string, harness_verdict_schema)) return error.UnsupportedVerdictSchema;
+
+    const repro = try verdictField(root, switch (side) {
+        .planted => "planted_repro",
+        .clean => "clean_repro",
+    });
+    if (repro == .null) return error.VerdictHasNoRepro;
+    const sbtr = try verdictField(try verdictField(repro, "trace"), "sbtr_base64");
+    if (sbtr == .null) return error.VerdictHasNoRepro;
+    if (sbtr != .string) return error.InvalidVerdictJson;
+    const config = try shadow.applyShadowConfigJson(base_config, try verdictField(repro, "shadow_config"));
+    const recorded = switch (side) {
+        .planted => try verdictField(root, "planted_signature"),
+        .clean => try verdictField(try verdictField(root, "clean_failure"), "signature"),
+    };
+
+    const summary = try shadow.ShadowRunner(Model, Sut, Action).replaySbtrBase64(allocator, sbtr.string, config);
+    return .{
+        .summary = summary,
+        .reproduced = if (summary.signature()) |sig| sig.matchesJson(recorded) else false,
+    };
+}
+
 pub fn HarnessResult(comptime CleanModel: type, comptime Action: type) type {
     const CleanState = if (@hasDecl(CleanModel, "State")) CleanModel.State else CleanModel;
     return struct {
@@ -213,6 +304,7 @@ pub fn HarnessResult(comptime CleanModel: type, comptime Action: type) type {
         planted_shrunk_len: usize = 0,
         planted_signature: ?shadow.FailureSignature = null,
         planted_shrunk_steps: []trace.TraceStep(Action) = &.{},
+        planted_repro: ?ReproInfo = null,
         clean_seeds_run: usize = 0,
         clean_steps_executed: usize = 0,
         clean_expected_rejections: usize = 0,
@@ -223,6 +315,7 @@ pub fn HarnessResult(comptime CleanModel: type, comptime Action: type) type {
         clean_shrunk_len: usize = 0,
         clean_failure: ?shadow.FailureInfo = null,
         clean_shrunk_steps: []trace.TraceStep(Action) = &.{},
+        clean_repro: ?ReproInfo = null,
         rejection_rate_bps: u16 = 0,
         action_has_fuzz_bounds: bool = actionHasFuzzBounds(Action),
         properties: shadow.PropertyTracker(CleanModel) = .{},
@@ -300,11 +393,91 @@ pub fn HarnessResult(comptime CleanModel: type, comptime Action: type) type {
             return self.writeSummary(writer);
         }
 
+        fn writeReproText(
+            writer: *std.Io.Writer,
+            side: VerdictSide,
+            seed: ?u64,
+            signature: ?shadow.FailureSignature,
+            repro: ?ReproInfo,
+            original_len: usize,
+            steps: []const trace.TraceStep(Action),
+        ) std.Io.Writer.Error!void {
+            const name = @tagName(side);
+            if (seed) |s| try writer.print("  {s} seed={d}\n", .{ name, s });
+            if (signature) |sig| try writer.print("  {s} signature: {f}\n", .{ name, sig });
+            const info = repro orelse return;
+            if (info.shrunk) {
+                try writer.print("  {s} steps ({d} shrunk from {d}):\n", .{ name, steps.len, original_len });
+            } else {
+                try writer.print("  {s} steps ({d}, not shrunk: {s}):\n", .{ name, steps.len, info.shrink_error });
+            }
+            for (steps, 0..) |step, i| {
+                try writer.print("    [{d}] ", .{i});
+                try trace.writeStepJson(Action, writer, step);
+                try writer.writeByte('\n');
+            }
+            try writer.print("  {s} shadow_config: ", .{name});
+            try shadow.writeShadowConfigJson(writer, info.shadow_config);
+            try writer.print("\n  {s} sbtr_base64: ", .{name});
+            trace.writeTraceBase64(Action, writer, steps) catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+                else => try writer.print("unavailable ({s})", .{@errorName(err)}),
+            };
+            try writer.writeByte('\n');
+        }
+
+        pub fn writeFailureReport(self: Self, writer: *std.Io.Writer, base_seed: u64) std.Io.Writer.Error!void {
+            try writer.print("sinebar harness={s} verdict={s} reason={s} base_seed={d}\n", .{
+                self.harness_name,
+                @tagName(self.verdict),
+                @tagName(self.inconclusive_reason),
+                base_seed,
+            });
+            if (self.clean_failure) |f| {
+                try writeReproText(
+                    writer,
+                    .clean,
+                    self.clean_failure_seed,
+                    f.signature,
+                    self.clean_repro,
+                    self.clean_original_len,
+                    self.clean_shrunk_steps,
+                );
+                if (f.mismatch_detail.len > 0) try writer.print("  clean mismatch before shrinking: {s}\n", .{f.mismatch_detail});
+            } else {
+                try writeReproText(
+                    writer,
+                    .planted,
+                    self.planted_failure_seed,
+                    self.planted_signature,
+                    self.planted_repro,
+                    self.planted_original_len,
+                    self.planted_shrunk_steps,
+                );
+            }
+            switch (self.inconclusive_reason) {
+                .unsatisfied_properties => if (self.properties.unreachedProperty()) |name| {
+                    try writer.print("  unreached property: {s}\n", .{name});
+                },
+                .blind_projection_fields => if (self.sensitivity) |sens| {
+                    try writer.writeAll("  sensitivity: ");
+                    try sens.writeSummary(writer);
+                    try writer.writeByte('\n');
+                },
+                .excessive_rejections => try writer.print(
+                    "  rejections: {d}/{d} steps ({d}bps)\n",
+                    .{ self.clean_expected_rejections, self.clean_steps_executed, self.rejection_rate_bps },
+                ),
+                else => {},
+            }
+            if (self.hint.len > 0) try writer.print("  hint: {s}\n", .{self.hint});
+        }
+
         pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             const opts = @import("sinebar_audit_options");
             const profile_name = @tagName(opts.audit_profile);
 
-            try writer.writeAll("{\"schema\":\"sinebar.harness_verdict.v1\",\"harness\":");
+            try writer.writeAll("{\"schema\":\"" ++ harness_verdict_schema ++ "\",\"harness\":");
             try trace.writeJsonString(writer, self.harness_name);
             try writer.writeAll(",\"verdict\":");
             try trace.writeJsonString(writer, @tagName(self.verdict));
@@ -326,6 +499,8 @@ pub fn HarnessResult(comptime CleanModel: type, comptime Action: type) type {
             } else {
                 try writer.writeAll("null");
             }
+            try writer.writeAll(",\"planted_repro\":");
+            try writeReproJson(Action, writer, self.planted_repro, self.planted_shrunk_steps);
             try writer.print(
                 ",\"clean_seeds_run\":{d},\"clean_steps_executed\":{d},\"clean_expected_rejections\":{d},\"clean_oom_injections\":{d},\"rejection_rate_bps\":{d},\"action_has_fuzz_bounds\":{any},\"clean_faults\":",
                 .{
@@ -349,6 +524,8 @@ pub fn HarnessResult(comptime CleanModel: type, comptime Action: type) type {
             } else {
                 try writer.writeAll("null");
             }
+            try writer.writeAll(",\"clean_repro\":");
+            try writeReproJson(Action, writer, self.clean_repro, self.clean_shrunk_steps);
             try writer.writeAll(",\"properties\":");
             try self.properties.writeJson(writer);
             try writer.writeAll(",\"sensitivity\":");
@@ -374,6 +551,10 @@ fn plantedMatchesExpected(sig: shadow.FailureSignature, config: HarnessConfig) b
     return true;
 }
 
+fn plantedStartupIsExpected(config: HarnessConfig) bool {
+    return config.planted_expect_startup_failure or config.planted_expected_kind == .startup_error;
+}
+
 fn emitResultReport(
     comptime CleanModel: type,
     comptime Action: type,
@@ -393,17 +574,24 @@ fn emitResultReport(
             .text => {
                 try result.writeSummary(writer);
                 try writer.writeByte('\n');
+                if (result.verdict != .survived) try result.writeFailureReport(writer, config.base_seed);
             },
         }
         return;
     }
 
-    if (fmt != .json) return;
+    if (fmt == .text and result.verdict == .survived) return;
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    result.writeJson(&out.writer) catch return error.OutOfMemory;
-    emitReportLine(out.written());
+    switch (fmt) {
+        .json => {
+            result.writeJson(&out.writer) catch return error.OutOfMemory;
+            out.writer.writeByte('\n') catch return error.OutOfMemory;
+        },
+        .text => result.writeFailureReport(&out.writer, config.base_seed) catch return error.OutOfMemory,
+    }
+    emitReport(out.written());
 }
 
 pub fn verifyHarness(
@@ -439,6 +627,7 @@ pub fn verifyHarness(
     defer allocator.free(steps_buf);
 
     var planted_found = false;
+    var planted_startup_rejected = false;
     var seed_idx: usize = 0;
     while (seed_idx < planted_seeds) : (seed_idx += 1) {
         const seed = config.base_seed +% @as(u64, @intCast(seed_idx));
@@ -449,9 +638,26 @@ pub fn verifyHarness(
 
         const summary = PlantedRunner.runTrace(steps_buf, planted_shadow_cfg).withSeeds(seed, planted_shadow_cfg.seed);
         if (!summary.passed) {
-            const sig = summary.signature() orelse continue;
+            const failure = summary.failure orelse continue;
+            const sig = failure.signature;
+            if (failure.initial_state_failure and !plantedStartupIsExpected(config)) {
+                if (!planted_startup_rejected) {
+                    planted_startup_rejected = true;
+                    result.planted_failure_seed = seed;
+                    result.owned_planted_sig = try OwnedSignature.clone(allocator, sig);
+                    result.planted_signature = result.owned_planted_sig.?.sig;
+                    result.planted_repro = .{ .shadow_config = planted_shadow_cfg, .shrunk = true };
+                }
+                continue;
+            }
             if (!plantedMatchesExpected(sig, config)) continue;
 
+            if (result.owned_planted_sig) |*rejected| {
+                rejected.deinit(allocator);
+                result.owned_planted_sig = null;
+                result.planted_signature = null;
+                result.planted_repro = null;
+            }
             planted_found = true;
             result.planted_bug_killed = true;
             result.planted_failure_seed = seed;
@@ -472,6 +678,9 @@ pub fn verifyHarness(
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
+                    result.planted_shrunk_steps = try allocator.dupe(Step, failing_prefix);
+                    result.planted_shrunk_len = prefix_len;
+                    result.planted_repro = .{ .shadow_config = planted_shadow_cfg, .shrink_error = @errorName(err) };
                     result.verdict = .inconclusive;
                     result.inconclusive_reason = .planted_bug_shrink_failed;
                     result.hint = "planted bug failed to reproduce cleanly during shrinking; check for nondeterminism";
@@ -481,16 +690,22 @@ pub fn verifyHarness(
             };
             result.planted_shrunk_len = shrunk.shrunk_len;
             result.planted_shrunk_steps = shrunk.steps;
+            result.planted_repro = .{ .shadow_config = planted_shadow_cfg, .shrunk = true };
             shrunk.steps = &.{};
             shrunk.deinit(allocator);
             break;
         }
     }
 
-    if (!planted_found) {
+    if (!planted_found and config.steps_per_seed > 0) {
         result.verdict = .inconclusive;
-        result.inconclusive_reason = .planted_bug_survived;
-        result.hint = "planted bug survived all verification seeds; strengthen invariants, projection, or step generator";
+        if (planted_startup_rejected) {
+            result.inconclusive_reason = .planted_startup_failure;
+            result.hint = "planted SUT failed before its first step, so no step-level bug was detected; fix PlantedSut.init or its initial projection, or set planted_expect_startup_failure if the startup failure is the planted bug";
+        } else {
+            result.inconclusive_reason = .planted_bug_survived;
+            result.hint = "planted bug survived all verification seeds; strengthen invariants, projection, or step generator";
+        }
         try emitResultReport(CleanModel, Action, allocator, config, result);
         return result;
     }
@@ -551,11 +766,19 @@ pub fn verifyHarness(
                     var shrunk = shrunk_val;
                     result.clean_shrunk_len = shrunk.shrunk_len;
                     result.clean_shrunk_steps = shrunk.steps;
+                    result.clean_repro = .{ .shadow_config = config.shadow_config, .shrunk = true };
                     shrunk.steps = &.{};
                     shrunk.deinit(allocator);
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
+                    else => {
+                        result.clean_shrunk_steps = try allocator.dupe(Step, failing_prefix);
+                        result.clean_shrunk_len = prefix_len;
+                        result.clean_repro = .{ .shadow_config = config.shadow_config, .shrink_error = @errorName(err) };
+                        if (result.hint.len == 0) {
+                            result.hint = "clean failure did not reproduce during shrinking; the embedded trace is the unshrunk failing prefix, check for nondeterminism";
+                        }
+                    },
                 }
             }
 

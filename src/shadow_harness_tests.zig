@@ -112,7 +112,7 @@ test "verifyHarness certifies dual-polarity survived verdict and emits parseable
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
-    try std.testing.expectEqualStrings("sinebar.harness_verdict.v1", obj.get("schema").?.string);
+    try std.testing.expectEqualStrings("sinebar.harness_verdict.v2", obj.get("schema").?.string);
     try std.testing.expectEqualStrings("counter_dual", obj.get("harness").?.string);
     try std.testing.expectEqualStrings("survived", obj.get("verdict").?.string);
     try std.testing.expectEqualStrings("none", obj.get("inconclusive_reason").?.string);
@@ -652,4 +652,323 @@ test "verifyHarness propagates report_writer errors without leaking" {
             .report_writer = &text_writer,
         }, {}, Gen.next),
     );
+}
+
+const FaultCounterHarness = struct {
+    const Action = union(enum) {
+        add: u32,
+        hold,
+    };
+    const Model = struct {
+        pub const State = struct { total: u32 = 0, now: u64 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, clock: *const env.VirtualClock, a: Action) void {
+            switch (a) {
+                .add => |v| s.total +|= v,
+                .hold => {},
+            }
+            s.now = clock.mono_ns;
+        }
+    };
+    const Sut = struct {
+        total: u32 = 0,
+        now: u64 = 0,
+        base: u64,
+        pub fn init(e: *env.Env) @This() {
+            return .{ .base = e.clock.mono_ns };
+        }
+        pub fn step(self: *@This(), e: *env.Env, a: Action) void {
+            switch (a) {
+                .add => |v| self.total +|= v,
+                .hold => {},
+            }
+            self.now = e.clock.mono_ns;
+            if (self.now - self.base >= 100 and self.total >= 10) self.total += 1;
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return .{ .total = self.total, .now = self.now };
+        }
+    };
+    const Gen = struct {
+        fn next(_: void, prng: *std.Random.SplitMix64, _: usize) trace.TraceStep(Action) {
+            const action: Action = if (prng.next() % 3 == 0) .hold else .{ .add = @intCast(prng.next() % 5) };
+            return .withFault(action, env.StepFaultPlan.withClock(prng.next() % 40, 0));
+        }
+    };
+
+    fn runJson(alloc: std.mem.Allocator, out: *std.Io.Writer, shadow_cfg: shadow.ShadowConfig) !shadow_harness.HarnessResult(Model, Action) {
+        return shadow_harness.verifyHarness(Model, Sut, Model, Sut, Action, alloc, .{
+            .name = "repro_payload",
+            .planted_seeds = 4,
+            .clean_seeds = 4,
+            .steps_per_seed = 32,
+            .shadow_config = shadow_cfg,
+            .report_format_override = .json,
+            .report_writer = out,
+        }, {}, Gen.next);
+    }
+};
+
+test "verdict JSON v2 alone replays both shrunk failures to the recorded FailureSignature" {
+    const alloc = std.testing.allocator;
+    const H = FaultCounterHarness;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var res = try H.runJson(alloc, &out.writer, .{ .seed = 77, .check_initial_state = false, .initial_mono_ns = 5_000 });
+    defer res.deinit(alloc);
+    try std.testing.expectEqual(shadow_harness.HarnessVerdict.killed, res.verdict);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const repro = root.get("clean_repro").?.object;
+    try std.testing.expect(repro.get("shrunk").?.bool);
+    const trace_obj = repro.get("trace").?.object;
+    const json_steps = trace_obj.get("steps").?.array.items;
+    try std.testing.expectEqual(res.clean_shrunk_len, json_steps.len);
+    try std.testing.expect(json_steps.len > 0);
+    var fault_steps: usize = 0;
+    for (json_steps) |step| {
+        if (step.object.get("fault_plan").? == .object) fault_steps += 1;
+    }
+    try std.testing.expect(fault_steps > 0);
+    var hash_buf: [18]u8 = undefined;
+    const expected_hash = try std.fmt.bufPrint(&hash_buf, "0x{x:0>16}", .{trace.actionSchemaHash(H.Action)});
+    try std.testing.expectEqualStrings(expected_hash, trace_obj.get("action_schema_hash").?.string);
+
+    const decoded = try trace.decodeTraceBase64(H.Action, alloc, trace_obj.get("sbtr_base64").?.string);
+    defer alloc.free(decoded);
+    const Runner = shadow.ShadowRunner(H.Model, H.Sut, H.Action);
+    const config = try shadow.applyShadowConfigJson(.{}, repro.get("shadow_config").?);
+    try std.testing.expectEqual(@as(u64, 77), config.seed);
+    try std.testing.expectEqual(@as(u64, 5_000), config.initial_mono_ns);
+    const direct = Runner.runTrace(decoded, config);
+    try std.testing.expect(direct.signature().?.eql(res.clean_failure.?.signature));
+
+    for ([_]shadow_harness.VerdictSide{ .planted, .clean }) |side| {
+        const replay = try shadow_harness.replayVerdictJson(H.Model, H.Sut, H.Action, alloc, out.written(), side, .{});
+        try std.testing.expect(replay.reproduced);
+        const want = switch (side) {
+            .planted => res.planted_signature.?,
+            .clean => res.clean_failure.?.signature,
+        };
+        try std.testing.expect(replay.summary.signature().?.eql(want));
+    }
+}
+
+test "replayVerdictJson rejects older schemas, missing repros and mismatched failures" {
+    const alloc = std.testing.allocator;
+    const H = FaultCounterHarness;
+    const FixedSut = struct {
+        inner: H.Model.State = .{},
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), e: *env.Env, a: H.Action) void {
+            H.Model.step(&self.inner, &e.clock, a);
+        }
+        pub fn projectToModel(self: *const @This()) H.Model.State {
+            return self.inner;
+        }
+    };
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var res = try H.runJson(alloc, &out.writer, .{});
+    defer res.deinit(alloc);
+
+    const fixed = try shadow_harness.replayVerdictJson(H.Model, FixedSut, H.Action, alloc, out.written(), .clean, .{});
+    try std.testing.expect(fixed.summary.passed);
+    try std.testing.expect(!fixed.reproduced);
+
+    const OtherAction = union(enum) { add: u16, hold };
+    const OtherModel = struct {
+        pub const State = struct { n: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(_: *State, _: OtherAction) void {}
+    };
+    const OtherSut = struct {
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(_: *@This(), _: OtherAction) void {}
+        pub fn projectToModel(_: *const @This()) OtherModel.State {
+            return .{};
+        }
+    };
+    try std.testing.expectError(
+        error.ActionSchemaMismatch,
+        shadow_harness.replayVerdictJson(OtherModel, OtherSut, OtherAction, alloc, out.written(), .clean, .{}),
+    );
+    try std.testing.expectError(
+        error.UnsupportedVerdictSchema,
+        shadow_harness.replayVerdictJson(H.Model, H.Sut, H.Action, alloc, "{\"schema\":\"sinebar.harness_verdict.v1\"}", .clean, .{}),
+    );
+    try std.testing.expectError(
+        error.VerdictHasNoRepro,
+        shadow_harness.replayVerdictJson(H.Model, H.Sut, H.Action, alloc, "{\"schema\":\"sinebar.harness_verdict.v2\",\"clean_repro\":null}", .clean, .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidVerdictJson,
+        shadow_harness.replayVerdictJson(H.Model, H.Sut, H.Action, alloc, "{", .clean, .{}),
+    );
+}
+
+test "a clean failure that shrinking cannot reproduce still embeds its unshrunk prefix" {
+    const alloc = std.testing.allocator;
+    const H = FaultCounterHarness;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const PlantedSut = struct {
+        inner: H.Model.State = .{},
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), e: *env.Env, a: H.Action) void {
+            H.Model.step(&self.inner, &e.clock, a);
+            self.inner.total += 1;
+        }
+        pub fn projectToModel(self: *const @This()) H.Model.State {
+            return self.inner;
+        }
+    };
+    const FlakySut = struct {
+        inner: H.Model.State = .{},
+        var failures: usize = 0;
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), e: *env.Env, a: H.Action) void {
+            H.Model.step(&self.inner, &e.clock, a);
+            if (failures == 0) {
+                failures = 1;
+                self.inner.total += 1;
+            }
+        }
+        pub fn projectToModel(self: *const @This()) H.Model.State {
+            return self.inner;
+        }
+    };
+    FlakySut.failures = 0;
+    var res = try shadow_harness.verifyHarness(H.Model, FlakySut, H.Model, PlantedSut, H.Action, alloc, .{
+        .planted_seeds = 1,
+        .clean_seeds = 1,
+        .steps_per_seed = 8,
+        .report_format_override = .json,
+        .report_writer = &out.writer,
+    }, {}, H.Gen.next);
+    defer res.deinit(alloc);
+    try std.testing.expectEqual(shadow_harness.HarnessVerdict.killed, res.verdict);
+    try std.testing.expect(!res.clean_repro.?.shrunk);
+    try std.testing.expectEqualStrings("FailureNotReproduced", res.clean_repro.?.shrink_error);
+    try std.testing.expectEqual(res.clean_original_len, res.clean_shrunk_steps.len);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"shrink_error\":\"FailureNotReproduced\"") != null);
+}
+
+const StartupPlantedHarness = struct {
+    const Action = enum { inc };
+    const Model = struct {
+        pub const State = struct { n: u16 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: Action) void {
+            s.n +|= 1;
+        }
+    };
+    fn SutWith(comptime mode: enum { clean, init_error, bad_initial_projection }) type {
+        return struct {
+            n: u16 = if (mode == .bad_initial_projection) 7 else 0,
+            pub fn init() error{PortInUse}!@This() {
+                if (mode == .init_error) return error.PortInUse;
+                return .{};
+            }
+            pub fn step(self: *@This(), _: Action) void {
+                self.n +|= 1;
+            }
+            pub fn projectToModel(self: *const @This()) Model.State {
+                return .{ .n = self.n };
+            }
+        };
+    }
+    fn next(_: void, _: *std.Random.SplitMix64, _: usize) trace.TraceStep(Action) {
+        return .init(.inc);
+    }
+    fn verify(comptime Planted: type, config: shadow_harness.HarnessConfig) !shadow_harness.HarnessResult(Model, Action) {
+        return shadow_harness.verifyHarness(Model, SutWith(.clean), Model, Planted, Action, std.testing.allocator, config, {}, next);
+    }
+};
+
+test "a PlantedSut.init error or bad initial projection is inconclusive, not a planted kill" {
+    const alloc = std.testing.allocator;
+    const H = StartupPlantedHarness;
+    const base: shadow_harness.HarnessConfig = .{
+        .planted_seeds = 3,
+        .clean_seeds = 2,
+        .steps_per_seed = 4,
+        .emit_report = false,
+    };
+
+    var init_error = try H.verify(H.SutWith(.init_error), base);
+    defer init_error.deinit(alloc);
+    try std.testing.expectEqual(shadow_harness.HarnessVerdict.inconclusive, init_error.verdict);
+    try std.testing.expectEqual(shadow_harness.HarnessInconclusiveReason.planted_startup_failure, init_error.inconclusive_reason);
+    try std.testing.expect(!init_error.planted_bug_killed);
+    try std.testing.expectEqualStrings("PortInUse", init_error.planted_signature.?.error_code);
+
+    var bad_projection = try H.verify(H.SutWith(.bad_initial_projection), base);
+    defer bad_projection.deinit(alloc);
+    try std.testing.expectEqual(shadow_harness.HarnessInconclusiveReason.planted_startup_failure, bad_projection.inconclusive_reason);
+
+    var loose = base;
+    loose.planted_expected_kind = .state_mismatch;
+    var by_kind_only = try H.verify(H.SutWith(.bad_initial_projection), loose);
+    defer by_kind_only.deinit(alloc);
+    try std.testing.expectEqual(shadow_harness.HarnessInconclusiveReason.planted_startup_failure, by_kind_only.inconclusive_reason);
+
+    var expected_kind = base;
+    expected_kind.planted_expected_kind = .startup_error;
+    var explicit_kind = try H.verify(H.SutWith(.init_error), expected_kind);
+    defer explicit_kind.deinit(alloc);
+    try explicit_kind.expectSurvived();
+
+    var expected_flag = base;
+    expected_flag.planted_expect_startup_failure = true;
+    var explicit_flag = try H.verify(H.SutWith(.bad_initial_projection), expected_flag);
+    defer explicit_flag.deinit(alloc);
+    try explicit_flag.expectSurvived();
+}
+
+test "text failure reports name the seed, signature, steps and replayable trace" {
+    const alloc = std.testing.allocator;
+    const H = FaultCounterHarness;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var res = try shadow_harness.verifyHarness(H.Model, H.Sut, H.Model, H.Sut, H.Action, alloc, .{
+        .name = "text_report",
+        .planted_seeds = 4,
+        .clean_seeds = 4,
+        .steps_per_seed = 32,
+        .report_format_override = .text,
+        .report_writer = &out.writer,
+    }, {}, H.Gen.next);
+    defer res.deinit(alloc);
+    const text = out.written();
+    const seed_line = try std.fmt.allocPrint(alloc, "clean seed={d}\n", .{res.clean_failure_seed.?});
+    defer alloc.free(seed_line);
+    try std.testing.expect(std.mem.find(u8, text, seed_line) != null);
+    const sig_line = try std.fmt.allocPrint(alloc, "clean signature: {f}\n", .{res.clean_failure.?.signature});
+    defer alloc.free(sig_line);
+    try std.testing.expect(std.mem.find(u8, text, sig_line) != null);
+    try std.testing.expect(std.mem.find(u8, text, "[0] {\"action\":") != null);
+
+    const marker = "clean sbtr_base64: ";
+    const start = std.mem.find(u8, text, marker).? + marker.len;
+    const end = std.mem.findScalarPos(u8, text, start, '\n').?;
+    const Runner = shadow.ShadowRunner(H.Model, H.Sut, H.Action);
+    const replay = try Runner.replaySbtrBase64(alloc, text[start..end], .{});
+    try std.testing.expect(replay.signature().?.eql(res.clean_failure.?.signature));
 }

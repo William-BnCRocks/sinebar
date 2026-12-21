@@ -562,6 +562,15 @@ pub fn decodeStep(comptime Action: type, bytes: []const u8) TraceError!TraceStep
     };
 }
 
+fn encodeHeader(comptime Action: type, step_count: u32) [header_byte_len]u8 {
+    var out: [header_byte_len]u8 = undefined;
+    out[0..4].* = magic;
+    std.mem.writeInt(u16, out[4..6], current_format_version, .little);
+    std.mem.writeInt(u64, out[6..14], actionSchemaHash(Action), .little);
+    std.mem.writeInt(u32, out[14..18], step_count, .little);
+    return out;
+}
+
 pub fn encodeTraceInto(
     comptime Action: type,
     steps: []const TraceStep(Action),
@@ -571,19 +580,8 @@ pub fn encodeTraceInto(
     if (steps.len > std.math.maxInt(u32)) return error.TooManyTraceSteps;
 
     var list = std.ArrayList(u8).initBuffer(out_buf);
-    list.appendSliceBounded(&magic) catch return error.BufferTooSmall;
-
-    var u16_buf: [2]u8 = undefined;
-    std.mem.writeInt(u16, &u16_buf, current_format_version, .little);
-    list.appendSliceBounded(&u16_buf) catch return error.BufferTooSmall;
-
-    var u64_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &u64_buf, actionSchemaHash(Action), .little);
-    list.appendSliceBounded(&u64_buf) catch return error.BufferTooSmall;
-
-    var u32_buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &u32_buf, @intCast(steps.len), .little);
-    list.appendSliceBounded(&u32_buf) catch return error.BufferTooSmall;
+    const header = encodeHeader(Action, @intCast(steps.len));
+    list.appendSliceBounded(&header) catch return error.BufferTooSmall;
 
     for (steps) |step| {
         const len_pos = list.items.len;
@@ -746,6 +744,193 @@ pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Erro
         }
     }
     try writer.writeByte('"');
+}
+
+fn writeJsonInt(comptime T: type, writer: *std.Io.Writer, value: T) std.Io.Writer.Error!void {
+    const quoted = T == usize or T == isize or @typeInfo(T).int.bits > 53;
+    try writer.print(if (quoted) "\"{d}\"" else "{d}", .{value});
+}
+
+pub fn writeJsonValue(comptime T: type, writer: *std.Io.Writer, value: T) std.Io.Writer.Error!void {
+    comptime validateActionType(T);
+    switch (@typeInfo(T)) {
+        .void => try writer.writeAll("{}"),
+        .bool => try writer.writeAll(if (value) "true" else "false"),
+        .int => try writeJsonInt(T, writer, value),
+        .float => if (std.math.isFinite(value))
+            try writer.print("{e}", .{value})
+        else
+            try writer.print("\"{d}\"", .{value}),
+        .optional => |opt| if (value) |payload|
+            try writeJsonValue(opt.child, writer, payload)
+        else
+            try writer.writeAll("null"),
+        .array => |arr| {
+            try writer.writeByte('[');
+            for (value, 0..) |elem, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writeJsonValue(arr.child, writer, elem);
+            }
+            try writer.writeByte(']');
+        },
+        .@"enum" => try writeJsonString(writer, @tagName(value)),
+        .@"struct" => |st| {
+            try writer.writeByte('{');
+            inline for (st.field_names, st.field_types, 0..) |fname, FieldT, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writeJsonString(writer, fname);
+                try writer.writeByte(':');
+                try writeJsonValue(FieldT, writer, @field(value, fname));
+            }
+            try writer.writeByte('}');
+        },
+        .@"union" => switch (value) {
+            inline else => |payload, active_tag| {
+                try writer.writeByte('{');
+                try writeJsonString(writer, @tagName(active_tag));
+                try writer.writeByte(':');
+                try writeJsonValue(@TypeOf(payload), writer, payload);
+                try writer.writeByte('}');
+            },
+        },
+        else => unreachable,
+    }
+}
+
+fn writeRawTagJson(comptime E: type, writer: *std.Io.Writer, raw: u8) std.Io.Writer.Error!void {
+    if (std.enums.fromInt(E, raw)) |known| {
+        try writeJsonString(writer, @tagName(known));
+    } else {
+        try writer.print("{d}", .{raw});
+    }
+}
+
+pub fn writeFaultPlanJson(writer: *std.Io.Writer, plan: env.StepFaultPlan) std.Io.Writer.Error!void {
+    if (std.mem.eql(u8, &plan.toBytes(), &env.StepFaultPlan.none.toBytes())) {
+        return writer.writeAll("null");
+    }
+    try writer.print(
+        "{{\"mono_delta_ns\":\"{d}\",\"wall_delta_ns\":\"{d}\",\"oom_on_nth_alloc\":",
+        .{ plan.mono_delta_ns, plan.wall_delta_ns },
+    );
+    if (plan.oomIndex()) |nth| {
+        try writer.print("{d}", .{nth});
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeAll(",\"stream\":{\"kind\":");
+    try writeRawTagJson(env.StreamFaultKind, writer, plan.stream_fault_kind);
+    try writer.writeAll(",\"channel\":");
+    try writeRawTagJson(env.StreamChannel, writer, plan.stream_channel);
+    try writer.print(
+        ",\"target_op\":{d},\"max_bytes\":{d}}},\"disk\":{{\"kind\":",
+        .{ plan.stream_target_op, plan.stream_max_bytes },
+    );
+    try writeRawTagJson(env.DiskFaultKind, writer, plan.disk_fault_kind);
+    try writer.print(
+        ",\"target_op\":{d},\"max_bytes\":{d}}}}}",
+        .{ plan.disk_target_op, plan.disk_max_bytes },
+    );
+}
+
+pub fn writeStepJson(
+    comptime Action: type,
+    writer: *std.Io.Writer,
+    step: TraceStep(Action),
+) std.Io.Writer.Error!void {
+    try writer.writeAll("{\"action\":");
+    try writeJsonValue(Action, writer, step.action);
+    try writer.writeAll(",\"fault_plan\":");
+    try writeFaultPlanJson(writer, step.fault_plan);
+    try writer.writeByte('}');
+}
+
+const Base64Stream = struct {
+    writer: *std.Io.Writer,
+    pending: [3]u8 = undefined,
+    len: usize = 0,
+
+    fn write(self: *Base64Stream, bytes: []const u8) std.Io.Writer.Error!void {
+        for (bytes) |b| {
+            self.pending[self.len] = b;
+            self.len += 1;
+            if (self.len == self.pending.len) try self.finish();
+        }
+    }
+
+    fn finish(self: *Base64Stream) std.Io.Writer.Error!void {
+        if (self.len == 0) return;
+        var out: [4]u8 = undefined;
+        try self.writer.writeAll(std.base64.standard.Encoder.encode(&out, self.pending[0..self.len]));
+        self.len = 0;
+    }
+};
+
+pub fn writeTraceBase64(
+    comptime Action: type,
+    writer: *std.Io.Writer,
+    steps: []const TraceStep(Action),
+) (TraceError || std.Io.Writer.Error)!void {
+    if (steps.len > std.math.maxInt(u32)) return error.TooManyTraceSteps;
+    var stream: Base64Stream = .{ .writer = writer };
+    try stream.write(&encodeHeader(Action, @intCast(steps.len)));
+    for (steps) |step| {
+        var step_buf: [maxEncodedStepSize(Action)]u8 = undefined;
+        const encoded = try encodeStepInto(Action, step, &step_buf);
+        var len_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_buf, @intCast(encoded.len), .little);
+        try stream.write(&len_buf);
+        try stream.write(encoded);
+    }
+    try stream.finish();
+}
+
+pub fn decodeTraceBase64(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    text: []const u8,
+) (TraceDecodeError || error{InvalidTraceBase64})![]TraceStep(Action) {
+    const decoder = std.base64.standard.Decoder;
+    const byte_len = decoder.calcSizeForSlice(text) catch return error.InvalidTraceBase64;
+    const bytes = try allocator.alloc(u8, byte_len);
+    defer allocator.free(bytes);
+    decoder.decode(bytes, text) catch return error.InvalidTraceBase64;
+    return decodeTrace(Action, allocator, bytes);
+}
+
+fn stepsAreEncodable(comptime Action: type, steps: []const TraceStep(Action)) bool {
+    if (steps.len > std.math.maxInt(u32)) return false;
+    for (steps) |step| {
+        if (!isValidStepFaultPlanBytes(step.fault_plan.toBytes())) return false;
+    }
+    return true;
+}
+
+pub fn writeTraceJson(
+    comptime Action: type,
+    writer: *std.Io.Writer,
+    steps: []const TraceStep(Action),
+) std.Io.Writer.Error!void {
+    try writer.print(
+        "{{\"action_schema_hash\":\"0x{x:0>16}\",\"sbtr_format_version\":{d},\"step_count\":{d},\"steps\":[",
+        .{ actionSchemaHash(Action), current_format_version, steps.len },
+    );
+    for (steps, 0..) |step, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writeStepJson(Action, writer, step);
+    }
+    try writer.writeAll("],\"sbtr_base64\":");
+    if (stepsAreEncodable(Action, steps)) {
+        try writer.writeByte('"');
+        writeTraceBase64(Action, writer, steps) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+            else => unreachable,
+        };
+        try writer.writeByte('"');
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeByte('}');
 }
 
 pub const DecodeDiagnostic = struct {
@@ -1991,4 +2176,76 @@ test "trace: TraceError remains narrow for non-budget APIs while budget decoders
     try std.testing.expectEqual(TraceDecodeError, @typeInfo(@TypeOf(decodeTrace(Action, std.testing.allocator, &.{}))).error_union.error_set);
     try std.testing.expectEqual(TraceDecodeError, @typeInfo(@TypeOf(decodeTraceWithDiag(Action, std.testing.allocator, &.{}, null))).error_union.error_set);
     try std.testing.expectEqual(TraceDecodeError, @typeInfo(@TypeOf(decodeTraceWithBudget(Action, std.testing.allocator, &.{}, 0, null))).error_union.error_set);
+}
+
+test "writeTraceJson embeds every step losslessly and its base64 decodes to the encodeTrace bytes" {
+    const alloc = std.testing.allocator;
+    const Mode = enum { fast, slow };
+    const Action = union(enum) {
+        put: struct { key: u64, mode: ?Mode, bytes: [2]u8 },
+        scale: f32,
+        signed: i7,
+        reset,
+    };
+    const Step = TraceStep(Action);
+    const steps = [_]Step{
+        .init(.{ .put = .{ .key = std.math.maxInt(u64), .mode = .slow, .bytes = .{ 0, 255 } } }),
+        .withFault(.{ .scale = std.math.nan(f32) }, env.StepFaultPlan.withOom(3).andClock(9, -7)),
+        .withFault(.{ .scale = 1.5 }, .withStreamFault(.partial, 2, 11)),
+        .withFault(.{ .signed = -64 }, .withDiskFault(.torn_write, 1, 5)),
+        .init(.reset),
+    };
+
+    for (0..steps.len + 1) |count| {
+        const slice = steps[0..count];
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try writeTraceJson(Action, &out.writer, slice);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(@as(i64, @intCast(count)), obj.get("step_count").?.integer);
+        try std.testing.expectEqual(count, obj.get("steps").?.array.items.len);
+
+        const decoded = try decodeTraceBase64(Action, alloc, obj.get("sbtr_base64").?.string);
+        defer alloc.free(decoded);
+        const direct = try encodeTrace(Action, alloc, slice);
+        defer alloc.free(direct);
+        const reencoded = try encodeTrace(Action, alloc, decoded);
+        defer alloc.free(reencoded);
+        try std.testing.expectEqualSlices(u8, direct, reencoded);
+    }
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeTraceJson(Action, &out.writer, &steps);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("steps").?.array.items;
+    const put = items[0].object.get("action").?.object.get("put").?.object;
+    try std.testing.expectEqualStrings("18446744073709551615", put.get("key").?.string);
+    try std.testing.expectEqualStrings("slow", put.get("mode").?.string);
+    try std.testing.expect(items[0].object.get("fault_plan").? == .null);
+    const oom_plan = items[1].object.get("fault_plan").?.object;
+    try std.testing.expectEqual(@as(i64, 3), oom_plan.get("oom_on_nth_alloc").?.integer);
+    try std.testing.expectEqualStrings("-7", oom_plan.get("wall_delta_ns").?.string);
+    const stream = items[2].object.get("fault_plan").?.object.get("stream").?.object;
+    try std.testing.expectEqualStrings("partial", stream.get("kind").?.string);
+    const disk = items[3].object.get("fault_plan").?.object.get("disk").?.object;
+    try std.testing.expectEqualStrings("torn_write", disk.get("kind").?.string);
+
+    try std.testing.expectError(error.InvalidTraceBase64, decodeTraceBase64(Action, alloc, "U0JU!"));
+    try std.testing.expectError(error.TruncatedTrace, decodeTraceBase64(Action, alloc, "U0JU"));
+}
+
+test "writeTraceJson reports null sbtr_base64 for a fault plan that cannot be encoded" {
+    const Action = enum { tick };
+    var plan: env.StepFaultPlan = .none;
+    plan.disk_fault_kind = 0xEE;
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeTraceJson(Action, &out.writer, &.{.withFault(.tick, plan)});
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"kind\":238") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "\"sbtr_base64\":null}"));
 }
