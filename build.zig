@@ -35,6 +35,8 @@ pub const AuditMatrixOptions = struct {
     profile: AuditProfile = .smoke,
     report_format: ReportFormat = .text,
     fmt_paths: []const std.Build.LazyPath = &.{},
+    prerequisites: []const *std.Build.Step = &.{},
+    debug_gate: ?*std.Build.Step = null,
 };
 
 fn optimizeSuffix(mode: std.builtin.Optimize) []const u8 {
@@ -388,6 +390,54 @@ fn createConfiguredLegModule(
     return mod;
 }
 
+fn dependOnAll(step: *std.Build.Step, gates: []const *std.Build.Step) void {
+    for (gates) |gate| step.dependOn(gate);
+}
+
+fn gateHelperCompiles(
+    b: *std.Build,
+    leg_module: *std.Build.Module,
+    shared_imports: []const std.Build.Module.Import,
+    leg_optimize: std.builtin.Optimize,
+    gates: []const *std.Build.Step,
+) void {
+    var probe: std.Build.Step = .init(.{
+        .tag = std.Build.Step.TopLevel.base_tag,
+        .name = "audit-leg-helpers",
+        .owner = b,
+    });
+    var seen_modules: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    var pending_modules: std.ArrayList(*std.Build.Module) = .empty;
+    pending_modules.append(b.allocator, leg_module) catch @panic("OOM");
+    while (pending_modules.pop()) |mod| {
+        const entry = seen_modules.getOrPut(b.allocator, mod) catch @panic("OOM");
+        if (entry.found_existing) continue;
+        if (mod.root_source_file) |source| source.addStepDependencies(&probe);
+        var imports = mod.import_table.iterator();
+        next_import: while (imports.next()) |imp| {
+            if (mod == leg_module) {
+                for (shared_imports) |shared| {
+                    if (std.mem.eql(u8, shared.name, imp.key_ptr.*)) continue :next_import;
+                }
+            }
+            pending_modules.append(b.allocator, imp.value_ptr.*) catch @panic("OOM");
+        }
+    }
+
+    var seen_steps: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    var pending_steps: std.ArrayList(*std.Build.Step) = .empty;
+    pending_steps.appendSlice(b.allocator, probe.dependencies.items) catch @panic("OOM");
+    while (pending_steps.pop()) |step| {
+        const entry = seen_steps.getOrPut(b.allocator, step) catch @panic("OOM");
+        if (entry.found_existing) continue;
+        if (step.cast(std.Build.Step.Compile)) |compile| {
+            if (compile.root_module.optimize == leg_optimize) dependOnAll(step, gates);
+        } else {
+            pending_steps.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+        }
+    }
+}
+
 pub fn addAuditMatrix(
     b: *std.Build,
     parent_step: *std.Build.Step,
@@ -445,7 +495,19 @@ pub fn addAuditMatrix(
     else
         &[_]std.Build.Module.Import{};
 
-    for (opts.modes) |mode| {
+    if (opts.debug_gate == parent_step) {
+        @panic("addAuditMatrix: debug_gate must not be the parent step");
+    }
+
+    const ordered_modes = b.allocator.dupe(std.builtin.Optimize, opts.modes) catch @panic("OOM");
+    if (std.mem.findScalar(std.builtin.Optimize, ordered_modes, .debug)) |debug_idx| {
+        std.mem.swap(std.builtin.Optimize, &ordered_modes[0], &ordered_modes[debug_idx]);
+    }
+    var optimized_gates: std.ArrayList(*std.Build.Step) = .empty;
+    optimized_gates.appendSlice(b.allocator, opts.prerequisites) catch @panic("OOM");
+    if (opts.debug_gate) |gate| optimized_gates.append(b.allocator, gate) catch @panic("OOM");
+
+    for (ordered_modes) |mode| {
         const combined_imports = if (opts.make_imports) |make_fn| blk: {
             const leg_imports = make_fn(b, opts.target, mode);
             validateLegImports(b, opts.imports, leg_imports, opts.target, mode);
@@ -468,6 +530,16 @@ pub fn addAuditMatrix(
         });
         const run_tests = b.addRunArtifact(tests);
         parent_step.dependOn(&run_tests.step);
+        if (mode == .debug) {
+            if (opts.debug_gate) |gate| {
+                gate.dependOn(&run_tests.step);
+            } else {
+                optimized_gates.append(b.allocator, &run_tests.step) catch @panic("OOM");
+            }
+        } else {
+            dependOnAll(&tests.step, optimized_gates.items);
+            gateHelperCompiles(b, mod, opts.imports, mode, optimized_gates.items);
+        }
     }
 
     for (resolved_cross_targets, 0..) |cross_target, idx| {
@@ -493,6 +565,8 @@ pub fn addAuditMatrix(
         });
         _ = cross_tests.getEmittedBin();
         parent_step.dependOn(&cross_tests.step);
+        dependOnAll(&cross_tests.step, optimized_gates.items);
+        gateHelperCompiles(b, cross_mod, opts.imports, opts.cross_optimize, optimized_gates.items);
     }
 
     if (opts.fmt_paths.len > 0) {
@@ -502,6 +576,64 @@ pub fn addAuditMatrix(
         });
         parent_step.dependOn(&fmt_check.step);
     }
+}
+
+fn preferSelfHostedBackend(target: std.Build.ResolvedTarget) ?bool {
+    if (target.result.cpu.arch != .x86_64) return null;
+    return switch (target.result.os.tag) {
+        .windows, .linux => false,
+        else => null,
+    };
+}
+
+pub const FastTestOptions = struct {
+    name: []const u8 = "sinebar-fast-test",
+    root_source_file: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    filters: []const []const u8 = &.{},
+    imports: []const std.Build.Module.Import = &.{},
+    link_libc: ?bool = null,
+};
+
+pub fn addFastTest(
+    b: *std.Build,
+    parent_step: *std.Build.Step,
+    opts: FastTestOptions,
+) void {
+    const mod = b.createModule(.{
+        .root_source_file = opts.root_source_file,
+        .target = opts.target,
+        .optimize = .debug,
+        .link_libc = opts.link_libc,
+        .imports = opts.imports,
+    });
+    const use_llvm = if (opts.link_libc == true) null else preferSelfHostedBackend(opts.target);
+    const tests = b.addTest(.{
+        .name = opts.name,
+        .root_module = mod,
+        .filters = opts.filters,
+        .use_llvm = use_llvm,
+        .use_lld = use_llvm,
+    });
+
+    const wf = b.addWriteFiles();
+    const tool_exe = b.addExecutable(.{
+        .name = b.fmt("{s}-filter-tool", .{opts.name}),
+        .root_module = b.createModule(.{
+            .root_source_file = wf.add("test_filter_tool.zig", @embedFile("tools/test_filter_tool.zig")),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+        .use_llvm = preferSelfHostedBackend(b.graph.host),
+        .use_lld = preferSelfHostedBackend(b.graph.host),
+    });
+    const run_tool = b.addRunArtifact(tool_exe);
+    run_tool.setName(b.fmt("run fast tests {s}", .{opts.name}));
+    run_tool.addArtifactArg(tests);
+    run_tool.addArgs(opts.filters);
+    run_tool.expectExitCode(0);
+    run_tool.has_side_effects = true;
+    parent_step.dependOn(&run_tool.step);
 }
 
 pub const default_freestanding_targets = [_]std.Target.Query{
@@ -514,6 +646,7 @@ pub const ContractAuditOptions = struct {
     freestanding_modules: []const std.Build.Module.Import = &.{},
     freestanding_targets: []const std.Target.Query = &default_freestanding_targets,
     freestanding_optimize: std.builtin.Optimize = .safe,
+    prerequisites: []const *std.Build.Step = &.{},
 };
 
 pub fn addContractAudit(
@@ -617,6 +750,7 @@ pub fn addContractAudit(
                 .root_module = mod,
             });
             _ = obj.getEmittedBin();
+            dependOnAll(&obj.step, opts.prerequisites);
             parent_step.dependOn(&obj.step);
         }
     }
@@ -873,6 +1007,8 @@ pub fn addNoCommentsAudit(
     const tool_exe = b.addExecutable(.{
         .name = b.fmt("{s}-tool", .{opts.name}),
         .root_module = tool_mod,
+        .use_llvm = preferSelfHostedBackend(b.graph.host),
+        .use_lld = preferSelfHostedBackend(b.graph.host),
     });
     const run_tool = b.addRunArtifact(tool_exe);
     for (opts.paths) |p| {
@@ -895,9 +1031,17 @@ pub fn build(b: *std.Build) void {
         "Report output format for verification harnesses (text or json)",
     ) orelse .text;
 
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only tests whose name contains this text in test-fast and the test-<module> steps (repeatable; no match fails)",
+    ) orelse &.{};
+
     const default_options = b.addOptions();
     default_options.addOption(AuditProfile, "audit_profile", profile);
     default_options.addOption(ReportFormat, "report_format", report_format);
+
+    const default_options_mod = default_options.createModule();
 
     const sinebar_mod = b.addModule("sinebar", .{
         .root_source_file = b.path("src/root.zig"),
@@ -924,14 +1068,33 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         mod_test_root.addOptions("sinebar_audit_options", default_options);
+        const mod_step = b.step(spec.step_name, spec.description);
+        if (test_filters.len > 0) {
+            addFastTest(b, mod_step, .{
+                .name = b.fmt("{s}-filtered", .{spec.step_name}),
+                .root_source_file = b.path(spec.source_path),
+                .target = target,
+                .filters = test_filters,
+                .imports = &.{.{ .name = "sinebar_audit_options", .module = default_options_mod }},
+            });
+            continue;
+        }
         const mod_tests = b.addTest(.{
             .name = spec.step_name,
             .root_module = mod_test_root,
         });
         const run_mod_tests = b.addRunArtifact(mod_tests);
-        const mod_step = b.step(spec.step_name, spec.description);
         mod_step.dependOn(&run_mod_tests.step);
     }
+
+    const test_fast_step = b.step("test-fast", "Run src/ unit tests in Debug only; combine with -Dtest-filter=<text>");
+    addFastTest(b, test_fast_step, .{
+        .name = "sinebar-test-fast",
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .filters = test_filters,
+        .imports = &.{.{ .name = "sinebar_audit_options", .module = default_options_mod }},
+    });
 
     const example_alloc_mod = b.createModule(.{
         .root_source_file = b.path("examples/alloc_store.zig"),
@@ -1075,7 +1238,48 @@ pub fn build(b: *std.Build) void {
     });
     const run_audit_tool_tests = b.addRunArtifact(audit_tool_tests);
 
+    const test_filter_tool_tests = b.addTest(.{
+        .name = "sinebar-test-filter-tool-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/test_filter_tool.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_test_filter_tool_tests = b.addRunArtifact(test_filter_tool_tests);
+
+    const harness_failure_exe = b.addExecutable(.{
+        .name = "example-harness-failure-report",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/harness_failure_report.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        }),
+    });
+    const run_harness_failure = b.addRunArtifact(harness_failure_exe);
+    run_harness_failure.expectExitCode(3);
+    const failure_report_needles: []const []const u8 = switch (report_format) {
+        .text => &.{
+            "sinebar harness=default_config_failure verdict=killed",
+            "  clean seed=",
+            "  clean signature: kind=state_mismatch origin=sut oom=false invariant=",
+            " shrunk from ",
+            "    [0] {\"action\":{\"add\":",
+            "  clean sbtr_base64: U0JUUg",
+        },
+        .json => &.{
+            "\"schema\":\"sinebar.harness_verdict.v2\"",
+            "\"verdict\":\"killed\"",
+            "\"sbtr_base64\":\"U0JUUg",
+        },
+    };
+    for (failure_report_needles) |needle| run_harness_failure.expectStdErrMatch(needle);
+
     const test_step = b.step("test", "Run unit tests");
+    if (test_filters.len > 0) {
+        test_step.dependOn(&b.addFail("-Dtest-filter applies to test-fast and test-<module>, not to the full test step").step);
+    }
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_example_alloc_tests.step);
     test_step.dependOn(&run_example_lease_tests.step);
@@ -1085,6 +1289,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_no_comments_tests.step);
     test_step.dependOn(&run_c_abi_tool_tests.step);
     test_step.dependOn(&run_audit_tool_tests.step);
+    test_step.dependOn(&run_test_filter_tool_tests.step);
+    if (isHostRunnableTarget(target)) {
+        test_step.dependOn(&run_harness_failure.step);
+    } else {
+        test_step.dependOn(&harness_failure_exe.step);
+    }
 
     const fmt_paths = [_]std.Build.LazyPath{
         b.path("build.zig"),
@@ -1102,6 +1312,8 @@ pub fn build(b: *std.Build) void {
     const audit_tool_exe = b.addExecutable(.{
         .name = "sinebar-audit-tool",
         .root_module = audit_tool_mod,
+        .use_llvm = preferSelfHostedBackend(b.graph.host),
+        .use_lld = preferSelfHostedBackend(b.graph.host),
     });
 
     const run_audit_map = b.addRunArtifact(audit_tool_exe);
@@ -1117,6 +1329,12 @@ pub fn build(b: *std.Build) void {
     const run_audit_boundaries = b.addRunArtifact(audit_tool_exe);
     run_audit_boundaries.addArg("boundaries");
     run_audit_boundaries.addDirectoryArg(b.path("."));
+
+    const check_rules_step = b.step("check-rules", "Run the cheap repository checks: formatting, module boundaries, and the no-comments rule");
+    check_rules_step.dependOn(&boundaries_fmt.step);
+    check_rules_step.dependOn(&run_audit_boundaries.step);
+    addNoCommentsAudit(b, check_rules_step, .{ .name = "sinebar-no-comments", .paths = &fmt_paths });
+
     const pure_freestanding_paths = [_]struct { name: []const u8, path: []const u8, needs_opts: bool }{
         .{ .name = "hash", .path = "src/hash.zig", .needs_opts = false },
         .{ .name = "poisons", .path = "src/poisons.zig", .needs_opts = false },
@@ -1134,7 +1352,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "crash_oracle", .path = "src/crash_oracle.zig", .needs_opts = false },
         .{ .name = "sim_net", .path = "src/sim_net.zig", .needs_opts = false },
     };
-    const default_options_mod = default_options.createModule();
     var pure_freestanding_imports: [pure_freestanding_paths.len]std.Build.Module.Import = undefined;
     for (pure_freestanding_paths, 0..) |entry, i| {
         const mod = b.createModule(.{ .root_source_file = b.path(entry.path) });
@@ -1185,14 +1402,13 @@ pub fn build(b: *std.Build) void {
     addContractAudit(b, check_pure_freestanding_step, .{
         .name = "sinebar-pure",
         .freestanding_modules = &all_freestanding_imports,
+        .prerequisites = &.{check_rules_step},
     });
 
     const audit_boundaries_step = b.step("audit-boundaries", "Check formatting, zero external dependencies, freestanding purity, and Layer 3 hygiene ratchet");
-    audit_boundaries_step.dependOn(&boundaries_fmt.step);
+    audit_boundaries_step.dependOn(check_rules_step);
     audit_boundaries_step.dependOn(&run_audit_tool_tests.step);
-    audit_boundaries_step.dependOn(&run_audit_boundaries.step);
     audit_boundaries_step.dependOn(check_pure_freestanding_step);
-    addNoCommentsAudit(b, audit_boundaries_step, .{ .name = "sinebar-no-comments", .paths = &fmt_paths });
 
     const consumer_cache_dir = std.Build.LazyPath.cache_root.path(b, "consumer-smoke-cache");
     const consumer_plain_cmd = b.addSystemCommand(&.{
@@ -1214,6 +1430,41 @@ pub fn build(b: *std.Build) void {
     consumer_audit_cmd.addDirectoryArg(consumer_cache_dir);
     consumer_audit_cmd.setCwd(b.path("examples/consumer_smoke"));
     consumer_audit_cmd.step.dependOn(&consumer_plain_cmd.step);
+
+    const gate_probe_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "gate-probe",
+        "-Denable-audit=true",
+        "--summary",
+        "all",
+        "--cache-dir",
+    });
+    gate_probe_cmd.setName("broken Debug leg blocks optimized compiles");
+    gate_probe_cmd.addDirectoryArg(consumer_cache_dir);
+    gate_probe_cmd.setCwd(b.path("examples/consumer_smoke"));
+    gate_probe_cmd.expectExitCode(1);
+    for ([_][]const u8{
+        "run test gate-probe-debug 0 pass, 1 fail (1 total)",
+        "compile test gate-probe-release-safe safe native transitive failure",
+        "compile test gate-probe-release-fast fast native transitive failure",
+        "compile exe gate-probe-helper-safe safe native transitive failure",
+        "compile exe gate-probe-helper-fast fast native transitive failure",
+    }) |needle| gate_probe_cmd.expectStdErrMatch(needle);
+
+    const zero_match_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "test-fast",
+        "-Denable-audit=true",
+        "-Dtest-filter=no-such-test-name",
+        "--cache-dir",
+    });
+    zero_match_cmd.setName("test filter without a match fails");
+    zero_match_cmd.addDirectoryArg(consumer_cache_dir);
+    zero_match_cmd.setCwd(b.path("examples/consumer_smoke"));
+    zero_match_cmd.expectExitCode(1);
+    zero_match_cmd.expectStdErrMatch("test filter 'no-such-test-name' matched no tests");
 
     const offline_lazy_files = b.addWriteFiles();
     _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/build.zig"), "build.zig");
@@ -1246,8 +1497,17 @@ pub fn build(b: *std.Build) void {
     consumer_offline_lazy_cmd.setCwd(offline_lazy_files.getDirectory());
     consumer_offline_lazy_cmd.step.dependOn(&offline_lazy_files.step);
 
-    const audit_step = b.step("audit", "Run Debug, ReleaseSafe, and ReleaseFast verification matrix");
+    const audit_debug_step = b.step("audit-debug", "Run the cheap repository checks and every Debug leg of the audit matrix");
+    audit_debug_step.dependOn(check_rules_step);
+    consumer_audit_cmd.step.dependOn(audit_debug_step);
+
+    const audit_step = b.step("audit", "Run Debug legs first, then the ReleaseSafe and ReleaseFast verification matrix");
+    if (test_filters.len > 0) {
+        audit_step.dependOn(&b.addFail("-Dtest-filter applies to test-fast and test-<module>, not to the audit step").step);
+    }
     audit_step.dependOn(audit_boundaries_step);
+    audit_step.dependOn(&gate_probe_cmd.step);
+    audit_step.dependOn(&zero_match_cmd.step);
     audit_step.dependOn(&consumer_audit_cmd.step);
     audit_step.dependOn(&consumer_offline_lazy_cmd.step);
     addAuditMatrix(b, audit_step, .{
@@ -1256,6 +1516,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .profile = profile,
         .report_format = report_format,
+        .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-alloc-store-audit",
@@ -1264,6 +1525,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
         .profile = profile,
         .report_format = report_format,
+        .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-shadow-shrink-audit",
@@ -1275,6 +1537,7 @@ pub fn build(b: *std.Build) void {
         },
         .profile = profile,
         .report_format = report_format,
+        .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-lease-expiry-audit",
@@ -1284,6 +1547,7 @@ pub fn build(b: *std.Build) void {
         .make_imports = makeLeaseReplayImports,
         .profile = profile,
         .report_format = report_format,
+        .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-raster-diff-audit",
@@ -1293,6 +1557,7 @@ pub fn build(b: *std.Build) void {
         .configure_module = configureRasterDiffModule,
         .profile = profile,
         .report_format = report_format,
+        .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
         .name = "example-sbpp-conformance-audit",
@@ -1302,5 +1567,6 @@ pub fn build(b: *std.Build) void {
         .configure_module = configureSbppConformanceModule,
         .profile = profile,
         .report_format = report_format,
+        .debug_gate = audit_debug_step,
     });
 }

@@ -1,5 +1,24 @@
 const std = @import("std");
 
+fn configureProbeHelper(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) void {
+    const helper = b.addExecutable(.{
+        .name = b.fmt("gate-probe-helper-{t}", .{optimize}),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/probe_helper.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const options = b.addOptions();
+    options.addOptionPath("helper_exe_path", helper.getEmittedBin());
+    mod.addOptions("helper_options", options);
+}
+
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -107,6 +126,32 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "pure_kernel", .module = pure_kernel_mod },
         },
         .profile = .smoke,
+    });
+
+    const gate_probe_step = b.step("gate-probe", "Audit matrix whose Debug leg fails; optimized legs must never compile");
+    sinebar_build.addAuditMatrix(b, gate_probe_step, .{
+        .name = "gate-probe",
+        .root_source_file = b.path("src/broken_debug_test.zig"),
+        .target = target,
+        .modes = &.{ .fast, .safe, .debug },
+        .configure_module = configureProbeHelper,
+    });
+
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only tests whose name contains this text in test-fast (repeatable; no match fails)",
+    ) orelse &.{};
+    const test_fast_step = b.step("test-fast", "Run the Sinebar smoke tests in Debug only");
+    sinebar_build.addFastTest(b, test_fast_step, .{
+        .name = "consumer-test-fast",
+        .root_source_file = b.path("src/smoke_test.zig"),
+        .target = target,
+        .filters = test_filters,
+        .imports = &.{
+            .{ .name = "sinebar", .module = sinebar_mod },
+            .{ .name = "pure_kernel", .module = pure_kernel_mod },
+        },
     });
 
     const x86_target = b.resolveTargetQuery(.{
