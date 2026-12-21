@@ -116,6 +116,7 @@ pub const FieldSensitivityStatus = shadow.FieldSensitivityStatus;
 pub const FieldSensitivity = shadow.FieldSensitivity;
 pub const SensitivityConfig = shadow.SensitivityConfig;
 pub const SensitivityReport = shadow.SensitivityReport;
+pub const FieldVariationTracker = shadow.FieldVariationTracker;
 pub const PropertyTracker = shadow.PropertyTracker;
 pub const CorpusConfig = shadow.CorpusConfig;
 pub const CorpusRunResult = shadow.CorpusRunResult;

@@ -330,10 +330,9 @@ fn hashValueInto(
             }
         },
         .vector => |vec| {
-            var i: usize = 0;
-            while (i < vec.len) : (i += 1) {
-                const elem = value_ptr.*[i];
-                hashValueInto(hasher, vec.child, &elem, in_canonical_view);
+            const elems: [vec.len]vec.child = value_ptr.*;
+            for (&elems) |*elem| {
+                hashValueInto(hasher, vec.child, elem, in_canonical_view);
             }
         },
         .pointer => |ptr| switch (ptr.size) {
@@ -618,11 +617,10 @@ fn orderValue(
             break :blk .eq;
         },
         .vector => |vec| blk: {
-            var i: usize = 0;
-            while (i < vec.len) : (i += 1) {
-                const ae = a_ptr.*[i];
-                const be = b_ptr.*[i];
-                const ord = orderValue(vec.child, &ae, &be, in_canonical_view);
+            const elems_a: [vec.len]vec.child = a_ptr.*;
+            const elems_b: [vec.len]vec.child = b_ptr.*;
+            for (&elems_a, &elems_b) |*ae, *be| {
+                const ord = orderValue(vec.child, ae, be, in_canonical_view);
                 if (ord != .eq) break :blk ord;
             }
             break :blk .eq;
@@ -1299,4 +1297,15 @@ test "canonicalizeSymIds walks mutable slices and rejects const slices, pointers
     try std.testing.expect(!canCanonicalizeSymIds(PeerId, VolatileSliceState));
     try std.testing.expect(!canCanonicalizeSymIds(PeerId, UnderAlignedSliceState));
     try std.testing.expect(!canCanonicalizeSymIds(PeerId, VectorPtrState));
+}
+
+test "vectors hash and order by element at runtime" {
+    const V = @Vector(3, i16);
+    var a: V = .{ 1, -2, 3 };
+    var b: V = .{ 1, -2, 4 };
+    _ = .{ &a, &b };
+    try std.testing.expect(canonicalHash(a) != canonicalHash(b));
+    try std.testing.expectEqual(canonicalHash(a), canonicalHash(@as(V, .{ 1, -2, 3 })));
+    try std.testing.expectEqual(std.math.Order.lt, canonicalOrder(V, a, b));
+    try std.testing.expectEqual(std.math.Order.eq, canonicalOrder(V, b, b));
 }

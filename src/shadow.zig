@@ -325,6 +325,7 @@ pub const FieldSensitivityStatus = shadow_sensitivity.FieldSensitivityStatus;
 pub const FieldSensitivity = shadow_sensitivity.FieldSensitivity;
 pub const SensitivityConfig = shadow_sensitivity.SensitivityConfig;
 pub const SensitivityReport = shadow_sensitivity.SensitivityReport;
+pub const FieldVariationTracker = shadow_sensitivity.FieldVariationTracker;
 const sensitivityFieldCount = shadow_sensitivity.sensitivityFieldCount;
 const topLevelFieldLeafCount = shadow_sensitivity.topLevelFieldLeafCount;
 const topLevelFieldHasUnauditedView = shadow_sensitivity.topLevelFieldHasUnauditedView;
@@ -1723,6 +1724,14 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             return runTraceInternal(steps, config, tracker, null);
         }
 
+        pub fn runTraceWithObserver(
+            steps: []const Step,
+            config: ShadowConfig,
+            observer: anytype,
+        ) RunSummary {
+            return runTraceInternal(steps, config, observer, null);
+        }
+
         pub fn replaySbtr(
             allocator: std.mem.Allocator,
             sbtr_bytes: []const u8,
@@ -2213,7 +2222,9 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 };
             }
 
-            const baseline = runTrace(steps, config);
+            var variation: FieldVariationTracker(StateT) = .{};
+            const baseline = runTraceInternal(steps, config, &variation, null);
+            variation.applyTo(&report);
             if (!baseline.passed) {
                 report.baseline_passed = false;
                 report.baseline_failure = baseline.failure;

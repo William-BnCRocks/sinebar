@@ -60,6 +60,7 @@ pub const HarnessInconclusiveReason = enum {
     insufficient_clean_budget,
     unsatisfied_properties,
     blind_projection_fields,
+    never_varied_fields,
     excessive_rejections,
 };
 
@@ -76,6 +77,8 @@ pub const ReproInfo = struct {
         self.signature.deinitOwned(allocator);
     }
 };
+
+const never_varied_hint = "some projected fields kept one value in every clean run, so a hardcoded projection would pass; broaden the generator or initial state to exercise them (see sensitivity.fields[].varied)";
 
 const trigger_changed_hint = "shrinking changed the trigger, so the shrunk steps may show a different bug; set shrink_config.require_same_trigger to keep the original trigger";
 
@@ -105,6 +108,7 @@ pub const HarnessConfig = struct {
     require_all_properties: bool = true,
     audit_sensitivity: bool = true,
     require_sensitive_projection: bool = true,
+    require_varying_fields: bool = false,
     sensitivity_config: shadow.SensitivityConfig = .{},
     check_rejection_rate: bool = true,
     min_rejection_audit_steps: usize = 20,
@@ -496,7 +500,7 @@ pub fn HarnessResult(comptime CleanModel: type, comptime Action: type) type {
                 .unsatisfied_properties => if (self.properties.unreachedProperty()) |name| {
                     try writer.print("  unreached property: {s}\n", .{name});
                 },
-                .blind_projection_fields => if (self.sensitivity) |sens| {
+                .blind_projection_fields, .never_varied_fields => if (self.sensitivity) |sens| {
                     try writer.writeAll("  sensitivity: ");
                     try sens.writeSummary(writer);
                     try writer.writeByte('\n');
@@ -764,6 +768,18 @@ pub fn verifyHarness(
         return result;
     }
 
+    const CleanState = if (@hasDecl(CleanModel, "State")) CleanModel.State else CleanModel;
+    const CleanObserver = struct {
+        properties: *shadow.PropertyTracker(CleanModel),
+        variation: shadow.FieldVariationTracker(CleanState) = .{},
+
+        pub fn observe(self: *@This(), state: *const CleanState) void {
+            self.properties.observe(state);
+            self.variation.observe(state);
+        }
+    };
+    var observer: CleanObserver = .{ .properties = &result.properties };
+
     var sample_trace: ?[]Step = null;
     defer if (sample_trace) |st| allocator.free(st);
 
@@ -775,7 +791,7 @@ pub fn verifyHarness(
             steps_buf[i] = nextStep(gen_ctx, &prng, i);
         }
 
-        const summary = CleanRunner.runTraceObserving(steps_buf, config.shadow_config, &result.properties)
+        const summary = CleanRunner.runTraceWithObserver(steps_buf, config.shadow_config, &observer)
             .withSeeds(seed, config.shadow_config.seed);
         result.clean_seeds_run += 1;
         result.clean_steps_executed += summary.steps_executed;
@@ -872,6 +888,7 @@ pub fn verifyHarness(
             result.owned_sensitivity_rerun_error = try OwnedFailureInfo.clone(allocator, re);
             sens.rerun_error = result.owned_sensitivity_rerun_error.?.info;
         }
+        observer.variation.applyTo(&sens);
         result.sensitivity = sens;
     }
 
@@ -904,7 +921,19 @@ pub fn verifyHarness(
             if (!sens.baseline_passed or sens.undetected_fields > 0 or sens.incomplete or sens.rerun_error != null) {
                 result.verdict = .inconclusive;
                 result.inconclusive_reason = .blind_projection_fields;
-                result.hint = "one or more projected model fields were unobserved by sensitivity audit; wire them into projectToModel or invariants";
+                result.hint = "the comparator coverage audit perturbed a projected field and no check failed; wire the field into the compared state or an invariant";
+                try emitResultReport(CleanModel, Action, allocator, config, result);
+                return result;
+            }
+        }
+    }
+
+    if (result.sensitivity) |sens| {
+        if (sens.never_varied_fields > 0) {
+            result.hint = never_varied_hint;
+            if (config.require_varying_fields) {
+                result.verdict = .inconclusive;
+                result.inconclusive_reason = .never_varied_fields;
                 try emitResultReport(CleanModel, Action, allocator, config, result);
                 return result;
             }

@@ -1058,3 +1058,72 @@ test "verdict reports warn when shrinking changes the trigger and replay to the 
     const tagged = Runner.runTrace(locked.clean_shrunk_steps, .{ .failing_action_trigger = true });
     try std.testing.expectEqualStrings("long_path", tagged.signature().?.trigger_id);
 }
+
+test "a hardcoded projection field is reported as never varied and can fail the verdict" {
+    const alloc = std.testing.allocator;
+    const Action = enum { inc };
+    const Model = struct {
+        pub const State = struct { n: u16 = 0, epoch: u8 = 1 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, _: Action) void {
+            s.n +|= 1;
+        }
+    };
+    const Suts = struct {
+        fn With(comptime planted: bool) type {
+            return struct {
+                n: u16 = 0,
+                epoch: u8 = 1,
+                pub fn init() @This() {
+                    return .{};
+                }
+                pub fn step(self: *@This(), _: Action) void {
+                    self.n +|= if (planted) 2 else 1;
+                    self.epoch = 9;
+                }
+                pub fn projectToModel(self: *const @This()) Model.State {
+                    return .{ .n = self.n, .epoch = 1 };
+                }
+            };
+        }
+        fn next(_: void, _: *std.Random.SplitMix64, _: usize) trace.TraceStep(Action) {
+            return .init(.inc);
+        }
+    };
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const base: shadow_harness.HarnessConfig = .{
+        .planted_seeds = 1,
+        .clean_seeds = 3,
+        .steps_per_seed = 5,
+        .report_format_override = .json,
+        .report_writer = &out.writer,
+    };
+    var res = try shadow_harness.verifyHarness(Model, Suts.With(false), Model, Suts.With(true), Action, alloc, base, {}, Suts.next);
+    defer res.deinit(alloc);
+    try res.expectSurvived();
+    try std.testing.expect(std.mem.find(u8, res.hint, "hardcoded projection") != null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const sens = parsed.value.object.get("sensitivity").?.object;
+    try std.testing.expectEqualStrings("comparator_coverage", sens.get("audit").?.string);
+    try std.testing.expectEqual(@as(i64, 18), sens.get("observed_states").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), sens.get("never_varied_fields").?.integer);
+    const fields = sens.get("fields").?.array.items;
+    try std.testing.expect(fields[0].object.get("varied").?.bool);
+    try std.testing.expectEqualStrings("epoch", fields[1].object.get("name").?.string);
+    try std.testing.expect(!fields[1].object.get("varied").?.bool);
+    try std.testing.expectEqualStrings("detected", fields[1].object.get("status").?.string);
+
+    out.clearRetainingCapacity();
+    var strict_cfg = base;
+    strict_cfg.require_varying_fields = true;
+    strict_cfg.report_format_override = .text;
+    var strict = try shadow_harness.verifyHarness(Model, Suts.With(false), Model, Suts.With(true), Action, alloc, strict_cfg, {}, Suts.next);
+    defer strict.deinit(alloc);
+    try std.testing.expectEqual(shadow_harness.HarnessInconclusiveReason.never_varied_fields, strict.inconclusive_reason);
+    try std.testing.expect(std.mem.find(u8, out.written(), "never_varied=[epoch]") != null);
+}
