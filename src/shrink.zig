@@ -31,8 +31,13 @@ pub const FailureSignature = struct {
     error_code: []const u8 = "",
     expected_error_code: []const u8 = "",
     exit_code: ?u32 = null,
+    trigger_id: []const u8 = "",
 
     pub fn eql(a: FailureSignature, b: FailureSignature) bool {
+        return a.eqlIgnoringTrigger(b) and std.mem.eql(u8, a.trigger_id, b.trigger_id);
+    }
+
+    pub fn eqlIgnoringTrigger(a: FailureSignature, b: FailureSignature) bool {
         return a.failure_kind == b.failure_kind and
             a.origin == b.origin and
             a.oom_injected == b.oom_injected and
@@ -65,6 +70,7 @@ pub const FailureSignature = struct {
             h.update(&len_bytes);
             h.update(s);
         }
+        if (self.trigger_id.len > 0) h.update(self.trigger_id);
         return h.final();
     }
 
@@ -85,6 +91,12 @@ pub const FailureSignature = struct {
             try allocator.dupe(u8, self.expected_error_code)
         else
             "";
+        errdefer if (exp_code.len > 0) allocator.free(exp_code);
+
+        const trigger = if (self.trigger_id.len > 0)
+            try allocator.dupe(u8, self.trigger_id)
+        else
+            "";
 
         return .{
             .failure_kind = self.failure_kind,
@@ -94,6 +106,7 @@ pub const FailureSignature = struct {
             .error_code = err_code,
             .expected_error_code = exp_code,
             .exit_code = self.exit_code,
+            .trigger_id = trigger,
         };
     }
 
@@ -101,6 +114,8 @@ pub const FailureSignature = struct {
         if (self.failed_invariant_id.len > 0) allocator.free(self.failed_invariant_id);
         if (self.error_code.len > 0) allocator.free(self.error_code);
         if (self.expected_error_code.len > 0) allocator.free(self.expected_error_code);
+        if (self.trigger_id.len > 0) allocator.free(self.trigger_id);
+        self.trigger_id = "";
         self.failed_invariant_id = "";
         self.error_code = "";
         self.expected_error_code = "";
@@ -123,6 +138,9 @@ pub const FailureSignature = struct {
         }
         if (self.exit_code) |code| {
             try writer.print(" exit_code={d}", .{code});
+        }
+        if (self.trigger_id.len > 0) {
+            try writer.print(" trigger={q}", .{self.trigger_id});
         }
     }
 
@@ -147,6 +165,12 @@ pub const FailureSignature = struct {
         } else {
             try writer.writeAll("null");
         }
+        try writer.writeAll(",\"trigger_id\":");
+        if (self.trigger_id.len > 0) {
+            try trace.writeJsonString(writer, self.trigger_id);
+        } else {
+            try writer.writeAll("null");
+        }
         try writer.writeByte('}');
     }
 
@@ -166,6 +190,13 @@ pub const FailureSignature = struct {
         }
         const oom = obj.get("oom_injected") orelse return false;
         if (oom != .bool or oom.bool != self.oom_injected) return false;
+        const trigger = obj.get("trigger_id") orelse .null;
+        const same_trigger = switch (trigger) {
+            .null => self.trigger_id.len == 0,
+            .string => |s| std.mem.eql(u8, s, self.trigger_id),
+            else => false,
+        };
+        if (!same_trigger) return false;
         const exit = obj.get("exit_code") orelse return false;
         return if (self.exit_code) |code|
             exit == .integer and exit.integer == code
@@ -181,6 +212,7 @@ pub const ShrinkConfig = struct {
     shrink_enum_tags: bool = false,
     max_array_shrink_elems: usize = 16,
     max_scalar_shrink_steps: usize = 64,
+    require_same_trigger: bool = false,
 };
 
 pub const ShrinkError = error{
@@ -205,11 +237,15 @@ pub fn ShrinkResult(comptime Action: type) type {
         alternate_failures_seen: usize = 0,
         first_alternate_signature: ?FailureSignature = null,
         hit_eval_budget: bool,
+        original_trigger_id: []const u8 = "",
+        trigger_changed: bool = false,
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.steps);
             self.steps = &.{};
             self.signature.deinitOwned(allocator);
+            if (self.original_trigger_id.len > 0) allocator.free(self.original_trigger_id);
+            self.original_trigger_id = "";
             if (self.first_alternate_signature) |*alt| {
                 alt.deinitOwned(allocator);
                 self.first_alternate_signature = null;
@@ -228,6 +264,12 @@ pub fn ShrinkResult(comptime Action: type) type {
             });
             if (self.first_alternate_signature) |alt| {
                 try writer.print(" first_alternate=({f})", .{alt});
+            }
+            if (self.trigger_changed) {
+                try writer.print(" warning=trigger_changed original_trigger={q} shrunk_trigger={q}", .{
+                    self.original_trigger_id,
+                    self.signature.trigger_id,
+                });
             }
         }
 
@@ -251,6 +293,12 @@ pub fn ShrinkResult(comptime Action: type) type {
             try writer.writeAll(",\"first_alternate_signature\":");
             if (self.first_alternate_signature) |alt| {
                 try alt.writeJson(writer);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.print(",\"trigger_changed\":{any},\"original_trigger_id\":", .{self.trigger_changed});
+            if (self.original_trigger_id.len > 0) {
+                try trace.writeJsonString(writer, self.original_trigger_id);
             } else {
                 try writer.writeAll("null");
             }
@@ -383,7 +431,11 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             self.evaluations += 1;
             const sig_opt = try invokeOracle(Action, self.context, oracle, steps);
             if (sig_opt) |sig| {
-                if (sig.eql(self.target)) {
+                const same = if (self.config.require_same_trigger)
+                    sig.eql(self.target)
+                else
+                    sig.eqlIgnoringTrigger(self.target);
+                if (same) {
                     self.matched_count += 1;
                     return true;
                 }
@@ -912,7 +964,11 @@ pub fn shrinkTrace(
     const initial_sig_opt = try invokeOracle(Action, context, oracle, original_steps);
     const raw_target_sig = initial_sig_opt orelse return error.FailureNotReproduced;
     if (expected_owned) |exp| {
-        if (!raw_target_sig.eql(exp)) return error.SignatureMismatch;
+        const same = if (exp.trigger_id.len > 0)
+            raw_target_sig.eql(exp)
+        else
+            raw_target_sig.eqlIgnoringTrigger(exp);
+        if (!same) return error.SignatureMismatch;
     }
 
     var target_sig = try raw_target_sig.dupe(allocator);
@@ -1063,6 +1119,24 @@ pub fn shrinkTrace(
         if (best.items.len == len_before_round and session.matched_count == matches_before_simplify) break;
     }
 
+    var original_trigger_id: []const u8 = "";
+    errdefer if (original_trigger_id.len > 0) allocator.free(original_trigger_id);
+    var trigger_changed = false;
+    if (target_sig.trigger_id.len > 0) {
+        original_trigger_id = try allocator.dupe(u8, target_sig.trigger_id);
+        session.evaluations += 1;
+        const final_sig = (try invokeOracle(Action, context, oracle, best.items)) orelse
+            return error.FailureNotReproduced;
+        if (!final_sig.eqlIgnoringTrigger(target_sig)) return error.FailureNotReproduced;
+        if (!final_sig.eql(target_sig)) {
+            const replacement = try final_sig.dupe(allocator);
+            target_sig.deinitOwned(allocator);
+            target_sig = replacement;
+            session.target = target_sig;
+            trigger_changed = true;
+        }
+    }
+
     const owned = try best.toOwnedSlice(allocator);
     return .{
         .steps = owned,
@@ -1074,6 +1148,8 @@ pub fn shrinkTrace(
         .alternate_failures_seen = session.alternate_failures_seen,
         .first_alternate_signature = session.first_alternate_signature,
         .hit_eval_budget = session.hit_eval_budget,
+        .original_trigger_id = original_trigger_id,
+        .trigger_changed = trigger_changed,
     };
 }
 
@@ -2493,4 +2569,74 @@ test "shrink: ShrinkResult JSON carries steps that replay to a signature matchin
     var other = replayed;
     other.exit_code = 1;
     try std.testing.expect(!other.matchesJson(obj.get("signature").?));
+}
+
+const TwoTriggerFixture = struct {
+    const Action = enum { arm_short, arm_long, fire };
+    const Step = trace.TraceStep(Action);
+    const steps = [_]Step{ .init(.arm_long), .init(.arm_long), .init(.arm_short), .init(.fire) };
+
+    fn oracle(_: void, candidate: []const Step) ?FailureSignature {
+        var short: usize = 0;
+        var long: usize = 0;
+        for (candidate) |step| switch (step.action) {
+            .arm_short => short += 1,
+            .arm_long => long += 1,
+            .fire => {
+                const trigger = if (long >= 2) "long_path" else if (short >= 1) "short_path" else continue;
+                return .{ .failure_kind = .state_mismatch, .origin = .sut, .failed_invariant_id = "total", .trigger_id = trigger };
+            },
+        };
+        return null;
+    }
+};
+
+test "shrink: a shrink that lands on another trigger reports trigger_changed in every format" {
+    const alloc = std.testing.allocator;
+    const F = TwoTriggerFixture;
+    var res = try shrinkTrace(F.Action, alloc, &F.steps, null, .{}, {}, F.oracle);
+    defer res.deinit(alloc);
+    try std.testing.expect(res.trigger_changed);
+    try std.testing.expectEqual(@as(usize, 2), res.shrunk_len);
+    try std.testing.expectEqualStrings("long_path", res.original_trigger_id);
+    try std.testing.expectEqualStrings("short_path", res.signature.trigger_id);
+    try std.testing.expect(F.oracle({}, res.steps).?.eql(res.signature));
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try res.writeSummary(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "warning=trigger_changed original_trigger=\"long_path\" shrunk_trigger=\"short_path\"") != null);
+    out.clearRetainingCapacity();
+    try res.writeJson(&out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("trigger_changed").?.bool);
+    try std.testing.expectEqualStrings("long_path", parsed.value.object.get("original_trigger_id").?.string);
+    try std.testing.expectEqualStrings("short_path", parsed.value.object.get("signature").?.object.get("trigger_id").?.string);
+}
+
+test "shrink: require_same_trigger keeps the original trigger and records the other as an alternate" {
+    const alloc = std.testing.allocator;
+    const F = TwoTriggerFixture;
+    var res = try shrinkTrace(F.Action, alloc, &F.steps, null, .{ .require_same_trigger = true }, {}, F.oracle);
+    defer res.deinit(alloc);
+    try std.testing.expect(!res.trigger_changed);
+    try std.testing.expectEqual(@as(usize, 3), res.shrunk_len);
+    try std.testing.expectEqualStrings("long_path", res.signature.trigger_id);
+    try std.testing.expectEqualStrings("short_path", res.first_alternate_signature.?.trigger_id);
+}
+
+test "shrink: trigger_id is part of signature equality but absent triggers keep the earlier hash" {
+    const plain = FailureSignature{ .failure_kind = .custom, .failed_invariant_id = "x" };
+    var tagged = plain;
+    tagged.trigger_id = "t";
+    try std.testing.expect(!plain.eql(tagged));
+    try std.testing.expect(plain.eqlIgnoringTrigger(tagged));
+    try std.testing.expect(plain.hash64() != tagged.hash64());
+    var expected = plain;
+    expected.trigger_id = "wrong";
+    try std.testing.expectError(
+        error.SignatureMismatch,
+        shrinkTrace(TwoTriggerFixture.Action, std.testing.allocator, &TwoTriggerFixture.steps, expected, .{}, {}, TwoTriggerFixture.oracle),
+    );
 }

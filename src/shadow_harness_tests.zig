@@ -972,3 +972,89 @@ test "text failure reports name the seed, signature, steps and replayable trace"
     const replay = try Runner.replaySbtrBase64(alloc, text[start..end], .{});
     try std.testing.expect(replay.signature().?.eql(res.clean_failure.?.signature));
 }
+
+test "verdict reports warn when shrinking changes the trigger and replay to the shrunk trigger" {
+    const alloc = std.testing.allocator;
+    const Action = enum { arm_short, arm_long, fire };
+    const Model = struct {
+        pub const State = struct { broken: bool = false, fires: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(s: *State, a: Action) void {
+            if (a == .fire) s.fires +|= 1;
+        }
+    };
+    const Sut = struct {
+        state: Model.State = .{},
+        short: u8 = 0,
+        long: u8 = 0,
+        trigger: []const u8 = "",
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn step(self: *@This(), a: Action) void {
+            Model.step(&self.state, a);
+            switch (a) {
+                .arm_short => self.short += 1,
+                .arm_long => self.long += 1,
+                .fire => {
+                    self.trigger = if (self.long >= 2) "long_path" else if (self.short >= 1) "short_path" else return;
+                    self.state.broken = true;
+                },
+            }
+        }
+        pub fn failureTriggerId(self: *const @This()) []const u8 {
+            return self.trigger;
+        }
+        pub fn projectToModel(self: *const @This()) Model.State {
+            return self.state;
+        }
+    };
+    const Gen = struct {
+        fn next(_: void, _: *std.Random.SplitMix64, idx: usize) trace.TraceStep(Action) {
+            const script = [_]Action{ .arm_long, .arm_long, .arm_short, .fire };
+            return .init(script[idx % script.len]);
+        }
+    };
+    const Runner = shadow.ShadowRunner(Model, Sut, Action);
+    for ([_]shadow_harness.ReportFormat{ .text, .json }) |fmt| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var res = try shadow_harness.verifyHarness(Model, Sut, Model, Sut, Action, alloc, .{
+            .planted_seeds = 1,
+            .clean_seeds = 1,
+            .steps_per_seed = 4,
+            .report_format_override = fmt,
+            .report_writer = &out.writer,
+        }, {}, Gen.next);
+        defer res.deinit(alloc);
+        try std.testing.expectEqualStrings("long_path", res.clean_failure.?.signature.trigger_id);
+        try std.testing.expect(res.clean_repro.?.trigger_changed);
+        try std.testing.expectEqualStrings("short_path", res.clean_repro.?.signature.trigger_id);
+        try std.testing.expect(std.mem.find(u8, res.hint, "require_same_trigger") != null);
+        try std.testing.expect(Runner.runTrace(res.clean_shrunk_steps, .{}).signature().?.eql(res.clean_repro.?.signature));
+        switch (fmt) {
+            .text => try std.testing.expect(std.mem.find(u8, out.written(), "warning: shrinking changed the clean trigger to \"short_path\"") != null),
+            .json => {
+                try std.testing.expect(std.mem.find(u8, out.written(), "\"trigger_changed\":true") != null);
+                const replay = try shadow_harness.replayVerdictJson(Model, Sut, Action, alloc, out.written(), .clean, .{});
+                try std.testing.expect(replay.reproduced);
+            },
+        }
+    }
+
+    var locked = try shadow_harness.verifyHarness(Model, Sut, Model, Sut, Action, alloc, .{
+        .planted_seeds = 1,
+        .clean_seeds = 1,
+        .steps_per_seed = 4,
+        .shrink_config = .{ .require_same_trigger = true },
+        .emit_report = false,
+    }, {}, Gen.next);
+    defer locked.deinit(alloc);
+    try std.testing.expect(!locked.clean_repro.?.trigger_changed);
+    try std.testing.expectEqual(@as(usize, 3), locked.clean_shrunk_len);
+
+    const tagged = Runner.runTrace(locked.clean_shrunk_steps, .{ .failing_action_trigger = true });
+    try std.testing.expectEqualStrings("long_path", tagged.signature().?.trigger_id);
+}

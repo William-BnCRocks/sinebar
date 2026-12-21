@@ -24,16 +24,19 @@ pub const ShadowConfig = struct {
     check_initial_state: bool = true,
     id_buffer: ?[]u8 = null,
     detail_buffer: ?[]u8 = null,
+    trigger_buffer: ?[]u8 = null,
+    failing_action_trigger: bool = false,
 };
 
 pub fn writeShadowConfigJson(writer: *std.Io.Writer, config: ShadowConfig) std.Io.Writer.Error!void {
     try writer.print(
-        "{{\"seed\":\"{d}\",\"initial_mono_ns\":\"{d}\",\"initial_wall_ns\":\"{d}\",\"check_initial_state\":{any},\"custom_allocators\":{any},\"near_limit\":",
+        "{{\"seed\":\"{d}\",\"initial_mono_ns\":\"{d}\",\"initial_wall_ns\":\"{d}\",\"check_initial_state\":{any},\"failing_action_trigger\":{any},\"custom_allocators\":{any},\"near_limit\":",
         .{
             config.seed,
             config.initial_mono_ns,
             config.initial_wall_ns,
             config.check_initial_state,
+            config.failing_action_trigger,
             config.backing_allocator != null or config.model_allocator != null,
         },
     );
@@ -71,6 +74,9 @@ pub fn applyShadowConfigJson(
     const check_initial = try configJsonField(obj, "check_initial_state");
     if (check_initial != .bool) return error.InvalidShadowConfigJson;
     out.check_initial_state = check_initial.bool;
+    const action_trigger = try configJsonField(obj, "failing_action_trigger");
+    if (action_trigger != .bool) return error.InvalidShadowConfigJson;
+    out.failing_action_trigger = action_trigger.bool;
     out.near_limit = switch (try configJsonField(obj, "near_limit")) {
         .null => null,
         .object => |limit| .{
@@ -87,8 +93,11 @@ pub const default_id_buffer_len: usize = 256;
 
 pub const default_detail_buffer_len: usize = 512;
 
+pub const default_trigger_buffer_len: usize = 128;
+
 threadlocal var default_id_buffer: [default_id_buffer_len]u8 = undefined;
 threadlocal var default_detail_buffer: [default_detail_buffer_len]u8 = undefined;
+threadlocal var default_trigger_buffer: [default_trigger_buffer_len]u8 = undefined;
 
 fn slicesOverlap(a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0) return false;
@@ -951,6 +960,33 @@ fn deinitSut(comptime Sut: type, sut_ptr: *Sut) void {
     }
 }
 
+fn actionTagName(comptime Action: type, action: Action) []const u8 {
+    return switch (@typeInfo(Action)) {
+        .@"enum", .@"union" => @tagName(action),
+        else => "",
+    };
+}
+
+fn resolveTriggerId(
+    comptime Sut: type,
+    comptime Action: type,
+    sut_ptr: *const Sut,
+    action: Action,
+    config: ShadowConfig,
+) []const u8 {
+    const from_sut: []const u8 = if (comptime @hasDecl(Sut, "failureTriggerId"))
+        sut_ptr.failureTriggerId()
+    else
+        "";
+    if (from_sut.len == 0) {
+        return if (config.failing_action_trigger) actionTagName(Action, action) else "";
+    }
+    const buf = config.trigger_buffer orelse &default_trigger_buffer;
+    const len = @min(from_sut.len, buf.len);
+    @memmove(buf[0..len], from_sut[0..len]);
+    return buf[0..len];
+}
+
 fn callSutStep(comptime Sut: type, comptime Action: type, sut_ptr: *Sut, env_ptr: *env.Env, action: Action) ?[]const u8 {
     const fn_info = @typeInfo(@TypeOf(Sut.step)).@"fn";
     const RetT = fn_info.return_type.?;
@@ -1650,7 +1686,11 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     id_buf,
                     detail_buf,
                 )) |fail_summary| {
-                    return fail_summary.withSeeds(null, config.seed);
+                    var tagged = fail_summary;
+                    if (tagged.failure) |*f| {
+                        f.signature.trigger_id = resolveTriggerId(Sut, Action, &sut, step.action, config);
+                    }
+                    return tagged.withSeeds(null, config.seed);
                 }
                 if (oom_probe) |probe| {
                     if (idx == probe.step_index and faults.oom_reached > oom_before) {

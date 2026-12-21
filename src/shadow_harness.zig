@@ -66,10 +66,29 @@ pub const HarnessInconclusiveReason = enum {
 pub const harness_verdict_schema = "sinebar.harness_verdict.v2";
 
 pub const ReproInfo = struct {
+    signature: shadow.FailureSignature,
     shadow_config: shadow.ShadowConfig,
     shrunk: bool = false,
     shrink_error: []const u8 = "",
+    trigger_changed: bool = false,
+
+    fn deinit(self: *ReproInfo, allocator: std.mem.Allocator) void {
+        self.signature.deinitOwned(allocator);
+    }
 };
+
+const trigger_changed_hint = "shrinking changed the trigger, so the shrunk steps may show a different bug; set shrink_config.require_same_trigger to keep the original trigger";
+
+fn takeShrunkRepro(shrunk: anytype, shadow_config: shadow.ShadowConfig) ReproInfo {
+    const signature = shrunk.signature;
+    shrunk.signature = .{ .failure_kind = signature.failure_kind };
+    return .{
+        .signature = signature,
+        .shadow_config = shadow_config,
+        .shrunk = true,
+        .trigger_changed = shrunk.trigger_changed,
+    };
+}
 
 pub const HarnessConfig = struct {
     name: []const u8 = "unnamed",
@@ -100,6 +119,7 @@ const OwnedSignature = struct {
     owned_invariant_id: ?[]u8 = null,
     owned_error_code: ?[]u8 = null,
     owned_expected_error_code: ?[]u8 = null,
+    owned_trigger_id: ?[]u8 = null,
 
     fn clone(allocator: std.mem.Allocator, src: shadow.FailureSignature) error{OutOfMemory}!OwnedSignature {
         var out: OwnedSignature = .{ .sig = src };
@@ -120,6 +140,11 @@ const OwnedSignature = struct {
             out.owned_expected_error_code = copy;
             out.sig.expected_error_code = copy;
         }
+        if (src.trigger_id.len > 0) {
+            const copy = try allocator.dupe(u8, src.trigger_id);
+            out.owned_trigger_id = copy;
+            out.sig.trigger_id = copy;
+        }
         return out;
     }
 
@@ -127,6 +152,8 @@ const OwnedSignature = struct {
         if (self.owned_invariant_id) |buf| allocator.free(buf);
         if (self.owned_error_code) |buf| allocator.free(buf);
         if (self.owned_expected_error_code) |buf| allocator.free(buf);
+        if (self.owned_trigger_id) |buf| allocator.free(buf);
+        self.owned_trigger_id = null;
         self.owned_invariant_id = null;
         self.owned_error_code = null;
         self.owned_expected_error_code = null;
@@ -222,6 +249,8 @@ fn writeReproJson(
     } else {
         try writer.writeAll("null");
     }
+    try writer.print(",\"trigger_changed\":{any},\"signature\":", .{info.trigger_changed});
+    try info.signature.writeJson(writer);
     try writer.writeAll(",\"shadow_config\":");
     try shadow.writeShadowConfigJson(writer, info.shadow_config);
     try writer.writeAll(",\"trace\":");
@@ -278,10 +307,7 @@ pub fn replayVerdictJson(
     if (sbtr == .null) return error.VerdictHasNoRepro;
     if (sbtr != .string) return error.InvalidVerdictJson;
     const config = try shadow.applyShadowConfigJson(base_config, try verdictField(repro, "shadow_config"));
-    const recorded = switch (side) {
-        .planted => try verdictField(root, "planted_signature"),
-        .clean => try verdictField(try verdictField(root, "clean_failure"), "signature"),
-    };
+    const recorded = try verdictField(repro, "signature");
 
     const summary = try shadow.ShadowRunner(Model, Sut, Action).replaySbtrBase64(allocator, sbtr.string, config);
     return .{
@@ -334,6 +360,14 @@ pub fn HarnessResult(comptime CleanModel: type, comptime Action: type) type {
             if (self.clean_shrunk_steps.len > 0) {
                 allocator.free(self.clean_shrunk_steps);
                 self.clean_shrunk_steps = &.{};
+            }
+            if (self.planted_repro) |*repro| {
+                repro.deinit(allocator);
+                self.planted_repro = null;
+            }
+            if (self.clean_repro) |*repro| {
+                repro.deinit(allocator);
+                self.clean_repro = null;
             }
             if (self.owned_planted_sig) |*owned| {
                 owned.deinit(allocator);
@@ -410,6 +444,9 @@ pub fn HarnessResult(comptime CleanModel: type, comptime Action: type) type {
                 try writer.print("  {s} steps ({d} shrunk from {d}):\n", .{ name, steps.len, original_len });
             } else {
                 try writer.print("  {s} steps ({d}, not shrunk: {s}):\n", .{ name, steps.len, info.shrink_error });
+            }
+            if (info.trigger_changed) {
+                try writer.print("  warning: shrinking changed the {s} trigger to {q}\n", .{ name, info.signature.trigger_id });
             }
             for (steps, 0..) |step, i| {
                 try writer.print("    [{d}] ", .{i});
@@ -646,7 +683,11 @@ pub fn verifyHarness(
                     result.planted_failure_seed = seed;
                     result.owned_planted_sig = try OwnedSignature.clone(allocator, sig);
                     result.planted_signature = result.owned_planted_sig.?.sig;
-                    result.planted_repro = .{ .shadow_config = planted_shadow_cfg, .shrunk = true };
+                    result.planted_repro = .{
+                        .signature = try sig.dupe(allocator),
+                        .shadow_config = planted_shadow_cfg,
+                        .shrunk = true,
+                    };
                 }
                 continue;
             }
@@ -656,6 +697,7 @@ pub fn verifyHarness(
                 rejected.deinit(allocator);
                 result.owned_planted_sig = null;
                 result.planted_signature = null;
+                if (result.planted_repro) |*repro| repro.deinit(allocator);
                 result.planted_repro = null;
             }
             planted_found = true;
@@ -680,7 +722,11 @@ pub fn verifyHarness(
                 else => {
                     result.planted_shrunk_steps = try allocator.dupe(Step, failing_prefix);
                     result.planted_shrunk_len = prefix_len;
-                    result.planted_repro = .{ .shadow_config = planted_shadow_cfg, .shrink_error = @errorName(err) };
+                    result.planted_repro = .{
+                        .signature = try result.planted_signature.?.dupe(allocator),
+                        .shadow_config = planted_shadow_cfg,
+                        .shrink_error = @errorName(err),
+                    };
                     result.verdict = .inconclusive;
                     result.inconclusive_reason = .planted_bug_shrink_failed;
                     result.hint = "planted bug failed to reproduce cleanly during shrinking; check for nondeterminism";
@@ -690,7 +736,7 @@ pub fn verifyHarness(
             };
             result.planted_shrunk_len = shrunk.shrunk_len;
             result.planted_shrunk_steps = shrunk.steps;
-            result.planted_repro = .{ .shadow_config = planted_shadow_cfg, .shrunk = true };
+            result.planted_repro = takeShrunkRepro(&shrunk, planted_shadow_cfg);
             shrunk.steps = &.{};
             shrunk.deinit(allocator);
             break;
@@ -766,7 +812,10 @@ pub fn verifyHarness(
                     var shrunk = shrunk_val;
                     result.clean_shrunk_len = shrunk.shrunk_len;
                     result.clean_shrunk_steps = shrunk.steps;
-                    result.clean_repro = .{ .shadow_config = config.shadow_config, .shrunk = true };
+                    result.clean_repro = takeShrunkRepro(&shrunk, config.shadow_config);
+                    if (result.clean_repro.?.trigger_changed and result.hint.len == 0) {
+                        result.hint = trigger_changed_hint;
+                    }
                     shrunk.steps = &.{};
                     shrunk.deinit(allocator);
                 } else |err| switch (err) {
@@ -774,7 +823,11 @@ pub fn verifyHarness(
                     else => {
                         result.clean_shrunk_steps = try allocator.dupe(Step, failing_prefix);
                         result.clean_shrunk_len = prefix_len;
-                        result.clean_repro = .{ .shadow_config = config.shadow_config, .shrink_error = @errorName(err) };
+                        result.clean_repro = .{
+                            .signature = try result.clean_failure.?.signature.dupe(allocator),
+                            .shadow_config = config.shadow_config,
+                            .shrink_error = @errorName(err),
+                        };
                         if (result.hint.len == 0) {
                             result.hint = "clean failure did not reproduce during shrinking; the embedded trace is the unshrunk failing prefix, check for nondeterminism";
                         }
