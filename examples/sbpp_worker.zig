@@ -2,9 +2,12 @@ const std = @import("std");
 const sinebar = @import("sinebar");
 const raster = @import("raster_diff.zig");
 
+const max_noise_lines = 20_000;
+
 const Mode = enum {
     healthy,
     crash_on_trigger,
+    panic_on_trigger,
     hang_on_trigger,
     bad_hello,
     bad_schema,
@@ -54,6 +57,10 @@ const WorkerState = struct {
                 if (self.armed) {
                     switch (self.mode) {
                         .crash_on_trigger => std.process.abort(),
+                        .panic_on_trigger => {
+                            for (0..max_noise_lines) |i| std.debug.print("worker noise line {d}\n", .{i});
+                            @panic("raster worker hit the armed trigger");
+                        },
                         .hang_on_trigger => {
                             while (true) {
                                 self.io.sleep(.fromMilliseconds(500), .awake) catch {};
@@ -97,6 +104,7 @@ const WorkerState = struct {
 fn parseMode(arg: []const u8) !Mode {
     if (std.mem.eql(u8, arg, "--mode=healthy")) return .healthy;
     if (std.mem.eql(u8, arg, "--mode=crash-on-trigger")) return .crash_on_trigger;
+    if (std.mem.eql(u8, arg, "--mode=panic-on-trigger")) return .panic_on_trigger;
     if (std.mem.eql(u8, arg, "--mode=hang-on-trigger")) return .hang_on_trigger;
     if (std.mem.eql(u8, arg, "--mode=bad-hello")) return .bad_hello;
     if (std.mem.eql(u8, arg, "--mode=bad-schema")) return .bad_schema;

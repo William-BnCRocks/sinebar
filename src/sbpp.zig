@@ -120,12 +120,49 @@ fn isHostStartupError(detail: []const u8) bool {
         std.mem.eql(u8, detail, "job_assign_failed") or
         std.mem.eql(u8, detail, "resume_failed") or
         std.mem.eql(u8, detail, "watchdog_spawn_failed") or
+        std.mem.eql(u8, detail, "stderr_reader_spawn_failed") or
         std.mem.eql(u8, detail, "missing_stdin_pipe") or
         std.mem.eql(u8, detail, "missing_stdout_pipe") or
         std.mem.eql(u8, detail, "hello_read_io_error") or
         std.mem.eql(u8, detail, "wait_failed") or
         std.mem.eql(u8, detail, "shutdown_drain_io_error");
 }
+
+fn writeTermJson(writer: *std.Io.Writer, term: ?std.process.Child.Term) std.Io.Writer.Error!void {
+    const t = term orelse return writer.writeAll("null");
+    const code: u32 = switch (t) {
+        .exited => |c| c,
+        .unknown => |c| c,
+        .signal, .stopped => |sig| @intCast(@backingInt(sig)),
+    };
+    try writer.print("{{\"kind\":\"{s}\",\"code\":{d}}}", .{ @tagName(t), code });
+}
+
+fn writeOptIndexJson(writer: *std.Io.Writer, index: ?usize) std.Io.Writer.Error!void {
+    if (index) |i| {
+        try writer.print("{d}", .{i});
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeOptSignatureJson(writer: *std.Io.Writer, signature: ?shrink.FailureSignature) std.Io.Writer.Error!void {
+    if (signature) |sig| {
+        try sig.writeJson(writer);
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeOptDigestJson(writer: *std.Io.Writer, digest: ?StepDigest) std.Io.Writer.Error!void {
+    const d = digest orelse return writer.writeAll("null");
+    try writer.print("{{\"outcome\":\"{s}\",\"observable_digest\":\"0x{x:0>16}\"}}", .{
+        @tagName(d.outcome),
+        d.observable_digest,
+    });
+}
+
+pub const max_stderr_tail_bytes: usize = 4096;
 
 pub const ChildRunResult = struct {
     status: RunStatus,
@@ -135,12 +172,49 @@ pub const ChildRunResult = struct {
     term: ?std.process.Child.Term = null,
     error_detail: []const u8 = "",
     digests: []StepDigest = &.{},
+    stderr_tail: []const u8 = "",
+    stderr_dropped_bytes: u64 = 0,
 
     pub fn deinit(self: *ChildRunResult, allocator: std.mem.Allocator) void {
+        if (self.stderr_tail.len > 0) {
+            allocator.free(self.stderr_tail);
+            self.stderr_tail = "";
+        }
         if (self.digests.len > 0) {
             allocator.free(self.digests);
             self.digests = &.{};
         }
+    }
+
+    pub fn writeSummary(self: ChildRunResult, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("sbpp_child status={s} steps_executed={d}", .{ @tagName(self.status), self.steps_executed });
+        if (self.failed_step_index) |idx| try writer.print(" failed_step={d}", .{idx});
+        if (self.error_detail.len > 0) try writer.print(" detail={s}", .{self.error_detail});
+        if (self.signature()) |sig| try writer.print(" signature=({f})", .{sig});
+        if (self.stderr_tail.len > 0) {
+            try writer.print(" stderr_dropped_bytes={d} stderr_tail={q}", .{ self.stderr_dropped_bytes, self.stderr_tail });
+        }
+    }
+
+    pub fn format(self: ChildRunResult, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.writeSummary(writer);
+    }
+
+    pub fn writeJson(self: ChildRunResult, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{{\"status\":\"{s}\",\"steps_executed\":{d},\"failed_step_index\":", .{
+            @tagName(self.status),
+            self.steps_executed,
+        });
+        try writeOptIndexJson(writer, self.failed_step_index);
+        try writer.print(",\"ack_received\":{any},\"term\":", .{self.ack_received});
+        try writeTermJson(writer, self.term);
+        try writer.writeAll(",\"error_detail\":");
+        try trace.writeJsonString(writer, self.error_detail);
+        try writer.writeAll(",\"signature\":");
+        try writeOptSignatureJson(writer, self.signature());
+        try writer.print(",\"stderr_dropped_bytes\":{d},\"stderr_tail\":", .{self.stderr_dropped_bytes});
+        try trace.writeJsonString(writer, self.stderr_tail);
+        try writer.writeByte('}');
     }
 
     pub fn signature(self: ChildRunResult) ?shrink.FailureSignature {
@@ -212,6 +286,33 @@ pub const CrossBinaryResult = struct {
     pub fn deinit(self: *CrossBinaryResult, allocator: std.mem.Allocator) void {
         self.ref_result.deinit(allocator);
         self.cand_result.deinit(allocator);
+    }
+
+    pub fn writeSummary(self: CrossBinaryResult, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("sbpp_diff status={s}", .{@tagName(self.status)});
+        if (self.failed_step_index) |idx| try writer.print(" failed_step={d}", .{idx});
+        if (self.signature()) |sig| try writer.print(" signature=({f})", .{sig});
+        try writer.print(" reference=({f}) candidate=({f})", .{ self.ref_result, self.cand_result });
+    }
+
+    pub fn format(self: CrossBinaryResult, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.writeSummary(writer);
+    }
+
+    pub fn writeJson(self: CrossBinaryResult, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{{\"schema\":\"sinebar.sbpp_diff.v1\",\"status\":\"{s}\",\"failed_step_index\":", .{@tagName(self.status)});
+        try writeOptIndexJson(writer, self.failed_step_index);
+        try writer.writeAll(",\"signature\":");
+        try writeOptSignatureJson(writer, self.signature());
+        try writer.writeAll(",\"reference_digest\":");
+        try writeOptDigestJson(writer, self.ref_digest);
+        try writer.writeAll(",\"candidate_digest\":");
+        try writeOptDigestJson(writer, self.cand_digest);
+        try writer.writeAll(",\"reference\":");
+        try self.ref_result.writeJson(writer);
+        try writer.writeAll(",\"candidate\":");
+        try self.cand_result.writeJson(writer);
+        try writer.writeByte('}');
     }
 
     pub fn signature(self: CrossBinaryResult) ?shrink.FailureSignature {
@@ -678,6 +779,70 @@ fn forceTerminateChildId(child_id: std.process.Child.Id, job: JobHandle) void {
         },
     }
 }
+
+const StderrTail = struct {
+    const poll_ms = 20;
+    const drain_after_stop_ms = 200;
+
+    io: std.Io = undefined,
+    file: ?std.Io.File = null,
+    thread: ?std.Thread = null,
+    stop: std.atomic.Value(bool) = .init(false),
+    buf: [max_stderr_tail_bytes]u8 = undefined,
+    len: usize = 0,
+    total: u64 = 0,
+
+    fn start(self: *StderrTail, io: std.Io, file: std.Io.File) !void {
+        self.io = io;
+        self.file = file;
+        self.thread = try std.Thread.spawn(.{}, readLoop, .{self});
+    }
+
+    fn append(self: *StderrTail, bytes: []const u8) void {
+        self.total += bytes.len;
+        const incoming = if (bytes.len > self.buf.len) bytes[bytes.len - self.buf.len ..] else bytes;
+        const keep = @min(self.len, self.buf.len - incoming.len);
+        @memmove(self.buf[0..keep], self.buf[self.len - keep ..][0..keep]);
+        @memcpy(self.buf[keep..][0..incoming.len], incoming);
+        self.len = keep + incoming.len;
+    }
+
+    fn readLoop(self: *StderrTail) void {
+        const file = self.file.?;
+        var stop_deadline: ?std.Io.Timestamp = null;
+        var chunk: [1024]u8 = undefined;
+        while (true) {
+            if (stop_deadline == null and self.stop.load(.acquire)) {
+                stop_deadline = computeDeadline(self.io, drain_after_stop_ms);
+            }
+            if (stop_deadline) |deadline| {
+                if (remainingDeadlineNs(self.io, deadline) <= 0) return;
+            }
+            switch (waitPipeReadableDeadline(file, self.io, computeDeadline(self.io, poll_ms))) {
+                .readable => {
+                    var bufs = [_][]u8{&chunk};
+                    const n = file.readStreaming(self.io, &bufs) catch return;
+                    if (n == 0) return;
+                    self.append(chunk[0..n]);
+                },
+                .timed_out => if (stop_deadline != null) return,
+                .eof, .io_error => return,
+            }
+        }
+    }
+
+    fn finish(self: *StderrTail) void {
+        self.stop.store(true, .release);
+        if (self.thread) |thread| {
+            thread.join();
+            self.thread = null;
+        }
+        if (self.file) |file| {
+            file.close(self.io);
+            self.file = null;
+        }
+    }
+};
 
 const StepWatchdog = struct {
     io: std.Io,
@@ -1189,8 +1354,8 @@ pub fn SbppDriver(comptime Action: type) type {
 
             var stdin_pipe: [2]linux.fd_t = .{ -1, -1 };
             var stdout_pipe: [2]linux.fd_t = .{ -1, -1 };
+            var stderr_pipe: [2]linux.fd_t = .{ -1, -1 };
             var err_pipe: [2]linux.fd_t = .{ -1, -1 };
-            var dev_null: linux.fd_t = -1;
 
             const closeIfOpen = struct {
                 fn f(fd: *linux.fd_t) void {
@@ -1208,15 +1373,14 @@ pub fn SbppDriver(comptime Action: type) type {
                 closeIfOpen(&stdout_pipe[1]);
                 closeIfOpen(&err_pipe[0]);
                 closeIfOpen(&err_pipe[1]);
-                closeIfOpen(&dev_null);
+                closeIfOpen(&stderr_pipe[0]);
+                closeIfOpen(&stderr_pipe[1]);
             }
 
             if (linux.errno(linux.pipe2(&stdin_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
             if (linux.errno(linux.pipe2(&stdout_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
 
-            const null_rc = linux.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-            if (linux.errno(null_rc) != .SUCCESS) return error.SpawnFailed;
-            dev_null = @intCast(null_rc);
+            if (linux.errno(linux.pipe2(&stderr_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SpawnFailed;
 
             linux_fork_mutex.lockUncancelable(io);
             var fork_locked = true;
@@ -1240,7 +1404,7 @@ pub fn SbppDriver(comptime Action: type) type {
                 var c_err = err_pipe[1];
                 var c_stdin = stdin_pipe[0];
                 var c_stdout = stdout_pipe[1];
-                var c_null = dev_null;
+                var c_stderr = stderr_pipe[1];
 
                 const moveAboveStdio = struct {
                     fn f(fd: *linux.fd_t) bool {
@@ -1256,12 +1420,12 @@ pub fn SbppDriver(comptime Action: type) type {
                 if (!moveAboveStdio(&c_err)) bail(c_err);
                 if (!moveAboveStdio(&c_stdin)) bail(c_err);
                 if (!moveAboveStdio(&c_stdout)) bail(c_err);
-                if (!moveAboveStdio(&c_null)) bail(c_err);
+                if (!moveAboveStdio(&c_stderr)) bail(c_err);
 
                 if (linux.errno(linux.setpgid(0, 0)) != .SUCCESS) bail(c_err);
                 if (linux.errno(linux.dup2(c_stdin, 0)) != .SUCCESS) bail(c_err);
                 if (linux.errno(linux.dup2(c_stdout, 1)) != .SUCCESS) bail(c_err);
-                if (linux.errno(linux.dup2(c_null, 2)) != .SUCCESS) bail(c_err);
+                if (linux.errno(linux.dup2(c_stderr, 2)) != .SUCCESS) bail(c_err);
 
                 const arg0 = argv[0];
                 if (std.mem.indexOfScalar(u8, arg0, '/') != null) {
@@ -1293,7 +1457,7 @@ pub fn SbppDriver(comptime Action: type) type {
             fork_locked = false;
             closeIfOpen(&stdin_pipe[0]);
             closeIfOpen(&stdout_pipe[1]);
-            closeIfOpen(&dev_null);
+            closeIfOpen(&stderr_pipe[1]);
 
             var err_byte: [1]u8 = undefined;
             var exec_failed = false;
@@ -1342,6 +1506,7 @@ pub fn SbppDriver(comptime Action: type) type {
             if (exec_failed or exec_timed_out) {
                 closeIfOpen(&stdin_pipe[1]);
                 closeIfOpen(&stdout_pipe[0]);
+                closeIfOpen(&stderr_pipe[0]);
                 _ = linux.kill(-pid, std.posix.SIG.KILL);
                 _ = linux.kill(pid, std.posix.SIG.KILL);
                 var status: i32 = 0;
@@ -1360,13 +1525,15 @@ pub fn SbppDriver(comptime Action: type) type {
             const parent_stdout_fd = stdout_pipe[0];
             stdin_pipe[1] = -1;
             stdout_pipe[0] = -1;
+            const parent_stderr_fd = stderr_pipe[0];
+            stderr_pipe[0] = -1;
 
             return .{
                 .id = pid,
                 .thread_handle = {},
                 .stdin = .{ .handle = parent_stdin_fd, .flags = .{ .nonblocking = false } },
                 .stdout = .{ .handle = parent_stdout_fd, .flags = .{ .nonblocking = false } },
-                .stderr = null,
+                .stderr = .{ .handle = parent_stderr_fd, .flags = .{ .nonblocking = false } },
                 .request_resource_usage_statistics = false,
             };
         }
@@ -1377,6 +1544,27 @@ pub fn SbppDriver(comptime Action: type) type {
             steps: []const Step,
             cfg: ChildConfig,
             record_digests: bool,
+        ) error{OutOfMemory}!ChildRunResult {
+            var stderr_tail: StderrTail = .{};
+            var result = blk: {
+                defer stderr_tail.finish();
+                break :blk try runTraceCapturing(io, allocator, steps, cfg, record_digests, &stderr_tail);
+            };
+            errdefer result.deinit(allocator);
+            if (stderr_tail.len > 0) {
+                result.stderr_tail = try allocator.dupe(u8, stderr_tail.buf[0..stderr_tail.len]);
+                result.stderr_dropped_bytes = stderr_tail.total - stderr_tail.len;
+            }
+            return result;
+        }
+
+        fn runTraceCapturing(
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            steps: []const Step,
+            cfg: ChildConfig,
+            record_digests: bool,
+            stderr_tail: *StderrTail,
         ) error{OutOfMemory}!ChildRunResult {
             if (cfg.argv.len == 0 or cfg.argv[0].len == 0) {
                 return .{
@@ -1402,7 +1590,7 @@ pub fn SbppDriver(comptime Action: type) type {
                     .argv = cfg.argv,
                     .stdin = .pipe,
                     .stdout = .pipe,
-                    .stderr = .ignore,
+                    .stderr = if (builtin.os.tag == .wasi) .ignore else .pipe,
                     .pgid = if (builtin.os.tag == .windows or builtin.os.tag == .wasi) null else 0,
                     .start_suspended = builtin.os.tag == .windows,
                 }) catch |err| {
@@ -1412,6 +1600,17 @@ pub fn SbppDriver(comptime Action: type) type {
                         .error_detail = "spawn_failed",
                     };
                 };
+
+            if (child.stderr) |stderr_file| {
+                child.stderr = null;
+                stderr_tail.start(io, stderr_file) catch {
+                    forceKillAndReapChild(&child, if (builtin.os.tag == .windows) null else {}, io);
+                    return .{
+                        .status = .startup_error,
+                        .error_detail = "stderr_reader_spawn_failed",
+                    };
+                };
+            }
 
             const child_id = child.id orelse {
                 forceKillAndReapChild(&child, if (builtin.os.tag == .windows) null else {}, io);
@@ -2810,4 +3009,57 @@ test "diff: shrinkCrossBinaryFailureWithClassifier supports 2-arg, 3-arg, null, 
     );
     defer shrunk_ptr.deinit(allocator);
     try std.testing.expectEqualStrings("ref_runner_startup_error", shrunk_ptr.signature.failed_invariant_id);
+}
+
+test "StderrTail keeps the last bytes and counts what it dropped" {
+    var tail: StderrTail = .{};
+    tail.append("start ");
+    try std.testing.expectEqualStrings("start ", tail.buf[0..tail.len]);
+    const filler: [max_stderr_tail_bytes - 3]u8 = @splat('x');
+    tail.append(&filler);
+    try std.testing.expectEqual(max_stderr_tail_bytes, tail.len);
+    try std.testing.expectEqualStrings("rt x", tail.buf[0..4]);
+    const huge: [max_stderr_tail_bytes * 2 + 1]u8 = @splat('y');
+    tail.append(&huge);
+    tail.append("END");
+    try std.testing.expectEqual(max_stderr_tail_bytes, tail.len);
+    try std.testing.expectEqualStrings("yEND", tail.buf[tail.len - 4 .. tail.len]);
+    try std.testing.expectEqual(@as(u64, 6 + filler.len + huge.len + 3), tail.total);
+}
+
+test "ChildRunResult and CrossBinaryResult JSON carry signature, digests and escaped stderr" {
+    const alloc = std.testing.allocator;
+    const passed: ChildRunResult = .{ .status = .passed, .steps_executed = 3 };
+    const crashed: ChildRunResult = .{
+        .status = .crash,
+        .steps_executed = 2,
+        .failed_step_index = 1,
+        .ack_received = true,
+        .term = .{ .exited = 3 },
+        .error_detail = "step_crash",
+        .stderr_tail = "panic: \"bad\"\n\xff",
+        .stderr_dropped_bytes = 9,
+    };
+    const result: CrossBinaryResult = .{
+        .status = .cand_failed,
+        .failed_step_index = 1,
+        .ref_result = passed,
+        .cand_result = crashed,
+        .ref_digest = .{ .outcome = .ok, .observable_digest = 0xab },
+    };
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try result.writeJson(&out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("sinebar.sbpp_diff.v1", root.get("schema").?.string);
+    try std.testing.expect(result.signature().?.matchesJson(root.get("signature").?));
+    try std.testing.expectEqualStrings("0x00000000000000ab", root.get("reference_digest").?.object.get("observable_digest").?.string);
+    try std.testing.expect(root.get("candidate_digest").? == .null);
+    const cand = root.get("candidate").?.object;
+    try std.testing.expectEqual(@as(i64, 3), cand.get("term").?.object.get("code").?.integer);
+    try std.testing.expectEqual(@as(i64, 9), cand.get("stderr_dropped_bytes").?.integer);
+    try std.testing.expect(std.mem.startsWith(u8, cand.get("stderr_tail").?.string, "panic: \"bad\"\n"));
+    try std.testing.expect(root.get("reference").?.object.get("signature").? == .null);
 }
