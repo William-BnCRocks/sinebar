@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) !void {
     const c_abi_symbols = &.{
         "consumer_smoke_add",
         "consumer_smoke_tls_bump",
+        "consumer_smoke_point_sum",
     };
 
     const c_abi_host_lib = b.addLibrary(.{
@@ -91,6 +92,29 @@ pub fn build(b: *std.Build) !void {
         .name = "consumer-c-abi-host-symbols",
         .library = c_abi_host_lib,
         .symbols = c_abi_symbols,
+    });
+
+    const c_abi_mutation_step = b.step("c-abi-mutation-probe", "C ABI audits that must reject mutated headers and an unlisted export");
+    const header_text = @embedFile("include/demo_c_api.h");
+    const header_mutations = [_]struct { name: []const u8, from: []const u8, to: []const u8 }{
+        .{ .name = "wide-return", .from = "uint32_t consumer_smoke_add", .to = "uint64_t consumer_smoke_add" },
+        .{ .name = "wide-parameter", .from = "consumer_smoke_add(uint32_t a", .to = "consumer_smoke_add(uint64_t a" },
+        .{ .name = "wide-field", .from = "int32_t y;", .to = "int64_t y;" },
+    };
+    for (header_mutations) |mutation| {
+        const mutated = try std.mem.replaceOwned(u8, b.allocator, header_text, mutation.from, mutation.to);
+        if (std.mem.eql(u8, mutated, header_text)) return error.HeaderMutationDidNotApply;
+        sinebar_build.addCAbiAudit(b, c_abi_mutation_step, .{
+            .name = b.fmt("mutated-{s}", .{mutation.name}),
+            .library = c_abi_host_lib,
+            .header = b.addWriteFiles().add("demo_c_api.h", mutated),
+            .symbols = c_abi_symbols,
+        });
+    }
+    sinebar_build.addCAbiAudit(b, c_abi_mutation_step, .{
+        .name = "unlisted-export",
+        .library = c_abi_host_lib,
+        .symbols = &.{ "consumer_smoke_add", "consumer_smoke_point_sum" },
     });
 
     const arm64_linux_target = b.resolveTargetQuery(.{

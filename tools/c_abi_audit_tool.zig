@@ -3,10 +3,12 @@ const std = @import("std");
 pub const ArchiveSymbols = struct {
     defined: std.StringHashMapUnmanaged(void) = .empty,
     member_reps: std.AutoArrayHashMapUnmanaged(u64, []const u8) = .empty,
+    defined_in: std.StringArrayHashMapUnmanaged(u64) = .empty,
 
     pub fn deinit(self: *ArchiveSymbols, alloc: std.mem.Allocator) void {
         self.defined.deinit(alloc);
         self.member_reps.deinit(alloc);
+        self.defined_in.deinit(alloc);
     }
 };
 
@@ -31,6 +33,8 @@ fn recordSymbol(
     if (stripped.len == 0) return;
     if (!leading_underscore or raw_name[0] == '_') {
         try out.defined.put(alloc, stripped, {});
+        const owner = try out.defined_in.getOrPut(alloc, stripped);
+        if (!owner.found_existing) owner.value_ptr.* = member_off;
         const gop = try out.member_reps.getOrPut(alloc, member_off);
         if (!gop.found_existing) {
             gop.value_ptr.* = stripped;
@@ -159,6 +163,91 @@ pub fn parseArchiveSymbols(
     return out;
 }
 
+fn archiveMemberName(bytes: []const u8, member_off: u64) []const u8 {
+    const off = std.math.cast(usize, member_off) orelse return "";
+    if (off > bytes.len or bytes.len - off < 60) return "";
+    const field = trimAsciiSpace(bytes[off..][0..16]);
+    if (std.mem.startsWith(u8, field, "#1/")) {
+        const len = std.fmt.parseInt(usize, field[3..], 10) catch return "";
+        if (len > bytes.len - off - 60) return "";
+        return std.mem.trimEnd(u8, bytes[off + 60 ..][0..len], "\x00 ");
+    }
+    if (field.len > 1 and field[0] == '/') {
+        const name_off = std.fmt.parseInt(usize, field[1..], 10) catch return "";
+        return longMemberName(bytes, name_off);
+    }
+    return std.mem.trimEnd(u8, field, "/");
+}
+
+fn longMemberName(bytes: []const u8, name_off: usize) []const u8 {
+    var pos: usize = 8;
+    while (pos + 60 <= bytes.len) {
+        const hdr = bytes[pos..][0..60];
+        const size = std.fmt.parseInt(usize, trimAsciiSpace(hdr[48..58]), 10) catch return "";
+        const body_start = pos + 60;
+        if (size > bytes.len - body_start) return "";
+        if (std.mem.eql(u8, trimAsciiSpace(hdr[0..16]), "//")) {
+            const table = bytes[body_start..][0..size];
+            if (name_off >= table.len) return "";
+            const rest = table[name_off..];
+            const end = std.mem.findAny(u8, rest, "\x00\n") orelse rest.len;
+            return std.mem.trimEnd(u8, rest[0..end], "/");
+        }
+        pos = body_start + size + (size & 1);
+    }
+    return "";
+}
+
+fn isToolchainMember(name: []const u8) bool {
+    const base = if (std.mem.findLastAny(u8, name, "/\\")) |sep| name[sep + 1 ..] else name;
+    const stem = if (std.mem.startsWith(u8, base, "lib")) base[3..] else base;
+    for ([_][]const u8{ "compiler_rt", "ubsan_rt" }) |runtime| {
+        if (std.mem.startsWith(u8, stem, runtime)) return true;
+    }
+    return false;
+}
+
+fn isCAbiName(name: []const u8) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    if (std.mem.startsWith(u8, name, "_Z") or std.mem.startsWith(u8, name, "__imp_")) return false;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
+}
+
+fn matchesPattern(pattern: []const u8, name: []const u8) bool {
+    if (std.mem.endsWith(u8, pattern, "*")) return std.mem.startsWith(u8, name, pattern[0 .. pattern.len - 1]);
+    return std.mem.eql(u8, pattern, name);
+}
+
+fn matchesAny(patterns: []const []const u8, name: []const u8) bool {
+    for (patterns) |pattern| {
+        if (matchesPattern(pattern, name)) return true;
+    }
+    return false;
+}
+
+fn findUnlistedExports(
+    alloc: std.mem.Allocator,
+    archive_bytes: []const u8,
+    parsed: ArchiveSymbols,
+    required: []const []const u8,
+    allowed: []const []const u8,
+) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
+    var it = parsed.defined_in.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (!isCAbiName(name)) continue;
+        if (matchesAny(required, name) or matchesAny(allowed, name)) continue;
+        if (isToolchainMember(archiveMemberName(archive_bytes, entry.value_ptr.*))) continue;
+        try out.append(alloc, name);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 fn appendZigEscapedLiteral(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), text: []const u8) !void {
     for (text) |c| {
         switch (c) {
@@ -260,7 +349,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (args_list.items.len < 6) {
-        std.log.err("usage: c_abi_audit_tool <archive> <leading_underscore:0|1> <out_members_zig> <header_or_dash> <out_probe_c_or_dash> <sym1> [sym2...]", .{});
+        std.log.err("usage: c_abi_audit_tool <archive> <leading_underscore:0|1> <out_members_zig> <header_or_dash> <out_probe_c_or_dash> <sym1> [sym2...] [--allow-unlisted=<name or prefix*>...]", .{});
         return error.InvalidArguments;
     }
 
@@ -269,7 +358,17 @@ pub fn main(init: std.process.Init) !void {
     const out_members_zig = args_list.items[2];
     const header_arg = args_list.items[3];
     const out_probe_c = args_list.items[4];
-    const required_symbols = args_list.items[5..];
+    const allow_prefix = "--allow-unlisted=";
+    var required_list: std.ArrayList([]const u8) = .empty;
+    var allowed_list: std.ArrayList([]const u8) = .empty;
+    for (args_list.items[5..]) |arg| {
+        if (std.mem.startsWith(u8, arg, allow_prefix)) {
+            try allowed_list.append(alloc, arg[allow_prefix.len..]);
+        } else {
+            try required_list.append(alloc, arg);
+        }
+    }
+    const required_symbols = required_list.items;
 
     const cwd = std.Io.Dir.cwd();
     const archive_bytes = try cwd.readFileAlloc(init.io, archive_path, alloc, .limited(256 * 1024 * 1024));
@@ -284,8 +383,15 @@ pub fn main(init: std.process.Init) !void {
             missing_count += 1;
         }
     }
+    const unlisted = try findUnlistedExports(alloc, archive_bytes, parsed, required_symbols, allowed_list.items);
+    for (unlisted) |sym| {
+        std.log.err("addCAbiAudit: '{s}' exports '{s}', which is missing from .symbols; list it or add it to .allowed_unlisted_exports", .{ archive_path, sym });
+    }
     if (missing_count > 0) {
         return error.MissingArchiveSymbol;
+    }
+    if (unlisted.len > 0) {
+        return error.UnlistedArchiveExport;
     }
 
     const members_zig = try generateMembersZig(alloc, required_symbols, parsed.member_reps.values());
@@ -427,4 +533,51 @@ test "parseArchiveSymbols reads direct __.SYMDEF_64 header and rejects overflow"
     std.mem.writeInt(u64, &bad_body, 0xFFFF_FFFF_FFFF_FFF0, .little);
     try appendArMember(alloc, &bad_ar, "__.SYMDEF_64", &bad_body);
     try std.testing.expectError(error.TruncatedArchive, parseArchiveSymbols(alloc, bad_ar.items, true));
+}
+
+test "findUnlistedExports reports library symbols and skips toolchain members, mangled names and allowed patterns" {
+    const alloc = std.testing.allocator;
+    var ar: std.ArrayList(u8) = .empty;
+    defer ar.deinit(alloc);
+    try ar.appendSlice(alloc, "!<arch>\n");
+
+    const names = [_][]const u8{ "listed", "forgotten", "_Zmangled", "dbg_dump", "__udivti3" };
+    var strings: std.ArrayList(u8) = .empty;
+    defer strings.deinit(alloc);
+    for (names) |name| {
+        try strings.appendSlice(alloc, name);
+        try strings.append(alloc, 0);
+    }
+    const long_names = "zig-cache/tmp/library_zcu.o/\nzig-cache/tmp/libcompiler_rt.o/\n";
+    const symtab_len = 4 + 4 * names.len + strings.items.len;
+    const first_member = 8 + 60 + symtab_len + (symtab_len & 1) + 60 + long_names.len + (long_names.len & 1);
+    const second_member = first_member + 60 + 2;
+
+    var symtab: std.ArrayList(u8) = .empty;
+    defer symtab.deinit(alloc);
+    var word: [4]u8 = undefined;
+    std.mem.writeInt(u32, &word, names.len, .big);
+    try symtab.appendSlice(alloc, &word);
+    for (0..names.len) |i| {
+        std.mem.writeInt(u32, &word, @intCast(if (i + 1 == names.len) second_member else first_member), .big);
+        try symtab.appendSlice(alloc, &word);
+    }
+    try symtab.appendSlice(alloc, strings.items);
+    try appendArMember(alloc, &ar, "/", symtab.items);
+    try appendArMember(alloc, &ar, "//", long_names);
+    try std.testing.expectEqual(first_member, ar.items.len);
+    try appendArMember(alloc, &ar, "/0", "aa");
+    const second_name = std.fmt.comptimePrint("/{d}", .{comptime std.mem.findScalar(u8, long_names, '\n').? + 1});
+    try appendArMember(alloc, &ar, second_name, "bb");
+
+    var parsed = try parseArchiveSymbols(alloc, ar.items, false);
+    defer parsed.deinit(alloc);
+    const unlisted = try findUnlistedExports(alloc, ar.items, parsed, &.{"listed"}, &.{"dbg_*"});
+    defer alloc.free(unlisted);
+    try std.testing.expectEqual(@as(usize, 1), unlisted.len);
+    try std.testing.expectEqualStrings("forgotten", unlisted[0]);
+
+    const strict = try findUnlistedExports(alloc, ar.items, parsed, &.{"listed"}, &.{});
+    defer alloc.free(strict);
+    try std.testing.expectEqual(@as(usize, 2), strict.len);
 }

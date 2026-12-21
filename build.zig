@@ -774,6 +774,9 @@ pub const CAbiAuditOptions = struct {
     link_libc: ?bool = null,
     link_libcpp: bool = false,
     system_libraries: []const []const u8 = &.{},
+    allowed_unlisted_exports: []const []const u8 = &.{},
+    compare_signatures: bool = true,
+    unverified_signatures: []const []const u8 = &.{},
 };
 
 fn isValidCIdentifier(sym: []const u8) bool {
@@ -786,6 +789,59 @@ fn isValidCIdentifier(sym: []const u8) bool {
         if (!ok) return false;
     }
     return true;
+}
+
+fn addCAbiSignatureCheck(
+    b: *std.Build,
+    parent_step: *std.Build.Step,
+    opts: CAbiAuditOptions,
+    header: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    link_libc: bool,
+) void {
+    const translate = b.addTranslateC(.{
+        .root_source_file = header,
+        .target = target,
+        .optimize = .debug,
+        .link_libc = link_libc,
+    });
+    translate.addIncludePath(header.dirname());
+    for (opts.include_paths) |inc| translate.addIncludePath(inc);
+    for (opts.c_flags) |flag| {
+        if (std.mem.startsWith(u8, flag, "-D") or std.mem.startsWith(u8, flag, "-U")) {
+            translate.addCFlags(&.{flag});
+        }
+    }
+
+    const names = b.addOptions();
+    names.addOption([]const []const u8, "symbols", opts.symbols);
+    names.addOption([]const []const u8, "unverified", opts.unverified_signatures);
+
+    const wf = b.addWriteFiles();
+    _ = wf.add("compare.zig", @embedFile("tools/c_abi_signature_compare.zig"));
+    const check_mod = b.createModule(.{
+        .root_source_file = wf.add("signature_check.zig",
+            \\const names = @import("signature_names");
+            \\comptime {
+            \\    @import("compare.zig").check(@import("c_header"), @import("zig_api"), .{
+            \\        .symbols = names.symbols,
+            \\        .unverified = names.unverified,
+            \\    });
+            \\}
+            \\
+        ),
+        .target = target,
+        .optimize = .debug,
+        .link_libc = link_libc,
+    });
+    check_mod.addOptions("signature_names", names);
+    check_mod.addImport("c_header", translate.createModule());
+    check_mod.addImport("zig_api", opts.library.root_module);
+    const check_obj = b.addObject(.{
+        .name = b.fmt("{s}-c-abi-signatures", .{opts.name}),
+        .root_module = check_mod,
+    });
+    parent_step.dependOn(&check_obj.step);
 }
 
 pub fn addCAbiAudit(
@@ -833,6 +889,8 @@ pub fn addCAbiAudit(
     const tool_exe = b.addExecutable(.{
         .name = b.fmt("{s}-c-abi-tool", .{opts.name}),
         .root_module = tool_mod,
+        .use_llvm = preferSelfHostedBackend(b.graph.host),
+        .use_lld = preferSelfHostedBackend(b.graph.host),
     });
 
     const run_tool = b.addRunArtifact(tool_exe);
@@ -849,6 +907,9 @@ pub fn addCAbiAudit(
     };
     for (opts.symbols) |sym| {
         run_tool.addArg(sym);
+    }
+    for (opts.allowed_unlisted_exports) |pattern| {
+        run_tool.addArg(b.fmt("--allow-unlisted={s}", .{pattern}));
     }
 
     const probe_mod = b.createModule(.{
@@ -890,6 +951,12 @@ pub fn addCAbiAudit(
     }
     _ = probe_lib.getEmittedBin();
     parent_step.dependOn(&probe_lib.step);
+
+    if (opts.header) |hdr| {
+        if (opts.compare_signatures and opts.library.root_module.root_source_file != null) {
+            addCAbiSignatureCheck(b, parent_step, opts, hdr, lib_target, should_link_libc);
+        }
+    }
 }
 
 fn isHostRunnableTarget(target: std.Build.ResolvedTarget) bool {
@@ -1227,6 +1294,16 @@ pub fn build(b: *std.Build) void {
     });
     const run_c_abi_tool_tests = b.addRunArtifact(c_abi_tool_tests);
 
+    const c_abi_signature_tests = b.addTest(.{
+        .name = "sinebar-c-abi-signature-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/c_abi_signature_compare.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_c_abi_signature_tests = b.addRunArtifact(c_abi_signature_tests);
+
     const audit_tool_test_mod = b.createModule(.{
         .root_source_file = b.path("tools/audit_tool.zig"),
         .target = b.graph.host,
@@ -1288,6 +1365,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_example_sbpp_conformance_tests.step);
     test_step.dependOn(&run_no_comments_tests.step);
     test_step.dependOn(&run_c_abi_tool_tests.step);
+    test_step.dependOn(&run_c_abi_signature_tests.step);
     test_step.dependOn(&run_audit_tool_tests.step);
     test_step.dependOn(&run_test_filter_tool_tests.step);
     if (isHostRunnableTarget(target)) {
@@ -1466,6 +1544,25 @@ pub fn build(b: *std.Build) void {
     zero_match_cmd.expectExitCode(1);
     zero_match_cmd.expectStdErrMatch("test filter 'no-such-test-name' matched no tests");
 
+    const c_abi_mutation_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "c-abi-mutation-probe",
+        "-Denable-audit=true",
+        "--cache-dir",
+    });
+    c_abi_mutation_cmd.setName("C ABI audit rejects mutated headers and unlisted exports");
+    c_abi_mutation_cmd.addDirectoryArg(consumer_cache_dir);
+    c_abi_mutation_cmd.setCwd(b.path("examples/consumer_smoke"));
+    c_abi_mutation_cmd.expectExitCode(1);
+    for ([_][]const u8{
+        "consumer_smoke_add return type: type differs: header has u64, Zig has u32",
+        "consumer_smoke_add parameter 1: type differs: header has u64, Zig has u32",
+        "demo_point: size differs: header has 16, Zig has 8",
+        "demo_point.y: offset differs: header has 8, Zig has 4",
+        "exports 'consumer_smoke_tls_bump', which is missing from .symbols",
+    }) |needle| c_abi_mutation_cmd.expectStdErrMatch(needle);
+
     const offline_lazy_files = b.addWriteFiles();
     _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/build.zig"), "build.zig");
     _ = offline_lazy_files.addCopyFile(b.path("examples/consumer_smoke/src/plain_test.zig"), "src/plain_test.zig");
@@ -1507,6 +1604,7 @@ pub fn build(b: *std.Build) void {
     }
     audit_step.dependOn(audit_boundaries_step);
     audit_step.dependOn(&gate_probe_cmd.step);
+    audit_step.dependOn(&c_abi_mutation_cmd.step);
     audit_step.dependOn(&zero_match_cmd.step);
     audit_step.dependOn(&consumer_audit_cmd.step);
     audit_step.dependOn(&consumer_offline_lazy_cmd.step);
