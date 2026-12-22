@@ -200,9 +200,8 @@ fn longMemberName(bytes: []const u8, name_off: usize) []const u8 {
 
 fn isToolchainMember(name: []const u8) bool {
     const base = if (std.mem.findLastAny(u8, name, "/\\")) |sep| name[sep + 1 ..] else name;
-    const stem = if (std.mem.startsWith(u8, base, "lib")) base[3..] else base;
-    for ([_][]const u8{ "compiler_rt", "ubsan_rt" }) |runtime| {
-        if (std.mem.startsWith(u8, stem, runtime)) return true;
+    for ([_][]const u8{ "compiler_rt.o", "compiler_rt.obj", "ubsan_rt.o", "ubsan_rt.obj" }) |runtime| {
+        if (std.mem.eql(u8, base, runtime)) return true;
     }
     return false;
 }
@@ -336,6 +335,16 @@ fn generateHeaderProbeC(
     return try buf.toOwnedSlice(alloc);
 }
 
+fn generateSignatureWrapper(alloc: std.mem.Allocator, prelude: []const u8, header_path: []const u8) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
+    try buf.appendSlice(alloc, prelude);
+    try buf.appendSlice(alloc, "#include \"");
+    try appendCIncludeEscaped(alloc, &buf, std.fs.path.basename(header_path));
+    try buf.appendSlice(alloc, "\"\n");
+    return buf.toOwnedSlice(alloc);
+}
+
 pub fn main(init: std.process.Init) !void {
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
@@ -349,7 +358,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (args_list.items.len < 6) {
-        std.log.err("usage: c_abi_audit_tool <archive> <leading_underscore:0|1> <out_members_zig> <header_or_dash> <out_probe_c_or_dash> <sym1> [sym2...] [--allow-unlisted=<name or prefix*>...]", .{});
+        std.log.err("usage: c_abi_audit_tool <archive> <leading_underscore:0|1> <out_members_zig> <header_or_dash> <out_probe_c_or_dash> <sym1> [sym2...] [--allow-unlisted=<name or prefix*>...] [--signature-prelude=<file> --signature-wrapper=<out_h>]", .{});
         return error.InvalidArguments;
     }
 
@@ -359,11 +368,19 @@ pub fn main(init: std.process.Init) !void {
     const header_arg = args_list.items[3];
     const out_probe_c = args_list.items[4];
     const allow_prefix = "--allow-unlisted=";
+    const prelude_prefix = "--signature-prelude=";
+    const wrapper_prefix = "--signature-wrapper=";
+    var signature_prelude: ?[]const u8 = null;
+    var signature_wrapper: ?[]const u8 = null;
     var required_list: std.ArrayList([]const u8) = .empty;
     var allowed_list: std.ArrayList([]const u8) = .empty;
     for (args_list.items[5..]) |arg| {
         if (std.mem.startsWith(u8, arg, allow_prefix)) {
             try allowed_list.append(alloc, arg[allow_prefix.len..]);
+        } else if (std.mem.startsWith(u8, arg, prelude_prefix)) {
+            signature_prelude = arg[prelude_prefix.len..];
+        } else if (std.mem.startsWith(u8, arg, wrapper_prefix)) {
+            signature_wrapper = arg[wrapper_prefix.len..];
         } else {
             try required_list.append(alloc, arg);
         }
@@ -371,6 +388,11 @@ pub fn main(init: std.process.Init) !void {
     const required_symbols = required_list.items;
 
     const cwd = std.Io.Dir.cwd();
+    if (signature_wrapper) |wrapper_path| {
+        const prelude = try cwd.readFileAlloc(init.io, signature_prelude orelse return error.InvalidArguments, alloc, .limited(1024 * 1024));
+        const wrapper = try generateSignatureWrapper(alloc, prelude, header_arg);
+        try cwd.writeFile(init.io, .{ .sub_path = wrapper_path, .data = wrapper });
+    }
     const archive_bytes = try cwd.readFileAlloc(init.io, archive_path, alloc, .limited(256 * 1024 * 1024));
 
     var parsed = try parseArchiveSymbols(alloc, archive_bytes, leading_underscore);
@@ -548,7 +570,7 @@ test "findUnlistedExports reports library symbols and skips toolchain members, m
         try strings.appendSlice(alloc, name);
         try strings.append(alloc, 0);
     }
-    const long_names = "zig-cache/tmp/library_zcu.o/\nzig-cache/tmp/libcompiler_rt.o/\n";
+    const long_names = "zig-cache/tmp/library_zcu.o/\nzig-cache/o/compiler_rt.o/\n";
     const symtab_len = 4 + 4 * names.len + strings.items.len;
     const first_member = 8 + 60 + symtab_len + (symtab_len & 1) + 60 + long_names.len + (long_names.len & 1);
     const second_member = first_member + 60 + 2;
@@ -580,4 +602,41 @@ test "findUnlistedExports reports library symbols and skips toolchain members, m
     const strict = try findUnlistedExports(alloc, ar.items, parsed, &.{"listed"}, &.{});
     defer alloc.free(strict);
     try std.testing.expectEqual(@as(usize, 2), strict.len);
+}
+
+test "only the exact Zig runtime members are exempt from the export audit" {
+    for ([_][]const u8{ "compiler_rt.o", "/cache/o/4c40/compiler_rt.o", "C:\\cache\\o\\f937\\compiler_rt.obj", "ubsan_rt.o" }) |name| {
+        try std.testing.expect(isToolchainMember(name));
+    }
+    for ([_][]const u8{ "compiler_rt_helpers.o", "ubsan_rt_shim.obj", "libcompiler_rt.o", "my_compiler_rt.o", "compiler_rt/user.o", "compiler_rt", "" }) |name| {
+        try std.testing.expect(!isToolchainMember(name));
+    }
+
+    const alloc = std.testing.allocator;
+    var ar: std.ArrayList(u8) = .empty;
+    defer ar.deinit(alloc);
+    try ar.appendSlice(alloc, "!<arch>\n");
+    const strings = "listed\x00forgotten\x00";
+    var symtab: [4 + 2 * 4 + strings.len]u8 = undefined;
+    const member_off = 8 + 60 + symtab.len + (symtab.len & 1) + 60 + 24;
+    std.mem.writeInt(u32, symtab[0..4], 2, .big);
+    std.mem.writeInt(u32, symtab[4..8], member_off, .big);
+    std.mem.writeInt(u32, symtab[8..12], member_off, .big);
+    @memcpy(symtab[12..], strings);
+    try appendArMember(alloc, &ar, "/", &symtab);
+    try appendArMember(alloc, &ar, "//", "compiler_rt_helpers.o/\n\n");
+    try std.testing.expectEqual(member_off, ar.items.len);
+    try appendArMember(alloc, &ar, "/0", "aa");
+    var parsed = try parseArchiveSymbols(alloc, ar.items, false);
+    defer parsed.deinit(alloc);
+    const unlisted = try findUnlistedExports(alloc, ar.items, parsed, &.{"listed"}, &.{});
+    defer alloc.free(unlisted);
+    try std.testing.expectEqual(@as(usize, 1), unlisted.len);
+    try std.testing.expectEqualStrings("forgotten", unlisted[0]);
+}
+
+test "generateSignatureWrapper puts the prelude before the header" {
+    const wrapper = try generateSignatureWrapper(std.testing.allocator, "#define A 1\n", "some/dir/api.h");
+    defer std.testing.allocator.free(wrapper);
+    try std.testing.expectEqualStrings("#define A 1\n#include \"api.h\"\n", wrapper);
 }

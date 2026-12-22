@@ -431,7 +431,7 @@ fn gateHelperCompiles(
         const entry = seen_steps.getOrPut(b.allocator, step) catch @panic("OOM");
         if (entry.found_existing) continue;
         if (step.cast(std.Build.Step.Compile)) |compile| {
-            if (compile.root_module.optimize == leg_optimize) dependOnAll(step, gates);
+            if ((compile.root_module.optimize orelse .debug) == leg_optimize) dependOnAll(step, gates);
         } else {
             pending_steps.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
         }
@@ -531,6 +531,8 @@ pub fn addAuditMatrix(
         const run_tests = b.addRunArtifact(tests);
         parent_step.dependOn(&run_tests.step);
         if (mode == .debug) {
+            dependOnAll(&tests.step, opts.prerequisites);
+            gateHelperCompiles(b, mod, opts.imports, mode, opts.prerequisites);
             if (opts.debug_gate) |gate| {
                 gate.dependOn(&run_tests.step);
             } else {
@@ -616,6 +618,12 @@ pub fn addFastTest(
         .use_lld = use_llvm,
     });
 
+    const run_tests = std.Build.Step.Run.create(b, b.fmt("run fast tests {s}", .{opts.name}));
+    run_tests.producer = tests;
+    run_tests.addArtifactArg(tests);
+    run_tests.has_side_effects = true;
+    const test_output = run_tests.captureStdErr(.{ .basename = "test-output.txt" });
+
     const wf = b.addWriteFiles();
     const tool_exe = b.addExecutable(.{
         .name = b.fmt("{s}-filter-tool", .{opts.name}),
@@ -628,11 +636,10 @@ pub fn addFastTest(
         .use_lld = preferSelfHostedBackend(b.graph.host),
     });
     const run_tool = b.addRunArtifact(tool_exe);
-    run_tool.setName(b.fmt("run fast tests {s}", .{opts.name}));
-    run_tool.addArtifactArg(tests);
+    run_tool.setName(b.fmt("check test filters {s}", .{opts.name}));
+    run_tool.addFileArg(test_output);
     run_tool.addArgs(opts.filters);
     run_tool.expectExitCode(0);
-    run_tool.has_side_effects = true;
     parent_step.dependOn(&run_tool.step);
 }
 
@@ -833,27 +840,135 @@ fn isValidCIdentifier(sym: []const u8) bool {
     return true;
 }
 
+const SignatureFlags = struct {
+    prelude: []const u8,
+    include_args: []const []const u8,
+    unsupported: []const []const u8,
+};
+
+fn stdcVersionDirective(standard: []const u8) []const u8 {
+    const versions = [_]struct { []const u8, []const u8 }{
+        .{ "89", "" },
+        .{ "90", "" },
+        .{ "99", "199901L" },
+        .{ "9x", "199901L" },
+        .{ "23", "202311L" },
+        .{ "2x", "202311L" },
+    };
+    inline for (versions) |entry| {
+        if (std.mem.endsWith(u8, standard, entry[0])) {
+            return "#undef __STDC_VERSION__\n" ++
+                (if (entry[1].len > 0) "#define __STDC_VERSION__ " ++ entry[1] ++ "\n" else "");
+        }
+    }
+    return "";
+}
+
+fn splitSignatureFlags(b: *std.Build, c_flags: []const []const u8) SignatureFlags {
+    const abi_flags = [_][]const u8{
+        "-fshort-enums",
+        "-fno-short-enums",
+        "-fshort-wchar",
+        "-fno-short-wchar",
+        "-fsigned-char",
+        "-fno-signed-char",
+        "-funsigned-char",
+        "-fno-unsigned-char",
+        "-fpack-struct",
+        "-mms-bitfields",
+        "-mno-ms-bitfields",
+        "-mlong-double-",
+        "-m32",
+        "-m64",
+        "-mx32",
+    };
+    const operand_flags = [_][]const u8{
+        "-D", "-U", "-include", "-imacros", "-isystem", "-iquote", "-idirafter", "-iframework", "-I", "-F",
+    };
+    const arena = b.allocator;
+    var defines: std.ArrayList(u8) = .empty;
+    var macro_files: std.ArrayList(u8) = .empty;
+    var includes: std.ArrayList(u8) = .empty;
+    var include_args: std.ArrayList([]const u8) = .empty;
+    var unsupported: std.ArrayList([]const u8) = .empty;
+
+    var idx: usize = 0;
+    next_flag: while (idx < c_flags.len) : (idx += 1) {
+        const flag = c_flags[idx];
+        for (abi_flags) |abi_flag| {
+            if (std.mem.startsWith(u8, flag, abi_flag)) {
+                unsupported.append(arena, flag) catch @panic("OOM");
+                continue :next_flag;
+            }
+        }
+        if (std.mem.startsWith(u8, flag, "-std=")) {
+            defines.appendSlice(arena, stdcVersionDirective(flag["-std=".len..])) catch @panic("OOM");
+            continue;
+        }
+        const name = for (operand_flags) |candidate| {
+            if (std.mem.startsWith(u8, flag, candidate)) break candidate;
+        } else continue;
+        const operand = if (flag.len > name.len) flag[name.len..] else blk: {
+            idx += 1;
+            if (idx == c_flags.len) break;
+            break :blk c_flags[idx];
+        };
+        if (std.mem.eql(u8, name, "-D")) {
+            const eq = std.mem.findScalar(u8, operand, '=');
+            defines.appendSlice(arena, b.fmt("#define {s} {s}\n", .{
+                operand[0 .. eq orelse operand.len],
+                if (eq) |at| operand[at + 1 ..] else "1",
+            })) catch @panic("OOM");
+        } else if (std.mem.eql(u8, name, "-U")) {
+            defines.appendSlice(arena, b.fmt("#undef {s}\n", .{operand})) catch @panic("OOM");
+        } else if (std.mem.eql(u8, name, "-imacros")) {
+            macro_files.appendSlice(arena, b.fmt("#include \"{s}\"\n", .{operand})) catch @panic("OOM");
+        } else if (std.mem.eql(u8, name, "-include")) {
+            includes.appendSlice(arena, b.fmt("#include \"{s}\"\n", .{operand})) catch @panic("OOM");
+        } else {
+            const translate_name = if (std.mem.eql(u8, name, "-iquote")) "-I" else name;
+            include_args.appendSlice(arena, &.{ translate_name, operand }) catch @panic("OOM");
+        }
+    }
+    return .{
+        .prelude = std.mem.concat(arena, u8, &.{ defines.items, macro_files.items, includes.items }) catch @panic("OOM"),
+        .include_args = include_args.items,
+        .unsupported = unsupported.items,
+    };
+}
+
 fn addCAbiSignatureCheck(
     b: *std.Build,
     parent_step: *std.Build.Step,
     opts: CAbiAuditOptions,
     header: std.Build.LazyPath,
+    audit_tool: *std.Build.Step.Run,
     target: std.Build.ResolvedTarget,
     link_libc: bool,
 ) void {
+    const flags = splitSignatureFlags(b, opts.c_flags);
+    if (flags.unsupported.len > 0) {
+        parent_step.dependOn(&b.addFail(b.fmt(
+            "addCAbiAudit: '{s}' passes {s} in .c_flags, which can change C type layouts but cannot be applied by the signature check; set .compare_signatures = false for this header",
+            .{ opts.name, std.mem.join(b.allocator, " ", flags.unsupported) catch @panic("OOM") },
+        )).step);
+        return;
+    }
+    const configured_header = if (flags.prelude.len == 0) header else blk: {
+        const prelude = b.addWriteFiles().add("_sinebar_c_abi_prelude.h", flags.prelude);
+        audit_tool.addPrefixedFileArg("--signature-prelude=", prelude);
+        break :blk audit_tool.addPrefixedOutputFileArg("--signature-wrapper=", "_sinebar_c_abi_header.h");
+    };
     const translate = b.addTranslateC(.{
-        .root_source_file = header,
+        .root_source_file = configured_header,
         .target = target,
         .optimize = .debug,
         .link_libc = link_libc,
     });
     translate.addIncludePath(header.dirname());
     for (opts.include_paths) |inc| translate.addIncludePath(inc);
-    for (opts.c_flags) |flag| {
-        if (std.mem.startsWith(u8, flag, "-D") or std.mem.startsWith(u8, flag, "-U")) {
-            translate.addCFlags(&.{flag});
-        }
-    }
+    translate.addCFlags(flags.include_args);
+    if (flags.prelude.len > 0) translate.addAfterIncludePath(b.path("."));
 
     const names = b.addOptions();
     names.addOption([]const []const u8, "symbols", opts.symbols);
@@ -996,7 +1111,7 @@ pub fn addCAbiAudit(
 
     if (opts.header) |hdr| {
         if (opts.compare_signatures and opts.library.root_module.root_source_file != null) {
-            addCAbiSignatureCheck(b, parent_step, opts, hdr, lib_target, should_link_libc);
+            addCAbiSignatureCheck(b, parent_step, opts, hdr, run_tool, lib_target, should_link_libc);
         }
     }
 }
@@ -1637,7 +1752,50 @@ pub fn build(b: *std.Build) void {
         "demo_point: size differs: header has 16, Zig has 8",
         "demo_point.y: offset differs: header has 8, Zig has 4",
         "exports 'consumer_smoke_tls_bump', which is missing from .symbols",
+        "flagged_level parameter 1: type differs: header has u64, Zig has u32",
+        "passes -fshort-enums in .c_flags",
     }) |needle| c_abi_mutation_cmd.expectStdErrMatch(needle);
+
+    const prerequisite_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "prerequisite-probe",
+        "-Denable-audit=true",
+        "--summary",
+        "all",
+        "--cache-dir",
+    });
+    prerequisite_cmd.setName("a failed prerequisite blocks the Debug leg and its helpers");
+    prerequisite_cmd.addDirectoryArg(consumer_cache_dir);
+    prerequisite_cmd.setCwd(b.path("examples/consumer_smoke"));
+    prerequisite_cmd.expectExitCode(1);
+    for ([_][]const u8{
+        "prerequisite failed on purpose",
+        "compile test prerequisite-probe-debug debug native transitive failure",
+        "compile exe gate-probe-helper-debug debug native transitive failure",
+        "compile test prerequisite-probe-release-safe safe native transitive failure",
+    }) |needle| prerequisite_cmd.expectStdErrMatch(needle);
+
+    const fast_test_failure_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "fast-test-failure-probe",
+        "-Denable-audit=true",
+        "--summary",
+        "all",
+        "--cache-dir",
+    });
+    fast_test_failure_cmd.setName("fast tests use the build system's executor and print their failures");
+    fast_test_failure_cmd.addDirectoryArg(consumer_cache_dir);
+    fast_test_failure_cmd.setCwd(b.path("examples/consumer_smoke"));
+    fast_test_failure_cmd.expectExitCode(1);
+    for ([_][]const u8{
+        "unable to spawn foreign binary",
+        "run fast tests foreign-fast-test failure",
+        "failing_test.test.fails so its output can be checked",
+        "FAIL (TestExpectedEqual)",
+        "run fast tests failing-fast-test failure",
+    }) |needle| fast_test_failure_cmd.expectStdErrMatch(needle);
 
     const no_comments_cmd = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -1719,11 +1877,18 @@ pub fn build(b: *std.Build) void {
         audit_step.dependOn(&b.addFail("-Dtest-filter applies to test-fast and test-<module>, not to the audit step").step);
     }
     audit_step.dependOn(audit_boundaries_step);
-    audit_step.dependOn(&gate_probe_cmd.step);
-    audit_step.dependOn(&c_abi_mutation_cmd.step);
-    audit_step.dependOn(&zero_match_cmd.step);
-    audit_step.dependOn(&no_comments_cmd.step);
-    audit_step.dependOn(&attestation_cmd.step);
+    for ([_]*std.Build.Step.Run{
+        gate_probe_cmd,
+        prerequisite_cmd,
+        c_abi_mutation_cmd,
+        zero_match_cmd,
+        fast_test_failure_cmd,
+        no_comments_cmd,
+        attestation_cmd,
+    }) |probe_cmd| {
+        probe_cmd.step.dependOn(check_rules_step);
+        audit_step.dependOn(&probe_cmd.step);
+    }
     audit_step.dependOn(&consumer_audit_cmd.step);
     audit_step.dependOn(&consumer_offline_lazy_cmd.step);
     addAuditMatrix(b, audit_step, .{
@@ -1732,6 +1897,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .profile = profile,
         .report_format = report_format,
+        .prerequisites = &.{check_rules_step},
         .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
@@ -1741,6 +1907,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
         .profile = profile,
         .report_format = report_format,
+        .prerequisites = &.{check_rules_step},
         .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
@@ -1753,6 +1920,7 @@ pub fn build(b: *std.Build) void {
         },
         .profile = profile,
         .report_format = report_format,
+        .prerequisites = &.{check_rules_step},
         .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
@@ -1763,6 +1931,7 @@ pub fn build(b: *std.Build) void {
         .make_imports = makeLeaseReplayImports,
         .profile = profile,
         .report_format = report_format,
+        .prerequisites = &.{check_rules_step},
         .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
@@ -1773,6 +1942,7 @@ pub fn build(b: *std.Build) void {
         .configure_module = configureRasterDiffModule,
         .profile = profile,
         .report_format = report_format,
+        .prerequisites = &.{check_rules_step},
         .debug_gate = audit_debug_step,
     });
     addAuditMatrix(b, audit_step, .{
@@ -1783,6 +1953,7 @@ pub fn build(b: *std.Build) void {
         .configure_module = configureSbppConformanceModule,
         .profile = profile,
         .report_format = report_format,
+        .prerequisites = &.{check_rules_step},
         .debug_gate = audit_debug_step,
     });
 }

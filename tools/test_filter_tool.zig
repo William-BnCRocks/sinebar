@@ -11,6 +11,7 @@ fn testNameFromLine(line: []const u8) ?[]const u8 {
 }
 
 fn isUnnamedTest(name: []const u8) bool {
+    if (std.mem.find(u8, name, ".test.") != null or std.mem.find(u8, name, ".decltest.") != null) return false;
     const start = if (std.mem.findScalarLast(u8, name, '.')) |dot| dot + 1 else 0;
     const leaf = name[start..];
     if (!std.mem.startsWith(u8, leaf, "test_")) return false;
@@ -33,25 +34,20 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 2) {
-        std.debug.print("usage: test_filter_tool <test-exe> [filter...]\n", .{});
+        std.debug.print("usage: test_filter_tool <test-stderr-file> [filter...]\n", .{});
         std.process.exit(2);
     }
 
-    const result = try std.process.run(arena, init.io, .{ .argv = args[1..2] });
-    const passed = std.meta.eql(std.process.Child.Term{ .exited = 0 }, result.term);
-    if (!passed) {
-        std.debug.print("{s}{s}", .{ result.stdout, result.stderr });
-        std.process.exit(1);
-    }
+    const output = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], arena, .limited(256 * 1024 * 1024));
 
     var unmatched = false;
     for (args[2..]) |filter| {
-        if (countMatches(result.stderr, filter) == 0) {
+        if (countMatches(output, filter) == 0) {
             std.debug.print("error: test filter '{s}' matched no tests\n", .{filter});
             unmatched = true;
         }
     }
-    if (args.len == 2 and countMatches(result.stderr, "") == 0) {
+    if (args.len == 2 and countMatches(output, "") == 0) {
         std.debug.print("error: no named tests were run\n", .{});
         unmatched = true;
     }
@@ -70,5 +66,19 @@ test "countMatches counts named tests only" {
     try std.testing.expectEqual(@as(usize, 1), countMatches(output, "a / b... quickly"));
     try std.testing.expectEqual(@as(usize, 0), countMatches(output, "test_0"));
     try std.testing.expectEqual(@as(usize, 0), countMatches(output, "absent"));
+    try std.testing.expectEqual(@as(usize, 3), countMatches(output, ""));
+}
+
+test "named tests that look like test_N still count" {
+    const output =
+        "1/6 n.test.test_0...OK\n" ++
+        "2/6 n.test_0...OK\n" ++
+        "3/6 n.decltest.test_7...OK\n" ++
+        "4/6 n.test_1...OK\n" ++
+        "5/6 n.In.test_0...OK\n" ++
+        "6/6 n.In.test.test_1...OK\n";
+    try std.testing.expectEqual(@as(usize, 1), countMatches(output, "test_0"));
+    try std.testing.expectEqual(@as(usize, 1), countMatches(output, "test_1"));
+    try std.testing.expectEqual(@as(usize, 1), countMatches(output, "test_7"));
     try std.testing.expectEqual(@as(usize, 3), countMatches(output, ""));
 }

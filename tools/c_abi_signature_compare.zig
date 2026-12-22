@@ -5,7 +5,19 @@ pub const Options = struct {
     unverified: []const []const u8 = &.{},
 };
 
-const TypePair = struct { type, type };
+const Flow = enum {
+    into_zig,
+    out_of_zig,
+
+    fn reversed(flow: Flow) Flow {
+        return switch (flow) {
+            .into_zig => .out_of_zig,
+            .out_of_zig => .into_zig,
+        };
+    }
+};
+
+const TypePair = struct { type, type, Flow };
 
 fn contains(comptime list: []const []const u8, comptime needle: []const u8) bool {
     for (list) |item| {
@@ -51,6 +63,7 @@ fn compareFn(
     comptime path: []const u8,
     comptime H: std.builtin.Type.Fn,
     comptime Z: std.builtin.Type.Fn,
+    comptime flow: Flow,
     comptime active: []const TypePair,
 ) []const u8 {
     var out: []const u8 = "";
@@ -63,9 +76,9 @@ fn compareFn(
     if (H.param_types.len != Z.param_types.len) {
         return out ++ line(path, "parameter count", number(H.param_types.len), number(Z.param_types.len));
     }
-    out = out ++ compare(path ++ " return type", H.return_type.?, Z.return_type.?, active);
+    out = out ++ compare(path ++ " return type", H.return_type.?, Z.return_type.?, flow, active);
     for (H.param_types, Z.param_types, 0..) |h, z, i| {
-        out = out ++ compare(path ++ " parameter " ++ number(i + 1), h.?, z.?, active);
+        out = out ++ compare(path ++ " parameter " ++ number(i + 1), h.?, z.?, flow.reversed(), active);
     }
     return out;
 }
@@ -74,6 +87,7 @@ fn compareStruct(
     comptime path: []const u8,
     comptime H: type,
     comptime Z: type,
+    comptime flow: Flow,
     comptime active: []const TypePair,
 ) []const u8 {
     const h = @typeInfo(H).@"struct";
@@ -93,7 +107,7 @@ fn compareStruct(
         if (@hasField(Z, hname) and !std.mem.eql(u8, hname, zname)) {
             out = out ++ line(field_path, "field order", hname, zname);
         }
-        out = out ++ compare(field_path, HF, ZF, active);
+        out = out ++ compare(field_path, HF, ZF, flow, active);
     }
     return out;
 }
@@ -105,17 +119,18 @@ fn compareSizeAlign(comptime path: []const u8, comptime H: type, comptime Z: typ
     return out;
 }
 
-pub fn compare(
+fn compare(
     comptime path: []const u8,
     comptime H: type,
     comptime Z: type,
+    comptime flow: Flow,
     comptime active: []const TypePair,
 ) []const u8 {
     if (H == Z) return "";
     for (active) |pair| {
-        if (pair[0] == H and pair[1] == Z) return "";
+        if (pair[0] == H and pair[1] == Z and pair[2] == flow) return "";
     }
-    const next = active ++ &[_]TypePair{.{ H, Z }};
+    const next = active ++ &[_]TypePair{.{ H, Z, flow }};
     const mismatch = line(path, "type", @typeName(H), @typeName(Z));
 
     if (isPointerLike(H) or isPointerLike(Z)) {
@@ -125,15 +140,20 @@ pub fn compare(
         const h_opaque = @typeInfo(h.child) == .@"opaque";
         const z_opaque = @typeInfo(z.child) == .@"opaque";
         var out: []const u8 = "";
-        if (h.attrs.@"const" and !z.attrs.@"const" and @typeInfo(z.child) != .@"fn") {
-            out = out ++ line(path, "pointer constness", "a pointer to const", "a mutable pointer");
+        if (@typeInfo(z.child) != .@"fn") {
+            if (h.attrs.@"const" and !z.attrs.@"const") {
+                out = out ++ line(path, "pointer constness", "a pointer to const", "a mutable pointer");
+            }
+            if (!h.attrs.@"const" and z.attrs.@"const" and flow == .out_of_zig) {
+                out = out ++ line(path, "pointer constness", "a mutable pointer", "a pointer to const");
+            }
         }
         if (h_opaque or z_opaque) return out;
         const ZChild = if (@typeInfo(z.child) == .array and @typeInfo(h.child) != .array)
             @typeInfo(z.child).array.child
         else
             z.child;
-        return out ++ compare(path ++ " pointee", h.child, ZChild, next);
+        return out ++ compare(path ++ " pointee", h.child, ZChild, flow, next);
     }
 
     if (isIntegerLike(H) or isIntegerLike(Z)) {
@@ -151,8 +171,8 @@ pub fn compare(
         .array => |h| if (h.len != @typeInfo(Z).array.len)
             line(path, "array length", number(h.len), number(@typeInfo(Z).array.len))
         else
-            compare(path ++ " element", h.child, @typeInfo(Z).array.child, next),
-        .@"struct" => compareStruct(path, H, Z, next),
+            compare(path ++ " element", h.child, @typeInfo(Z).array.child, flow, next),
+        .@"struct" => compareStruct(path, H, Z, flow, next),
         .@"union" => |h| blk: {
             const z = @typeInfo(Z).@"union";
             if (z.layout != .@"extern") break :blk line(path, "layout", "a C union", "a non-extern union " ++ @typeName(Z));
@@ -161,11 +181,11 @@ pub fn compare(
                 break :blk out ++ line(path, "field count", number(h.field_names.len), number(z.field_names.len));
             }
             for (h.field_names, h.field_types, z.field_types) |hname, HF, ZF| {
-                out = out ++ compare(path ++ "." ++ hname, HF, ZF, next);
+                out = out ++ compare(path ++ "." ++ hname, HF, ZF, flow, next);
             }
             break :blk out;
         },
-        .@"fn" => |h| compareFn(path, h, @typeInfo(Z).@"fn", next),
+        .@"fn" => |h| compareFn(path, h, @typeInfo(Z).@"fn", flow, next),
         .void, .bool, .noreturn => "",
         else => mismatch,
     };
@@ -208,6 +228,38 @@ fn isLayoutType(comptime T: type) bool {
     };
 }
 
+const Candidate = struct { space: type, Decl: type };
+
+fn canBeExport(comptime Decl: type) bool {
+    return switch (@typeInfo(Decl)) {
+        .@"fn" => |f| std.meta.activeTag(f.attrs.@"callconv") != .auto,
+        .type => false,
+        else => true,
+    };
+}
+
+fn declarationsOf(comptime namespaces: []const type, comptime sym: []const u8) []const Candidate {
+    var exportable: []const Candidate = &.{};
+    var others: []const Candidate = &.{};
+    for (namespaces) |Space| {
+        if (!@hasDecl(Space, sym)) continue;
+        const found: Candidate = .{ .space = Space, .Decl = @TypeOf(@field(Space, sym)) };
+        if (canBeExport(found.Decl)) {
+            exportable = exportable ++ &[_]Candidate{found};
+        } else {
+            others = others ++ &[_]Candidate{found};
+        }
+    }
+    return if (exportable.len > 0) exportable else others;
+}
+
+fn disagreeing(comptime candidates: []const Candidate) ?Candidate {
+    for (candidates[1..]) |candidate| {
+        if (candidate.Decl != candidates[0].Decl) return candidate;
+    }
+    return null;
+}
+
 pub fn report(comptime Header: type, comptime ZigApi: type, comptime options: Options) []const u8 {
     @setEvalBranchQuota(10_000_000);
     const namespaces = collectNamespaces(ZigApi);
@@ -218,13 +270,17 @@ pub fn report(comptime Header: type, comptime ZigApi: type, comptime options: Op
             out = out ++ "\n  " ++ sym ++ ": not declared by the header";
             continue;
         }
-        const ZigDecl = for (namespaces) |Space| {
-            if (@hasDecl(Space, sym)) break @TypeOf(@field(Space, sym));
-        } else {
+        const candidates = declarationsOf(namespaces, sym);
+        if (candidates.len == 0) {
             out = out ++ "\n  " ++ sym ++ ": no pub declaration reachable from the library root module; make it reachable or list it in unverified_signatures";
             continue;
-        };
-        out = out ++ compare(sym, @TypeOf(@field(Header, sym)), ZigDecl, &.{});
+        }
+        if (disagreeing(candidates)) |second| {
+            out = out ++ "\n  " ++ sym ++ ": ambiguous, declared with different types in " ++ @typeName(candidates[0].space) ++
+                " and " ++ @typeName(second.space) ++ "; rename the one that is not exported or list it in unverified_signatures";
+            continue;
+        }
+        out = out ++ compare(sym, @TypeOf(@field(Header, sym)), candidates[0].Decl, .out_of_zig, &.{});
     }
     for (namespaces) |Space| {
         for (declNames(Space)) |name| {
@@ -232,7 +288,7 @@ pub fn report(comptime Header: type, comptime ZigApi: type, comptime options: Op
             if (@TypeOf(@field(Space, name)) != type or @TypeOf(@field(Header, name)) != type) continue;
             const H = @field(Header, name);
             const Z = @field(Space, name);
-            if (isLayoutType(H)) out = out ++ compare(name, H, Z, &.{});
+            if (isLayoutType(H)) out = out ++ compare(name, H, Z, .into_zig, &.{});
         }
     }
     return out;
@@ -247,12 +303,18 @@ const FakeHeader = struct {
     pub const point = extern struct { x: c_int, y: c_int };
     pub const node = extern struct { next: [*c]node, value: u32 };
     pub const handle = opaque {};
-    pub extern fn add(a: u32, b: u32) u32;
-    pub extern fn sum(p: [*c]const point) i64;
-    pub extern fn walk(n: [*c]node) void;
-    pub extern fn open(path: [*c]const u8, len: usize) ?*handle;
-    pub extern fn each(cb: ?*const fn (?*anyopaque, u32) callconv(.c) void) void;
-    pub extern fn mode(m: c_uint) void;
+    pub fn add(_: u32, _: u32) callconv(.c) u32 {
+        return 0;
+    }
+    pub fn sum(_: [*c]const point) callconv(.c) i64 {
+        return 0;
+    }
+    pub fn walk(_: [*c]node) callconv(.c) void {}
+    pub fn open(_: [*c]const u8, _: usize) callconv(.c) ?*handle {
+        return null;
+    }
+    pub fn each(_: ?*const fn (?*anyopaque, u32) callconv(.c) void) callconv(.c) void {}
+    pub fn mode(_: c_uint) callconv(.c) void {}
 };
 
 const GoodApi = struct {
@@ -318,4 +380,107 @@ test "width, sign, count, const, convention and layout changes are each reported
         }
     }
     try std.testing.expect(std.mem.find(u8, problems, "\n  each") == null);
+}
+
+fn expectReport(problems: []const u8, needles: []const []const u8) !void {
+    var rest = problems;
+    var lines: usize = 0;
+    while (std.mem.findScalar(u8, rest, '\n')) |at| : (lines += 1) rest = rest[at + 1 ..];
+    errdefer std.debug.print("report was:{s}\n", .{problems});
+    for (needles) |needle| try std.testing.expect(std.mem.find(u8, problems, needle) != null);
+    try std.testing.expectEqual(needles.len, lines);
+}
+
+test "constness is checked in the direction the pointer travels" {
+    const slot = i32;
+    const Header = struct {
+        pub const pair = extern struct { p: [*c]slot };
+        pub fn writable_result() callconv(.c) [*c]slot {
+            return null;
+        }
+        pub fn const_result() callconv(.c) [*c]const slot {
+            return null;
+        }
+        pub fn writable_argument(_: [*c]slot) callconv(.c) void {}
+        pub fn nested_result() callconv(.c) [*c][*c]slot {
+            return null;
+        }
+        pub fn struct_result() callconv(.c) pair {
+            return .{ .p = null };
+        }
+        pub fn callback(_: ?*const fn ([*c]slot) callconv(.c) [*c]slot) callconv(.c) void {}
+    };
+    const Api = struct {
+        const Pair = extern struct { p: ?*const slot };
+        pub fn writable_result() callconv(.c) ?*const slot {
+            return null;
+        }
+        pub fn const_result() callconv(.c) ?*const slot {
+            return null;
+        }
+        pub fn writable_argument(_: ?*const slot) callconv(.c) void {}
+        pub fn nested_result() callconv(.c) ?*?*const slot {
+            return null;
+        }
+        pub fn struct_result() callconv(.c) Pair {
+            return .{ .p = null };
+        }
+        pub fn callback(_: *const fn (*const slot) callconv(.c) ?*const slot) callconv(.c) void {}
+    };
+    const differs = "pointer constness differs: header has a mutable pointer, Zig has a pointer to const";
+    try expectReport(comptime report(Header, Api, .{
+        .symbols = &.{ "writable_result", "const_result", "writable_argument", "nested_result", "struct_result", "callback" },
+    }), &.{
+        "writable_result return type: " ++ differs,
+        "nested_result return type pointee: " ++ differs,
+        "struct_result return type.p: " ++ differs,
+        "callback parameter 1 pointee parameter 1: " ++ differs,
+    });
+}
+
+test "a same-named declaration is never mistaken for the export" {
+    const Header = struct {
+        pub fn add(_: u32) callconv(.c) u32 {
+            return 0;
+        }
+    };
+    const Exported = struct {
+        pub fn add(_: u64) callconv(.c) u64 {
+            return 0;
+        }
+    };
+    const Matching = struct {
+        pub fn add(_: u32) callconv(.c) u32 {
+            return 0;
+        }
+    };
+    const Ambiguous = struct {
+        pub const api = Exported;
+        pub fn add(_: u32) callconv(.c) u32 {
+            return 0;
+        }
+    };
+    const ZigWrapper = struct {
+        pub const api = Exported;
+        pub fn add(_: u32) u32 {
+            return 0;
+        }
+    };
+    const Reexport = struct {
+        pub const api = Matching;
+        pub const add = Matching.add;
+    };
+    const Shadowed = struct {
+        pub const api = Matching;
+        pub const add = struct {};
+    };
+    const options: Options = .{ .symbols = &.{"add"} };
+    try expectReport(comptime report(Header, Ambiguous, options), &.{"add: ambiguous, declared with different types in "});
+    try expectReport(comptime report(Header, ZigWrapper, options), &.{
+        "add return type: type differs: header has u32, Zig has u64",
+        "add parameter 1: type differs: header has u32, Zig has u64",
+    });
+    try expectReport(comptime report(Header, Reexport, options), &.{});
+    try expectReport(comptime report(Header, Shadowed, options), &.{});
+    try expectReport(comptime report(Header, Ambiguous, .{ .symbols = &.{"add"}, .unverified = &.{"add"} }), &.{});
 }

@@ -154,6 +154,45 @@ pub fn build(b: *std.Build) !void {
         .symbols = &.{ "consumer_smoke_add", "consumer_smoke_point_sum" },
     });
 
+    const flagged_lib = b.addLibrary(.{
+        .name = "consumer-c-abi-flagged-static",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/flagged_api.zig"),
+            .target = target,
+            .optimize = optimize,
+            .pic = true,
+            .link_libc = true,
+        }),
+    });
+    const split_flags = [_][]const u8{
+        "-std=c11",        "-Wall",             "-Wextra",
+        "-Werror",         "-DFLAGGED_REMOVED", "-U",
+        "FLAGGED_REMOVED", "-include",          "include/flagged_config.h",
+        "-D",
+    };
+    sinebar_build.addCAbiAudit(b, audit_step, .{
+        .name = "consumer-c-abi-flagged",
+        .library = flagged_lib,
+        .header = b.path("include/flagged_api.h"),
+        .symbols = &.{"flagged_level"},
+        .c_flags = &(split_flags ++ .{"FLAGGED_LEVEL=1"}),
+    });
+    sinebar_build.addCAbiAudit(b, c_abi_mutation_step, .{
+        .name = "flagged-wide",
+        .library = flagged_lib,
+        .header = b.path("include/flagged_api.h"),
+        .symbols = &.{"flagged_level"},
+        .c_flags = &(split_flags ++ .{"FLAGGED_LEVEL=2"}),
+    });
+    sinebar_build.addCAbiAudit(b, c_abi_mutation_step, .{
+        .name = "flagged-layout",
+        .library = flagged_lib,
+        .header = b.path("include/flagged_api.h"),
+        .symbols = &.{"flagged_level"},
+        .c_flags = &(split_flags ++ .{ "FLAGGED_LEVEL=1", "-fshort-enums" }),
+    });
+
     const arm64_linux_target = b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
         .os_tag = .linux,
@@ -197,6 +236,28 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .modes = &.{ .fast, .safe, .debug },
         .configure_module = configureProbeHelper,
+    });
+
+    const prerequisite_probe_step = b.step("prerequisite-probe", "Audit matrix whose prerequisite fails; no leg may compile");
+    sinebar_build.addAuditMatrix(b, prerequisite_probe_step, .{
+        .name = "prerequisite-probe",
+        .root_source_file = b.path("src/plain_test.zig"),
+        .target = target,
+        .modes = &.{ .debug, .safe },
+        .configure_module = configureProbeHelper,
+        .prerequisites = &.{&b.addFail("prerequisite failed on purpose").step},
+    });
+
+    const fast_test_failure_probe_step = b.step("fast-test-failure-probe", "Fast tests that must fail: one needs an executor, one has a failing test");
+    sinebar_build.addFastTest(b, fast_test_failure_probe_step, .{
+        .name = "foreign-fast-test",
+        .root_source_file = b.path("src/plain_test.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+    });
+    sinebar_build.addFastTest(b, fast_test_failure_probe_step, .{
+        .name = "failing-fast-test",
+        .root_source_file = b.path("src/failing_test.zig"),
+        .target = target,
     });
 
     const test_filters = b.option(
