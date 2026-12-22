@@ -350,12 +350,17 @@ fn appendMacroFileDirectives(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), 
     }
 }
 
-fn resolveForcedInclude(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dir_path: []const u8, operand: []const u8) ![]const u8 {
-    const stat = dir.statFile(io, operand, .{}) catch return operand;
-    if (stat.kind == .directory) return operand;
-    const resolved = try std.fs.path.resolve(alloc, &.{ dir_path, operand });
+fn appendForcedInclude(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), cwd_path: []const u8, operand: []const u8) !void {
+    const resolved = try std.fs.path.resolve(alloc, &.{ cwd_path, operand });
+    defer alloc.free(resolved);
     if (std.fs.path.sep == '\\') std.mem.replaceScalar(u8, resolved, '\\', '/');
-    return resolved;
+    const text = try std.fmt.allocPrint(
+        alloc,
+        "#if __has_include(\"{s}\")\n#include \"{s}\"\n#else\n#include \"{s}\"\n#endif\n",
+        .{ resolved, resolved, operand },
+    );
+    defer alloc.free(text);
+    try buf.appendSlice(alloc, text);
 }
 
 fn generateSignatureWrapper(
@@ -363,17 +368,14 @@ fn generateSignatureWrapper(
     prelude: []const u8,
     macro_dump: []const u8,
     forced_includes: []const []const u8,
+    cwd_path: []const u8,
     header_path: []const u8,
 ) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(alloc);
     try buf.appendSlice(alloc, prelude);
     try appendMacroFileDirectives(alloc, &buf, macro_dump);
-    for (forced_includes) |path| {
-        try buf.appendSlice(alloc, "#include \"");
-        try buf.appendSlice(alloc, path);
-        try buf.appendSlice(alloc, "\"\n");
-    }
+    for (forced_includes) |operand| try appendForcedInclude(alloc, &buf, cwd_path, operand);
     try buf.appendSlice(alloc, "#include \"");
     try appendCIncludeEscaped(alloc, &buf, std.fs.path.basename(header_path));
     try buf.appendSlice(alloc, "\"\n");
@@ -422,6 +424,8 @@ pub fn main(init: std.process.Init) !void {
             signature_wrapper = arg[wrapper_prefix.len..];
         } else if (std.mem.startsWith(u8, arg, macros_prefix)) {
             signature_macros = arg[macros_prefix.len..];
+        } else if (std.mem.startsWith(u8, arg, "--cache-key=")) {
+            continue;
         } else if (std.mem.startsWith(u8, arg, include_prefix)) {
             try forced_includes.append(alloc, arg[include_prefix.len..]);
         } else {
@@ -438,10 +442,7 @@ pub fn main(init: std.process.Init) !void {
         else
             "";
         const cwd_path = try std.process.currentPathAlloc(init.io, alloc);
-        for (forced_includes.items) |*operand| {
-            operand.* = try resolveForcedInclude(alloc, init.io, cwd, cwd_path, operand.*);
-        }
-        const wrapper = try generateSignatureWrapper(alloc, prelude, macro_dump, forced_includes.items, header_arg);
+        const wrapper = try generateSignatureWrapper(alloc, prelude, macro_dump, forced_includes.items, cwd_path, header_arg);
         try cwd.writeFile(init.io, .{ .sub_path = wrapper_path, .data = wrapper });
     }
     const archive_bytes = try cwd.readFileAlloc(init.io, archive_path, alloc, .limited(256 * 1024 * 1024));
@@ -686,10 +687,15 @@ test "only the exact Zig runtime members are exempt from the export audit" {
     try std.testing.expectEqualStrings("forgotten", unlisted[0]);
 }
 
-test "generateSignatureWrapper puts the prelude before the header" {
-    const wrapper = try generateSignatureWrapper(std.testing.allocator, "#define A 1\n", "", &.{"cfg.h"}, "some/dir/api.h");
+test "generateSignatureWrapper puts forced includes from the working directory before the header" {
+    const windows = std.fs.path.sep == '\\';
+    const wrapper = try generateSignatureWrapper(std.testing.allocator, "#define A 1\n", "", &.{"cfg.h"}, if (windows) "C:\\work" else "/work", "some/dir/api.h");
     defer std.testing.allocator.free(wrapper);
-    try std.testing.expectEqualStrings("#define A 1\n#include \"cfg.h\"\n#include \"api.h\"\n", wrapper);
+    const path = if (windows) "C:/work/cfg.h" else "/work/cfg.h";
+    try std.testing.expectEqualStrings(
+        "#define A 1\n#if __has_include(\"" ++ path ++ "\")\n#include \"" ++ path ++ "\"\n#else\n#include \"cfg.h\"\n#endif\n#include \"api.h\"\n",
+        wrapper,
+    );
 }
 
 test "generateSignatureWrapper keeps only the macros of -imacros files" {
@@ -708,20 +714,7 @@ test "generateSignatureWrapper keeps only the macros of -imacros files" {
         \\#define __late__ 1
         \\# 1 "empty.c" 2
     ;
-    const wrapper = try generateSignatureWrapper(std.testing.allocator, "", dump, &.{}, "api.h");
+    const wrapper = try generateSignatureWrapper(std.testing.allocator, "", dump, &.{}, "", "api.h");
     defer std.testing.allocator.free(wrapper);
     try std.testing.expectEqualStrings("#define FROM_FILE 7\n#undef GONE\n#include \"api.h\"\n", wrapper);
-}
-
-test "resolveForcedInclude prefers a file in the working directory" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "" });
-    const root = if (std.fs.path.sep == '\\') "C:\\work" else "/work";
-    const found = try resolveForcedInclude(alloc, io, tmp.dir, root, "config");
-    defer alloc.free(found);
-    try std.testing.expectEqualStrings(if (std.fs.path.sep == '\\') "C:/work/config" else "/work/config", found);
-    try std.testing.expectEqualStrings("elsewhere", try resolveForcedInclude(alloc, io, tmp.dir, root, "elsewhere"));
 }

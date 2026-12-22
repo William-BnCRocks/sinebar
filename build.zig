@@ -1003,8 +1003,8 @@ fn addCAbiSignatureCheck(
         if (flags.has_macro_files) {
             audit_tool.addPrefixedFileArg("--signature-macros=", addMacroFileDump(b, opts, header, target, flags.macro_args));
         }
+        audit_tool.addDirectoryArg2(b.path("."), .{ .prefix = "--cache-key=", .make_absolute = true });
         for (flags.forced_includes) |operand| audit_tool.addArg(b.fmt("--signature-include={s}", .{operand}));
-        if (flags.forced_includes.len > 0) audit_tool.has_side_effects = true;
         break :blk audit_tool.addPrefixedOutputFileArg("--signature-wrapper=", "_sinebar_c_abi_header.h");
     };
     const translate = b.addTranslateC(.{
