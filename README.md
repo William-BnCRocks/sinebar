@@ -23,9 +23,12 @@ When working in a local clone of this repository (`.githooks/` applies to clones
 ```bash
 git config core.hooksPath .githooks
 chmod +x .githooks/pre-commit .githooks/pre-push
+zig build test-fast
 zig build test
 zig build audit
 ```
+
+`test-fast` compiles Debug only. To run fewer tests, add `-Dtest-filter=<text>` with part of a real test name, for example `zig build test-fast -Dtest-filter=canonicalHash`. A filter that matches no test fails. The option also works with `test-<module>`. `audit` runs the cheap repository checks first (`check-rules`), then the Debug legs, and compiles ReleaseSafe and ReleaseFast only after Debug passes. `check-32bit` compiles the pure modules for x86 freestanding and every unit test for x86 Linux without running them.
 
 ## Lazy Dependency Integration (Zig 0.17.1+)
 
@@ -86,9 +89,33 @@ Run it with `zig build audit -Denable-audit=true`.
 * **Dependencies that pin `.optimize` / `.target`:** If an imported dependency pins `.optimize` or `.target` (for example `b.dependency("foo", .{ .target = target, .optimize = optimize })`), pass a `.make_imports` factory callback instead so `addAuditMatrix` builds fresh per-leg imports for each `(target, optimize)` pair.
 * **Per-leg customization:** Use `.configure_module` to attach C libraries, system libraries, or `addOptions` per leg while keeping `sinebar` imports inside `.imports` / `.make_imports`.
 * **Smoke vs. deep budgets:** `addAuditMatrix` injects the `"sinebar_audit_options"` module with the configured `.profile` (`.smoke` or `.deep`). Inside tests, call `sinebar.activeAuditProfile()` (and `.defaultIterationBudget()`, returning `256` for `.smoke` and `4096` for `.deep`) to scale fuzz or simulation iteration budgets automatically.
-* **Contract freestanding purity (`addContractAudit`):** Pass pure modules in `.freestanding_modules` to compile-check their full container graph against `.freestanding` targets, then pass `.freestanding_verified = true` to `sinebar.verifyContract(...)`.
-* **Static-lib C ABI & PIC linkability (`addCAbiAudit`):** Pass a static library (`*std.Build.Step.Compile`), its exported `.symbols`, and an optional `.header` to enforce `.pic = true` at configure time, verify every listed symbol is defined in the emitted static archive's symbol table, compile a strict C11 probe (`-std=c11 -Wall -Wextra -Werror`) against the original header (checking header self-containment and missing/misspelled declarations without checking parameter/return prototype compatibility against Zig exports), and link every archive member into a `.dynamic` shared library (with ELF undefined-symbol rejection) to catch missing `comptime` references and non-PIC relocations across host and cross targets.
-* **Zero-comments enforcement (`addNoCommentsAudit`):** Pass directories or `.zig` files in `.paths` to fail `audit` if any `.zig` file contains `//`, `///`, or `//!` comments (slashes inside string literals are ignored).
+* **Debug first:** Optimized native legs, including helper binaries built by `.configure_module`, start only after the Debug leg passes. Use `.prerequisites` to run your own cheap checks before every leg, including Debug, and `.debug_gate` to hold optimized legs behind a step shared by several matrices.
+* **Fast lane (`addFastTest`):** Builds one Debug test binary from `.root_source_file`. Every entry in `.filters` must match at least one test.
+* **Contract freestanding purity (`addAttestedContractAudit`):** Pass pure modules in `.freestanding_modules` to compile-check their full container graph against `.freestanding` targets. The function returns a generated module that exists only after every one of those compiles succeeds. Import it in your tests as `freestanding_attestation` and call `sinebar.verifyAttestedContract(Module, Driver, @import("freestanding_attestation"), allocator, .{})`. A module that was not compiled yields `error.FreestandingNotAttested`. `addContractAudit` runs the same compiles without returning the module. `verifyContract` with a hand-set `.freestanding_verified = true` still works, but the report then has `freestanding_attested = false`. Set `.freestanding_targets = &sinebar_build.default_32bit_freestanding_targets` to check a 32-bit target.
+* **Static-lib C ABI & PIC linkability (`addCAbiAudit`):** Pass a static library (`*std.Build.Step.Compile`), its exported `.symbols`, and an optional `.header` to enforce `.pic = true` at configure time, verify every listed symbol is defined in the emitted static archive's symbol table, compile a strict C11 probe (`-std=c11 -Wall -Wextra -Werror`) against the original header (checking header self-containment and missing/misspelled declarations), compare the header's prototypes and struct layouts with the Zig exports, reject exports missing from `.symbols`, and link every archive member into a `.dynamic` shared library (with ELF undefined-symbol rejection) to catch missing `comptime` references and non-PIC relocations across host and cross targets. List intentional extra exports in `.allowed_unlisted_exports`. List functions whose types cannot be compared in `.unverified_signatures`, or turn the comparison off with `.compare_signatures = false`. If two public declarations share an exported name but have different C types, the audit reports the name as ambiguous. The comparison applies preprocessor and include-path flags from `.c_flags` (`-D`, `-U`, `-include`, `-I`, and similar). It cannot apply flags that change type layouts, such as `-fshort-enums`, and fails if you pass one.
+* **Zero-comments enforcement (`addNoCommentsAudit`):** Pass directories or `.zig` files in `.paths` to fail `audit` if any `.zig` file contains `//`, `///`, or `//!` comments (slashes inside string literals are ignored). One run lists every violation with its file and line. To permit some comments, set `.allow = .{ .safety = true, .doc_comments = true, .zig_fmt = true }`: `// SAFETY: reason` with the comment lines directly below it, doc comments, and `// zig fmt: off` / `// zig fmt: on`.
+
+## Reading and replaying a failure
+
+`verifyHarness` prints a report to stderr whenever a verdict is `killed` or `inconclusive`, even with no writer configured, unless `emit_report` is false. It contains the seed, the failure signature, the shrunk steps, and the encoded trace.
+
+The JSON verdict (`sinebar.harness_verdict.v2`) carries the same data under `planted_repro` and `clean_repro`, plus the shadow configuration and the action schema hash. Replay it directly:
+
+```zig
+var diag: sinebar.DecodeDiagnostic = undefined;
+const replay = sinebar.replayVerdictJsonWithDiag(Model, Sut, Action, allocator, json, .clean, .{}, &diag) catch |err| {
+    if (err == error.ActionSchemaMismatch) std.debug.print("{f}\n", .{diag});
+    return err;
+};
+try std.testing.expect(replay.reproduced);
+```
+
+`diag` is set only when decoding the trace itself fails. On a schema mismatch it holds the expected and actual schema hashes. `checkSbtrBytes` reports both hashes too.
+
+* **Planted bugs must fail in a step.** A planted SUT that fails in `init` is `inconclusive`. Set `planted_expect_startup_failure` if startup is the planted bug.
+* **Trigger IDs.** Two different bugs can share one failure signature. Define `pub fn failureTriggerId(self: *const Sut) []const u8` to name the cause. Shrinking then sets `trigger_changed` and warns if the shortest trace has a different trigger, including when the original had none. Set `ShrinkConfig.require_same_trigger` to reject such candidates.
+* **Fields that never vary.** The sensitivity audit shows that the comparator notices a changed field. It does not show that your tests exercise that field, so its report is labelled `comparator_coverage` and lists `never_varied_fields`. Set `require_varying_fields` to make such a harness inconclusive.
+* **Child processes.** `ChildRunResult` and `CrossBinaryResult` keep the last 4 KiB of the child's stderr and write it in `writeJson`, so a panic message is part of the result. `DifferentialOracle` and `compareSlices` results have `writeJson` too.
 
 ## Checking cumulative cost
 

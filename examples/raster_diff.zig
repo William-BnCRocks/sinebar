@@ -480,3 +480,35 @@ test "out-of-process SBPP driver catches and shrinks crashes, watchdog hangs, st
         }
     }
 }
+
+test "a child panic message reaches the SBPP JSON without changing the crash signature" {
+    const opts = @import("sbpp_worker_options");
+    if (!opts.is_native_target) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Driver = sinebar.SbppDriver(WorkerAction);
+    const steps = [_]sinebar.TraceStep(WorkerAction){ .init(.{ .arm = 42 }), .init(.{ .trigger = 1 }) };
+
+    var res = try Driver.compareChildren(
+        std.testing.io,
+        alloc,
+        &steps,
+        .{ .argv = &.{ opts.worker_exe_path, "--mode=healthy" } },
+        .{ .argv = &.{ opts.worker_exe_path, "--mode=panic-on-trigger" }, .step_timeout_ms = 30_000 },
+    );
+    defer res.deinit(alloc);
+    try std.testing.expectEqual(sinebar.SbppDiffStatus.cand_failed, res.status);
+    try std.testing.expectEqualStrings("sbpp_step_crash", res.signature().?.failed_invariant_id);
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try res.writeJson(&out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const cand = parsed.value.object.get("candidate").?.object;
+    const stderr_tail = cand.get("stderr_tail").?.string;
+    try std.testing.expect(std.mem.find(u8, stderr_tail, "raster worker hit the armed trigger") != null);
+    try std.testing.expect(cand.get("stderr_dropped_bytes").?.integer > 100_000);
+    try std.testing.expect(res.cand_result.stderr_tail.len <= sinebar.sbpp.max_stderr_tail_bytes);
+    try std.testing.expect(res.signature().?.matchesJson(parsed.value.object.get("signature").?));
+    try std.testing.expectEqualStrings("", parsed.value.object.get("reference").?.object.get("stderr_tail").?.string);
+}

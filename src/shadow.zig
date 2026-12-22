@@ -24,14 +24,80 @@ pub const ShadowConfig = struct {
     check_initial_state: bool = true,
     id_buffer: ?[]u8 = null,
     detail_buffer: ?[]u8 = null,
+    trigger_buffer: ?[]u8 = null,
+    failing_action_trigger: bool = false,
 };
+
+pub fn writeShadowConfigJson(writer: *std.Io.Writer, config: ShadowConfig) std.Io.Writer.Error!void {
+    try writer.print(
+        "{{\"seed\":\"{d}\",\"initial_mono_ns\":\"{d}\",\"initial_wall_ns\":\"{d}\",\"check_initial_state\":{any},\"failing_action_trigger\":{any},\"custom_allocators\":{any},\"near_limit\":",
+        .{
+            config.seed,
+            config.initial_mono_ns,
+            config.initial_wall_ns,
+            config.check_initial_state,
+            config.failing_action_trigger,
+            config.backing_allocator != null or config.model_allocator != null,
+        },
+    );
+    if (config.near_limit) |limit| {
+        try writer.print(
+            "{{\"u32_id_start\":\"{d}\",\"u64_incarnation_start\":\"{d}\",\"capacity_slack\":\"{d}\"}}",
+            .{ limit.u32_id_start, limit.u64_incarnation_start, limit.capacity_slack },
+        );
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeByte('}');
+}
+
+fn configJsonField(obj: std.json.ObjectMap, name: []const u8) error{InvalidShadowConfigJson}!std.json.Value {
+    return obj.get(name) orelse error.InvalidShadowConfigJson;
+}
+
+fn configJsonInt(comptime T: type, obj: std.json.ObjectMap, name: []const u8) error{InvalidShadowConfigJson}!T {
+    const value = try configJsonField(obj, name);
+    if (value != .string) return error.InvalidShadowConfigJson;
+    return std.fmt.parseInt(T, value.string, 10) catch error.InvalidShadowConfigJson;
+}
+
+pub fn applyShadowConfigJson(
+    base: ShadowConfig,
+    value: std.json.Value,
+) error{InvalidShadowConfigJson}!ShadowConfig {
+    if (value != .object) return error.InvalidShadowConfigJson;
+    const obj = value.object;
+    var out = base;
+    out.seed = try configJsonInt(u64, obj, "seed");
+    out.initial_mono_ns = try configJsonInt(u64, obj, "initial_mono_ns");
+    out.initial_wall_ns = try configJsonInt(i64, obj, "initial_wall_ns");
+    const check_initial = try configJsonField(obj, "check_initial_state");
+    if (check_initial != .bool) return error.InvalidShadowConfigJson;
+    out.check_initial_state = check_initial.bool;
+    const action_trigger = try configJsonField(obj, "failing_action_trigger");
+    if (action_trigger != .bool) return error.InvalidShadowConfigJson;
+    out.failing_action_trigger = action_trigger.bool;
+    out.near_limit = switch (try configJsonField(obj, "near_limit")) {
+        .null => null,
+        .object => |limit| .{
+            .u32_id_start = try configJsonInt(u32, limit, "u32_id_start"),
+            .u64_incarnation_start = try configJsonInt(u64, limit, "u64_incarnation_start"),
+            .capacity_slack = try configJsonInt(usize, limit, "capacity_slack"),
+        },
+        else => return error.InvalidShadowConfigJson,
+    };
+    return out;
+}
 
 pub const default_id_buffer_len: usize = 256;
 
 pub const default_detail_buffer_len: usize = 512;
 
+pub const default_trigger_buffer_len: usize = 128;
+
 threadlocal var default_id_buffer: [default_id_buffer_len]u8 = undefined;
 threadlocal var default_detail_buffer: [default_detail_buffer_len]u8 = undefined;
+threadlocal var default_trigger_buffer: [default_trigger_buffer_len]u8 = undefined;
 
 fn slicesOverlap(a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0) return false;
@@ -53,6 +119,20 @@ fn resolveDetailBuffer(config: ShadowConfig, id_buf: []const u8) []u8 {
         return &default_detail_buffer;
     }
     return chosen;
+}
+
+fn resolveTriggerBuffer(config: ShadowConfig, id_buf: []const u8, detail_buf: []const u8) []u8 {
+    const chosen = config.trigger_buffer orelse return &default_trigger_buffer;
+    if (slicesOverlap(chosen, id_buf) or slicesOverlap(chosen, detail_buf)) return &default_trigger_buffer;
+    return chosen;
+}
+
+fn truncatedTriggerLen(id: []const u8, max_len: usize) usize {
+    if (id.len <= max_len) return id.len;
+    if (!std.unicode.utf8ValidateSlice(id)) return max_len;
+    var len = max_len;
+    while (len > 0 and id[len] & 0xc0 == 0x80) len -= 1;
+    return len;
 }
 
 pub const FailureInfo = struct {
@@ -248,6 +328,8 @@ pub fn SeededRunResult(comptime Action: type) type {
             try RunSummary.writeJsonOptSeed(writer, self.summary.shadow_seed);
             try writer.print(",\"trace_len\":{d},\"summary\":", .{self.steps.len});
             try self.summary.writeJson(writer);
+            try writer.writeAll(",\"trace\":");
+            try trace.writeTraceJson(Action, writer, self.steps);
             try writer.writeByte('}');
         }
     };
@@ -257,6 +339,7 @@ pub const FieldSensitivityStatus = shadow_sensitivity.FieldSensitivityStatus;
 pub const FieldSensitivity = shadow_sensitivity.FieldSensitivity;
 pub const SensitivityConfig = shadow_sensitivity.SensitivityConfig;
 pub const SensitivityReport = shadow_sensitivity.SensitivityReport;
+pub const FieldVariationTracker = shadow_sensitivity.FieldVariationTracker;
 const sensitivityFieldCount = shadow_sensitivity.sensitivityFieldCount;
 const topLevelFieldLeafCount = shadow_sensitivity.topLevelFieldLeafCount;
 const topLevelFieldHasUnauditedView = shadow_sensitivity.topLevelFieldHasUnauditedView;
@@ -892,6 +975,33 @@ fn deinitSut(comptime Sut: type, sut_ptr: *Sut) void {
     }
 }
 
+fn actionTagName(comptime Action: type, action: Action) []const u8 {
+    return switch (@typeInfo(Action)) {
+        .@"enum", .@"union" => @tagName(action),
+        else => "",
+    };
+}
+
+fn resolveTriggerId(
+    comptime Sut: type,
+    comptime Action: type,
+    sut_ptr: *const Sut,
+    action: Action,
+    config: ShadowConfig,
+    buf: []u8,
+) []const u8 {
+    const from_sut: []const u8 = if (comptime @hasDecl(Sut, "failureTriggerId"))
+        sut_ptr.failureTriggerId()
+    else
+        "";
+    if (from_sut.len == 0) {
+        return if (config.failing_action_trigger) actionTagName(Action, action) else "";
+    }
+    const len = truncatedTriggerLen(from_sut, buf.len);
+    @memmove(buf[0..len], from_sut[0..len]);
+    return buf[0..len];
+}
+
 fn callSutStep(comptime Sut: type, comptime Action: type, sut_ptr: *Sut, env_ptr: *env.Env, action: Action) ?[]const u8 {
     const fn_info = @typeInfo(@TypeOf(Sut.step)).@"fn";
     const RetT = fn_info.return_type.?;
@@ -1507,6 +1617,22 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             }
         }
 
+        fn tagFailureTrigger(
+            summary: RunSummary,
+            sut: *const Sut,
+            action: Action,
+            config: ShadowConfig,
+            id_buf: []const u8,
+            detail_buf: []const u8,
+        ) RunSummary {
+            var tagged = summary;
+            if (tagged.failure) |*f| {
+                const buf = resolveTriggerBuffer(config, id_buf, detail_buf);
+                f.signature.trigger_id = resolveTriggerId(Sut, Action, sut, action, config, buf);
+            }
+            return tagged;
+        }
+
         fn trimGeneratedSteps(
             allocator: std.mem.Allocator,
             generated: []Step,
@@ -1591,7 +1717,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     id_buf,
                     detail_buf,
                 )) |fail_summary| {
-                    return fail_summary.withSeeds(null, config.seed);
+                    return tagFailureTrigger(fail_summary, &sut, step.action, config, id_buf, detail_buf)
+                        .withSeeds(null, config.seed);
                 }
                 if (oom_probe) |probe| {
                     if (idx == probe.step_index and faults.oom_reached > oom_before) {
@@ -1622,6 +1749,43 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             tracker: *PropertyTracker(Model),
         ) RunSummary {
             return runTraceInternal(steps, config, tracker, null);
+        }
+
+        pub fn runTraceWithObserver(
+            steps: []const Step,
+            config: ShadowConfig,
+            observer: anytype,
+        ) RunSummary {
+            return runTraceInternal(steps, config, observer, null);
+        }
+
+        pub fn replaySbtr(
+            allocator: std.mem.Allocator,
+            sbtr_bytes: []const u8,
+            config: ShadowConfig,
+        ) trace.TraceDecodeError!RunSummary {
+            const steps = try trace.decodeTrace(Action, allocator, sbtr_bytes);
+            defer allocator.free(steps);
+            return runTrace(steps, config);
+        }
+
+        pub fn replaySbtrBase64(
+            allocator: std.mem.Allocator,
+            sbtr_base64: []const u8,
+            config: ShadowConfig,
+        ) (trace.TraceDecodeError || error{InvalidTraceBase64})!RunSummary {
+            return replaySbtrBase64WithDiag(allocator, sbtr_base64, config, null);
+        }
+
+        pub fn replaySbtrBase64WithDiag(
+            allocator: std.mem.Allocator,
+            sbtr_base64: []const u8,
+            config: ShadowConfig,
+            diag_out: ?*trace.DecodeDiagnostic,
+        ) (trace.TraceDecodeError || error{InvalidTraceBase64})!RunSummary {
+            const steps = try trace.decodeTraceBase64WithDiag(Action, allocator, sbtr_base64, diag_out);
+            defer allocator.free(steps);
+            return runTrace(steps, config);
         }
 
         pub fn runCorpus(
@@ -1724,6 +1888,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
         pub fn shrinkOracle(config: ShadowConfig, steps: []const Step) ?FailureSignature {
             var oracle_cfg = config;
+            const id_buf = resolveIdBuffer(config);
+            oracle_cfg.trigger_buffer = resolveTriggerBuffer(config, id_buf, resolveDetailBuffer(config, id_buf));
             oracle_cfg.detail_buffer = &.{};
             return runTrace(steps, oracle_cfg).signature();
         }
@@ -1878,7 +2044,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     &faults,
                     id_buf,
                     detail_buf,
-                )) |fail_summary| {
+                )) |untagged_summary| {
+                    const fail_summary = tagFailureTrigger(untagged_summary, &sut, step.action, config, id_buf, detail_buf);
                     deinitSutEarly(&env_inst, &sut, &sut_deinited);
                     deinitModel(Model, StateT, &model, model_alloc, model_used_alloc);
                     model_deinited = true;
@@ -2094,7 +2261,9 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 };
             }
 
-            const baseline = runTrace(steps, config);
+            var variation: FieldVariationTracker(StateT) = .{};
+            const baseline = runTraceInternal(steps, config, &variation, null);
+            variation.applyTo(&report);
             if (!baseline.passed) {
                 report.baseline_passed = false;
                 report.baseline_failure = baseline.failure;

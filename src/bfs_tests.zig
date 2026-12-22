@@ -1082,7 +1082,7 @@ test "bfs: BfsResult and ReplayResult writeSummary, writeJson, action coverage, 
     try res.writeSummary(&sw);
     try std.testing.expect(std.mem.startsWith(u8, sw.buffered(), "bfs status=completed "));
 
-    var json_buf: [512]u8 = undefined;
+    var json_buf: [2048]u8 = undefined;
     var jw = std.Io.Writer.fixed(&json_buf);
     try res.writeJson(&jw);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, jw.buffered(), .{});
@@ -2301,4 +2301,55 @@ test "cost sidecar ignores unrelated declarations and accepts by-value state" {
         try std.testing.expectEqual(@as(?u128, expected), weighted.max_cost_reached);
         try std.testing.expectEqual(if (expected == 1) BfsStatus.completed else BfsStatus.cost_exceeded, weighted.status);
     }
+}
+
+test "bfs: result JSON embeds a counterexample trace that replays to the same invariant" {
+    const alloc = std.testing.allocator;
+    const Model = struct {
+        pub const State = struct { n: u32 = 0 };
+        pub const Action = union(enum) { add: u32, reset };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .{ .add = 3 };
+            out[1] = .reset;
+            return out[0..2];
+        }
+        pub fn step(s: *State, a: Action) bool {
+            switch (a) {
+                .add => |v| s.n += v,
+                .reset => s.n = 0,
+            }
+            return true;
+        }
+        pub fn inv_below_seven(s: *const State) bool {
+            return s.n < 7;
+        }
+    };
+    var res = try BfsModelCheckerFor(Model).check(alloc, .{ .max_states = 64, .max_depth = 8 });
+    defer res.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.safety_violation, res.status);
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try res.writeJson(&out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const trace_obj = parsed.value.object.get("counterexample_trace").?.object;
+    const steps_json = trace_obj.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), steps_json.len);
+    try std.testing.expectEqual(@as(i64, 3), steps_json[0].object.get("action").?.object.get("add").?.integer);
+
+    const steps = try trace.decodeTraceBase64(Model.Action, alloc, trace_obj.get("sbtr_base64").?.string);
+    defer alloc.free(steps);
+    const replay = replayTraceFor(Model, steps, .{});
+    try std.testing.expectEqual(BfsStatus.safety_violation, replay.status);
+    try std.testing.expectEqualStrings(res.failed_invariant.?, replay.failed_invariant.?);
+
+    var clean = try BfsModelCheckerFor(Model).check(alloc, .{ .max_states = 64, .max_depth = 1 });
+    defer clean.deinit(alloc);
+    out.clearRetainingCapacity();
+    try clean.writeJson(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"counterexample_trace\":null") != null);
 }

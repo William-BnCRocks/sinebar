@@ -1839,3 +1839,130 @@ test "ShadowRunner.auditSensitivity avoids zero-synthesizing hook-only canonical
     try std.testing.expectEqual(shadow.FieldSensitivityStatus.undetected, union_rep.fields[0].status);
     try std.testing.expectError(error.UnobservedProjectionField, union_rep.expectAllDetected());
 }
+
+const TriggerFixture = struct {
+    const Action = union(enum) { noop, diverge: u8 };
+    const Model = struct {
+        pub const State = struct { count: u8 = 0 };
+        pub fn init() State {
+            return .{};
+        }
+        pub fn step(state: *State, action: Action) void {
+            switch (action) {
+                .noop => {},
+                .diverge => |v| state.count = v,
+            }
+        }
+        pub fn mismatchId(expected: *const State, projected: *const State, buf: []u8) []const u8 {
+            return std.fmt.bufPrint(buf, "channel:{d}!={d}", .{ expected.count, projected.count }) catch "count";
+        }
+    };
+
+    fn Sut(comptime trigger: []const u8) type {
+        return struct {
+            count: u8 = 0,
+            pub fn init(_: *env.Env) @This() {
+                return .{};
+            }
+            pub fn step(self: *@This(), _: *env.Env, action: Action) void {
+                switch (action) {
+                    .noop => {},
+                    .diverge => |v| self.count = v +% 1,
+                }
+            }
+            pub fn projectToModel(self: *const @This()) Model.State {
+                return .{ .count = self.count };
+            }
+            pub fn failureTriggerId(_: *const @This()) []const u8 {
+                return trigger;
+            }
+        };
+    }
+};
+
+test "a trigger buffer that overlaps the other diagnostic buffers cannot overwrite them" {
+    const F = TriggerFixture;
+    const Runner = ShadowRunner(F.Model, F.Sut("trigger_text_that_would_overwrite"), F.Action);
+    const steps = [_]Runner.Step{ .init(.noop), .init(.{ .diverge = 4 }) };
+    var id_buf: [128]u8 = undefined;
+    var detail_buf: [128]u8 = undefined;
+    var separate: [64]u8 = undefined;
+    for ([_][]u8{ &id_buf, id_buf[4..], &detail_buf, detail_buf[8..40], &separate }) |trigger_buf| {
+        const res = Runner.runTrace(&steps, .{
+            .id_buffer = &id_buf,
+            .detail_buffer = &detail_buf,
+            .trigger_buffer = trigger_buf,
+        });
+        const failure = res.failure.?;
+        try std.testing.expectEqualStrings("channel:4!=5", failure.signature.failed_invariant_id);
+        try std.testing.expectEqualStrings("count: expected=4 projected=5", failure.mismatch_detail);
+        try std.testing.expectEqualStrings("trigger_text_that_would_overwrite", failure.signature.trigger_id);
+        try std.testing.expectEqual(
+            @as([*]const u8, trigger_buf.ptr) == @as([*]const u8, &separate),
+            failure.signature.trigger_id.ptr == @as([*]const u8, &separate),
+        );
+    }
+}
+
+test "a long trigger is cut at a UTF-8 boundary and still matches its JSON on replay" {
+    const F = TriggerFixture;
+    const ascii: [127]u8 = @splat('a');
+    const Runner = ShadowRunner(F.Model, F.Sut(ascii ++ "\u{e9}tail"), F.Action);
+    const steps = [_]Runner.Step{.init(.{ .diverge = 4 })};
+    const sig = Runner.runTrace(&steps, .{}).signature().?;
+    try std.testing.expectEqualStrings(&ascii, sig.trigger_id);
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try sig.writeJson(&out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(Runner.runTrace(&steps, .{}).signature().?.matchesJson(parsed.value));
+
+    var buf: [6]u8 = undefined;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "abcdefgh", "abcdef" },
+        .{ "abcdef", "abcdef" },
+        .{ "abcd\u{e9}", "abcd\u{e9}" },
+        .{ "abc\u{1f600}", "abc" },
+        .{ "\xff\xfe\xfd\x80\x80\x80\x80", "\xff\xfe\xfd\x80\x80\x80" },
+    };
+    inline for (cases) |case| {
+        const CaseRunner = ShadowRunner(F.Model, F.Sut(case[0]), F.Action);
+        const res = CaseRunner.runTrace(&.{.init(.{ .diverge = 4 })}, .{ .trigger_buffer = &buf });
+        try std.testing.expectEqualStrings(case[1], res.signature().?.trigger_id);
+    }
+}
+
+test "guided runs tag failures with the same trigger as a replay" {
+    const F = TriggerFixture;
+    const Gen = struct {
+        fn next(_: void, _: *std.Random.SplitMix64, _: *const F.Model.State, idx: usize) trace.TraceStep(F.Action) {
+            return if (idx == 2) .init(.{ .diverge = 4 }) else .init(.noop);
+        }
+    };
+    inline for (.{ .{ "", "diverge" }, .{ "sut_trigger", "sut_trigger" } }) |case| {
+        const Runner = ShadowRunner(F.Model, F.Sut(case[0]), F.Action);
+        const config: ShadowConfig = .{ .failing_action_trigger = true };
+        var guided = try Runner.runGuided(std.testing.allocator, 1, 8, config, {}, Gen.next);
+        defer guided.deinit(std.testing.allocator);
+        const guided_sig = guided.summary.signature().?;
+        try std.testing.expectEqualStrings(case[1], guided_sig.trigger_id);
+        try std.testing.expect(guided_sig.eql(Runner.runTrace(guided.steps, config).signature().?));
+    }
+}
+
+test "shrinking keeps the trigger when its buffer overlaps the detail buffer" {
+    const F = TriggerFixture;
+    const Runner = ShadowRunner(F.Model, F.Sut("sut_trigger"), F.Action);
+    const steps = [_]Runner.Step{ .init(.noop), .init(.{ .diverge = 4 }) };
+    var detail_buf: [64]u8 = undefined;
+    const config: ShadowConfig = .{ .detail_buffer = &detail_buf, .trigger_buffer = detail_buf[0..6] };
+    const original = Runner.runTrace(&steps, config).signature().?;
+    try std.testing.expectEqualStrings("sut_trigger", original.trigger_id);
+
+    var res = try Runner.shrinkFailure(std.testing.allocator, &steps, original, config, .{});
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), res.steps.len);
+    try std.testing.expectEqualStrings("sut_trigger", Runner.shrinkOracle(config, res.steps).?.trigger_id);
+}

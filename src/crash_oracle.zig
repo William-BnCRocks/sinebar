@@ -827,116 +827,121 @@ pub const CrashOracle = struct {
             return result;
         }
 
-        var cursor: usize = 0;
-        var epoch_index: u32 = 0;
+        const Pass = enum { prefixes, reorders };
+        for ([_]Pass{ .prefixes, .reorders }) |pass| {
+            if (pass == .reorders and !config.enable_reorders) break;
+            var cursor: usize = 0;
+            var epoch_index: u32 = 0;
 
-        while (true) {
-            const durable_frontier = cursor;
-            while (cursor < ops.len and !ops[cursor].kind.isBarrier()) {
-                cursor += 1;
-            }
-            const epoch_end = cursor;
-            const hit_barrier = cursor < ops.len;
-            result.epochs_checked = epoch_index + 1;
+            while (true) {
+                const durable_frontier = cursor;
+                while (cursor < ops.len and !ops[cursor].kind.isBarrier()) {
+                    cursor += 1;
+                }
+                const epoch_end = cursor;
+                const hit_barrier = cursor < ops.len;
+                if (pass == .prefixes) result.epochs_checked = epoch_index + 1;
 
-            var durable_count: usize = 0;
-            var pending_len: usize = 0;
-            for (0..epoch_end) |idx| {
-                if (idx < durable_frontier and isOpDurableAt(ops, idx, durable_frontier)) {
-                    durable_count += 1;
-                } else if (!ops[idx].kind.isBarrier()) {
-                    if (pending_len < max_tracked_applied_ops) {
-                        pending_indices_buf[pending_len] = idx;
-                    }
-                    pending_len += 1;
-                }
-            }
-
-            for (0..pending_len + 1) |k| {
-                if (result.states_checked >= config.max_states) {
-                    result.status = .budget_exhausted;
-                    return result;
-                }
-                const tracked = @min(k, max_tracked_applied_ops);
-                if (tracked > 0) {
-                    @memcpy(applied_buf[0..tracked], pending_indices_buf[0..tracked]);
-                }
-                const state: CrashState = .{
-                    .log = log,
-                    .epoch_index = epoch_index,
-                    .durable_prefix_len = durable_frontier,
-                    .durable_count = durable_count,
-                    .epoch_end = epoch_end,
-                    .pending_start = durable_frontier,
-                    .pending_len = pending_len,
-                    .applied_op_mask = prefixMask(k),
-                    .applied_count = k,
-                    .prefix_count = k,
-                    .applied_ops_slice = applied_buf[0..tracked],
-                    .is_reorder = false,
-                };
-                result.states_checked += 1;
-                const outcome = checkFn(context, &state);
-                if (outcome != .ok) {
-                    result.status = .failed;
-                    result.failure = buildFailure(&state, outcome);
-                    return result;
-                }
-            }
-
-            if (config.enable_reorders and pending_len >= 2) {
-                const bit_limit: usize = @min(pending_len, 63);
-                const max_mask: u64 = (@as(u64, 1) << @intCast(bit_limit)) - 1;
-                var mask: u64 = 1;
-                while (mask <= max_mask) : (mask += 1) {
-                    if (isContiguousPrefixMask(mask)) continue;
-                    if (result.states_checked >= config.max_states or
-                        result.reorder_states_checked >= config.max_reorder_states)
-                    {
-                        result.status = .budget_exhausted;
-                        return result;
-                    }
-                    var count: usize = 0;
-                    for (0..bit_limit) |bit| {
-                        if (((mask >> @intCast(bit)) & 1) != 0) {
-                            applied_buf[count] = pending_indices_buf[bit];
-                            count += 1;
+                var durable_count: usize = 0;
+                var pending_len: usize = 0;
+                for (0..epoch_end) |idx| {
+                    if (idx < durable_frontier and isOpDurableAt(ops, idx, durable_frontier)) {
+                        durable_count += 1;
+                    } else if (!ops[idx].kind.isBarrier()) {
+                        if (pending_len < max_tracked_applied_ops) {
+                            pending_indices_buf[pending_len] = idx;
                         }
-                    }
-                    const state: CrashState = .{
-                        .log = log,
-                        .epoch_index = epoch_index,
-                        .durable_prefix_len = durable_frontier,
-                        .durable_count = durable_count,
-                        .epoch_end = epoch_end,
-                        .pending_start = durable_frontier,
-                        .pending_len = pending_len,
-                        .applied_op_mask = mask,
-                        .applied_count = count,
-                        .prefix_count = null,
-                        .applied_ops_slice = applied_buf[0..count],
-                        .is_reorder = true,
-                    };
-                    result.states_checked += 1;
-                    result.reorder_states_checked += 1;
-                    const outcome = checkFn(context, &state);
-                    if (outcome != .ok) {
-                        result.status = .failed;
-                        result.failure = buildFailure(&state, outcome);
-                        return result;
+                        pending_len += 1;
                     }
                 }
-                if (pending_len > 63) {
-                    result.status = .budget_exhausted;
-                    return result;
-                }
-            }
 
-            if (hit_barrier) {
-                cursor += 1;
-                epoch_index +|= 1;
-            } else {
-                break;
+                switch (pass) {
+                    .prefixes => for (0..pending_len + 1) |k| {
+                        if (result.states_checked >= config.max_states) {
+                            result.status = .budget_exhausted;
+                            return result;
+                        }
+                        const tracked = @min(k, max_tracked_applied_ops);
+                        if (tracked > 0) {
+                            @memcpy(applied_buf[0..tracked], pending_indices_buf[0..tracked]);
+                        }
+                        const state: CrashState = .{
+                            .log = log,
+                            .epoch_index = epoch_index,
+                            .durable_prefix_len = durable_frontier,
+                            .durable_count = durable_count,
+                            .epoch_end = epoch_end,
+                            .pending_start = durable_frontier,
+                            .pending_len = pending_len,
+                            .applied_op_mask = prefixMask(k),
+                            .applied_count = k,
+                            .prefix_count = k,
+                            .applied_ops_slice = applied_buf[0..tracked],
+                            .is_reorder = false,
+                        };
+                        result.states_checked += 1;
+                        const outcome = checkFn(context, &state);
+                        if (outcome != .ok) {
+                            result.status = .failed;
+                            result.failure = buildFailure(&state, outcome);
+                            return result;
+                        }
+                    },
+                    .reorders => if (pending_len >= 2) {
+                        const bit_limit: usize = @min(pending_len, 63);
+                        const max_mask: u64 = (@as(u64, 1) << @intCast(bit_limit)) - 1;
+                        var mask: u64 = 1;
+                        while (mask <= max_mask) : (mask += 1) {
+                            if (isContiguousPrefixMask(mask)) continue;
+                            if (result.states_checked >= config.max_states or
+                                result.reorder_states_checked >= config.max_reorder_states)
+                            {
+                                result.status = .budget_exhausted;
+                                return result;
+                            }
+                            var count: usize = 0;
+                            for (0..bit_limit) |bit| {
+                                if (((mask >> @intCast(bit)) & 1) != 0) {
+                                    applied_buf[count] = pending_indices_buf[bit];
+                                    count += 1;
+                                }
+                            }
+                            const state: CrashState = .{
+                                .log = log,
+                                .epoch_index = epoch_index,
+                                .durable_prefix_len = durable_frontier,
+                                .durable_count = durable_count,
+                                .epoch_end = epoch_end,
+                                .pending_start = durable_frontier,
+                                .pending_len = pending_len,
+                                .applied_op_mask = mask,
+                                .applied_count = count,
+                                .prefix_count = null,
+                                .applied_ops_slice = applied_buf[0..count],
+                                .is_reorder = true,
+                            };
+                            result.states_checked += 1;
+                            result.reorder_states_checked += 1;
+                            const outcome = checkFn(context, &state);
+                            if (outcome != .ok) {
+                                result.status = .failed;
+                                result.failure = buildFailure(&state, outcome);
+                                return result;
+                            }
+                        }
+                        if (pending_len > 63) {
+                            result.status = .budget_exhausted;
+                            return result;
+                        }
+                    },
+                }
+
+                if (hit_barrier) {
+                    cursor += 1;
+                    epoch_index +|= 1;
+                } else {
+                    break;
+                }
             }
         }
 
@@ -1117,9 +1122,17 @@ test "CrashOracle catches missing fsync before rename via reorder enumeration" {
     try log.recordCreate(@backingInt(TestFileSlot.data_tmp), "state.tmp");
     try log.recordWrite(@backingInt(TestFileSlot.data_tmp), "state.tmp", 0, &record);
     try log.recordRename(@backingInt(TestFileSlot.dir_root), "state.tmp", @backingInt(TestFileSlot.dir_root), "state.bin");
-    try log.recordDirFsync(@backingInt(TestFileSlot.dir_root), ".");
 
     const res = CrashOracle.run(&log, .{}, {}, TestDiskModel.checkAtomicRecovery);
+
+    try log.recordDirFsync(@backingInt(TestFileSlot.dir_root), ".");
+    const by_prefix = CrashOracle.run(&log, .{}, {}, TestDiskModel.checkAtomicRecovery);
+    try std.testing.expectEqual(CrashOracleStatus.failed, by_prefix.status);
+    try std.testing.expectEqual(@as(u32, 1), by_prefix.failure.?.epoch_index);
+    try std.testing.expect(!by_prefix.failure.?.is_reorder);
+    try std.testing.expectEqualStrings("torn_live_length", by_prefix.failure.?.failed_invariant_id.?);
+    try std.testing.expectEqual(@as(usize, 0), by_prefix.reorder_states_checked);
+
     try std.testing.expectEqual(CrashOracleStatus.failed, res.status);
     try std.testing.expect(!res.passed());
     const f = res.failure.?;
@@ -1424,4 +1437,46 @@ test "CrashLog.initCapacity and deinit free in LIFO order" {
     try std.testing.expect(fba.end_index > 0);
     log.deinit(fba.allocator());
     try std.testing.expectEqual(@as(usize, 0), fba.end_index);
+}
+
+test "every epoch's prefixes run before any reorder budget is spent" {
+    const Ctx = struct {
+        first_reorder_at: ?usize = null,
+        last_prefix_at: usize = 0,
+        calls: usize = 0,
+        fail_late_prefix: bool = true,
+
+        fn check(self: *@This(), state: *const CrashState) RecoveryOutcome {
+            self.calls += 1;
+            if (state.is_reorder) {
+                if (self.first_reorder_at == null) self.first_reorder_at = self.calls;
+                return .ok;
+            }
+            self.last_prefix_at = self.calls;
+            if (self.fail_late_prefix and state.epoch_index == 1 and state.applied_count == 1) {
+                return .{ .invariant_failed = "late_prefix_bug" };
+            }
+            return .ok;
+        }
+    };
+
+    var log = try CrashLog.initCapacity(std.testing.allocator, 32, 256);
+    defer log.deinit(std.testing.allocator);
+    for (0..11) |i| try log.recordWrite(1, "wal.log", @intCast(i * 4), "abcd");
+    try log.recordFsync(1, "wal.log");
+    try log.recordWrite(1, "wal.log", 44, "late");
+
+    var ctx: Ctx = .{};
+    const failed = CrashOracle.run(&log, .{ .max_reorder_states = 1024 }, &ctx, Ctx.check);
+    try std.testing.expectEqual(CrashOracleStatus.failed, failed.status);
+    try std.testing.expectEqualStrings("late_prefix_bug", failed.failure.?.failed_invariant_id.?);
+    try std.testing.expectEqual(@as(u32, 1), failed.failure.?.epoch_index);
+    try std.testing.expectEqual(@as(usize, 0), failed.reorder_states_checked);
+
+    var clean_ctx: Ctx = .{ .fail_late_prefix = false };
+    const exhausted = CrashOracle.run(&log, .{ .max_reorder_states = 1024 }, &clean_ctx, Ctx.check);
+    try std.testing.expectEqual(CrashOracleStatus.budget_exhausted, exhausted.status);
+    try std.testing.expectEqual(@as(usize, 1024), exhausted.reorder_states_checked);
+    try std.testing.expectEqual(@as(u32, 2), exhausted.epochs_checked);
+    try std.testing.expect(clean_ctx.last_prefix_at < clean_ctx.first_reorder_at.?);
 }

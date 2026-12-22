@@ -1,5 +1,6 @@
 const std = @import("std");
 const hash = @import("hash.zig");
+const trace = @import("trace.zig");
 pub const sbpp = @import("sbpp.zig");
 
 pub const sbpp_magic = sbpp.sbpp_magic;
@@ -196,6 +197,74 @@ pub fn valuesMatch(comptime T: type, a: T, b: T, tol: Tolerance) bool {
     return valuesMatchTracked(T, a, b, tol, &observed);
 }
 
+pub const max_json_elements: usize = 64;
+
+fn writeElementsJson(comptime Elem: type, writer: *std.Io.Writer, items: []const Elem) std.Io.Writer.Error!void {
+    const shown = @min(items.len, max_json_elements);
+    if (shown < items.len) try writer.print("{{\"len\":{d},\"shown\":{d},\"items\":", .{ items.len, shown });
+    try writer.writeByte('[');
+    for (items[0..shown], 0..) |item, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writeValueJson(Elem, writer, item);
+    }
+    try writer.writeByte(']');
+    if (shown < items.len) try writer.writeByte('}');
+}
+
+pub fn writeValueJson(comptime T: type, writer: *std.Io.Writer, value: T) std.Io.Writer.Error!void {
+    if (comptime (@typeInfo(T) == .@"struct" or @typeInfo(T) == .@"union") and @hasDecl(T, "canonicalView")) {
+        const view = invokeCanonicalViewValue(T, &value);
+        return writeValueJson(@TypeOf(view), writer, view);
+    }
+    switch (@typeInfo(T)) {
+        .void => try writer.writeAll("{}"),
+        .bool => try writer.writeAll(if (value) "true" else "false"),
+        .int => |info| try writer.print(if (T == usize or T == isize or info.bits > 53) "\"{d}\"" else "{d}", .{value}),
+        .@"enum" => {
+            if (std.enums.tagName(T, value)) |name| {
+                try trace.writeJsonString(writer, name);
+            } else {
+                try writer.print("\"{d}\"", .{@backingInt(value)});
+            }
+        },
+        .float => |info| if (std.math.isFinite(value)) {
+            try writer.print("{e}", .{value});
+        } else {
+            const Bits = @Int(.unsigned, info.bits);
+            try writer.print("\"{d}:0x{x}\"", .{ value, @as(Bits, @bitCast(value)) });
+        },
+        .optional => |opt| if (value) |payload|
+            try writeValueJson(opt.child, writer, payload)
+        else
+            try writer.writeAll("null"),
+        .array => |arr| try writeElementsJson(arr.child, writer, &value),
+        .pointer => |ptr| {
+            if (ptr.size != .slice) @compileError("diff: unsupported non-slice pointer type: " ++ @typeName(T));
+            try writeElementsJson(ptr.child, writer, value);
+        },
+        .@"struct" => |st| {
+            try writer.writeByte('{');
+            inline for (st.field_names, st.field_types, 0..) |fname, FieldT, i| {
+                if (i > 0) try writer.writeByte(',');
+                try trace.writeJsonString(writer, fname);
+                try writer.writeByte(':');
+                try writeValueJson(FieldT, writer, @field(value, fname));
+            }
+            try writer.writeByte('}');
+        },
+        .@"union" => switch (value) {
+            inline else => |payload, tag| {
+                try writer.writeByte('{');
+                try trace.writeJsonString(writer, @tagName(tag));
+                try writer.writeByte(':');
+                try writeValueJson(@TypeOf(payload), writer, payload);
+                try writer.writeByte('}');
+            },
+        },
+        else => @compileError("diff: unsupported type for writeValueJson: " ++ @typeName(T)),
+    }
+}
+
 pub fn DifferentialOracle(comptime Input: type, comptime Output: type) type {
     return struct {
         pub const DiffFailure = struct {
@@ -210,6 +279,23 @@ pub fn DifferentialOracle(comptime Input: type, comptime Output: type) type {
             compared_count: usize,
             max_ulp_observed: u64 = 0,
             failure: ?DiffFailure = null,
+
+            pub fn writeJson(self: CompareResult, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                try writer.print(
+                    "{{\"schema\":\"sinebar.differential.v1\",\"passed\":{any},\"compared_count\":{d},\"max_ulp_observed\":\"{d}\",\"failure\":",
+                    .{ self.passed, self.compared_count, self.max_ulp_observed },
+                );
+                if (self.failure) |f| {
+                    try writer.print("{{\"index\":{d},\"max_ulp_observed\":\"{d}\",\"reference\":", .{ f.index, f.max_ulp_observed });
+                    try writeValueJson(Output, writer, f.reference);
+                    try writer.writeAll(",\"candidate\":");
+                    try writeValueJson(Output, writer, f.candidate);
+                    try writer.writeByte('}');
+                } else {
+                    try writer.writeAll("null");
+                }
+                try writer.writeByte('}');
+            }
         };
 
         pub fn compareOne(reference: Output, candidate: Output, tol: Tolerance) bool {
@@ -270,6 +356,23 @@ pub fn SliceCompareResult(comptime Elem: type) type {
         mismatch_index: ?usize = null,
         reference: ?Elem = null,
         candidate: ?Elem = null,
+
+        pub fn writeJson(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print(
+                "{{\"schema\":\"sinebar.slice_compare.v1\",\"passed\":{any},\"compared_count\":{d},\"length_mismatch\":{any},\"max_ulp_observed\":\"{d}\",\"mismatch_index\":",
+                .{ self.passed, self.compared_count, self.length_mismatch, self.max_ulp_observed },
+            );
+            if (self.mismatch_index) |idx| {
+                try writer.print("{d}", .{idx});
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"reference\":");
+            try writeValueJson(?Elem, writer, self.reference);
+            try writer.writeAll(",\"candidate\":");
+            try writeValueJson(?Elem, writer, self.candidate);
+            try writer.writeByte('}');
+        }
     };
 }
 
@@ -428,4 +531,41 @@ test "diff: compareSlices checks shared prefix before reporting length_mismatch"
     try std.testing.expectEqual(@as(?usize, 2), r2.mismatch_index);
     try std.testing.expectEqual(@as(usize, 2), r2.compared_count);
     try std.testing.expectEqual(@as(?u32, null), r2.reference);
+}
+
+test "differential results write JSON with the failing pair" {
+    const alloc = std.testing.allocator;
+    const Out = struct { v: f32, tag: enum { a, b }, wide: u64, list: [70]u8 };
+    const Fns = struct {
+        fn reference(i: u32) Out {
+            return .{ .v = @floatFromInt(i), .tag = .a, .wide = std.math.maxInt(u64), .list = @splat(1) };
+        }
+        fn candidate(i: u32) Out {
+            var out = reference(i);
+            if (i == 2) out.v = std.math.nan(f32);
+            return out;
+        }
+    };
+    const Oracle = DifferentialOracle(u32, Out);
+    const res = Oracle.compareBatch(&.{ 0, 1, 2, 3 }, Fns.reference, Fns.candidate, .bit_exact);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try res.writeJson(&out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(!parsed.value.object.get("passed").?.bool);
+    const failure = parsed.value.object.get("failure").?.object;
+    try std.testing.expectEqual(@as(i64, 2), failure.get("index").?.integer);
+    const cand = failure.get("candidate").?.object;
+    try std.testing.expect(std.mem.startsWith(u8, cand.get("v").?.string, "nan:0x7f"));
+    try std.testing.expectEqualStrings("18446744073709551615", cand.get("wide").?.string);
+    try std.testing.expectEqual(@as(i64, 70), cand.get("list").?.object.get("len").?.integer);
+    try std.testing.expectEqual(max_json_elements, cand.get("list").?.object.get("items").?.array.items.len);
+
+    out.clearRetainingCapacity();
+    try compareSlices(i16, &.{ 1, 2 }, &.{ 1, 5 }, .bit_exact).writeJson(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"mismatch_index\":1,\"reference\":2,\"candidate\":5}") != null);
+    out.clearRetainingCapacity();
+    try compareSlices(i16, &.{1}, &.{1}, .bit_exact).writeJson(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"mismatch_index\":null,\"reference\":null") != null);
 }

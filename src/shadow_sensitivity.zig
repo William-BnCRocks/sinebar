@@ -2,6 +2,9 @@ const std = @import("std");
 const trace = @import("trace.zig");
 const shrink = @import("shrink.zig");
 const shadow = @import("shadow.zig");
+const hash = @import("hash.zig");
+
+pub const audit_kind = "comparator_coverage";
 
 pub const FieldSensitivityStatus = enum(u8) {
     detected = 0,
@@ -15,6 +18,7 @@ pub const FieldSensitivity = struct {
 
     name: []const u8,
     status: FieldSensitivityStatus,
+    varied: ?bool = null,
     failure_kind: ?shrink.FailureKind = null,
     detected_id_buf: [max_detected_id_len]u8 = @splat(0),
     detected_id_len: usize = 0,
@@ -38,6 +42,7 @@ pub const FieldSensitivity = struct {
             }
             try writer.writeByte(')');
         }
+        if (self.varied == false) try writer.writeAll(" never_varied");
     }
 
     pub fn format(self: FieldSensitivity, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -57,6 +62,12 @@ pub const FieldSensitivity = struct {
         }
         try writer.writeAll(",\"detected_id\":");
         try trace.writeJsonString(writer, self.detected_id_buf[0..self.detected_id_len]);
+        try writer.writeAll(",\"varied\":");
+        if (self.varied) |varied| {
+            try writer.print("{any}", .{varied});
+        } else {
+            try writer.writeAll("null");
+        }
         try writer.writeByte('}');
     }
 };
@@ -70,6 +81,52 @@ pub fn sensitivityFieldCount(comptime StateT: type) usize {
     return switch (@typeInfo(StateT)) {
         .@"struct" => |st| st.field_names.len,
         else => 1,
+    };
+}
+
+pub fn FieldVariationTracker(comptime StateT: type) type {
+    const field_count = comptime sensitivityFieldCount(StateT);
+    return struct {
+        const Self = @This();
+
+        observed_states: usize = 0,
+        first_hashes: [field_count]u64 = @splat(0),
+        varied: [field_count]bool = @splat(false),
+
+        fn FieldType(comptime index: usize) type {
+            return switch (@typeInfo(StateT)) {
+                .@"struct" => |st| st.field_types[index],
+                else => StateT,
+            };
+        }
+
+        pub fn observe(self: *Self, state: *const StateT) void {
+            inline for (0..field_count) |i| {
+                if (comptime hash.isCanonicalType(FieldType(i))) {
+                    const value = switch (@typeInfo(StateT)) {
+                        .@"struct" => |st| @field(state.*, st.field_names[i]),
+                        else => state.*,
+                    };
+                    const digest = hash.canonicalHash(value);
+                    if (self.observed_states == 0) {
+                        self.first_hashes[i] = digest;
+                    } else if (digest != self.first_hashes[i]) {
+                        self.varied[i] = true;
+                    }
+                }
+            }
+            self.observed_states += 1;
+        }
+
+        pub fn applyTo(self: Self, report: *SensitivityReport(StateT)) void {
+            report.observed_states = self.observed_states;
+            report.never_varied_fields = 0;
+            inline for (0..field_count) |i| {
+                const measurable = comptime hash.isCanonicalType(FieldType(i));
+                report.fields[i].varied = if (measurable and self.observed_states > 1) self.varied[i] else null;
+                if (report.fields[i].varied == false) report.never_varied_fields += 1;
+            }
+        }
     };
 }
 
@@ -88,6 +145,8 @@ pub fn SensitivityReport(comptime StateT: type) type {
         undetected_fields: usize = 0,
         skipped_fields: usize = 0,
         all_detected: bool = false,
+        observed_states: usize = 0,
+        never_varied_fields: usize = 0,
         fields: [field_count]FieldSensitivity = undefined,
 
         pub fn expectAllDetected(self: Self) error{ BaselineFailed, UnobservedProjectionField, AuditIncomplete }!void {
@@ -98,7 +157,7 @@ pub fn SensitivityReport(comptime StateT: type) type {
 
         pub fn writeSummary(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.print(
-                "baseline_passed={any} all_detected={any} incomplete={any} total_fields={d} checked={d} detected={d} undetected={d} skipped={d}",
+                "audit=" ++ audit_kind ++ " baseline_passed={any} all_detected={any} incomplete={any} total_fields={d} checked={d} detected={d} undetected={d} skipped={d}",
                 .{
                     self.baseline_passed,
                     self.all_detected,
@@ -127,6 +186,21 @@ pub fn SensitivityReport(comptime StateT: type) type {
                 }
                 try writer.writeByte(']');
             }
+            if (self.never_varied_fields > 0) {
+                try writer.print(" observed_states={d} never_varied=[", .{self.observed_states});
+                try self.writeNeverVariedNames(writer);
+                try writer.writeByte(']');
+            }
+        }
+
+        pub fn writeNeverVariedNames(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            var first = true;
+            for (self.fields) |field| {
+                if (field.varied != false) continue;
+                if (!first) try writer.writeAll(", ");
+                first = false;
+                try writer.writeAll(field.name);
+            }
         }
 
         pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -135,8 +209,10 @@ pub fn SensitivityReport(comptime StateT: type) type {
 
         pub fn writeJson(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.print(
-                "{{\"baseline_passed\":{any},\"all_detected\":{any},\"incomplete\":{any},\"total_fields\":{d},\"checked_fields\":{d},\"detected_fields\":{d},\"undetected_fields\":{d},\"skipped_fields\":{d},\"baseline_failure\":",
+                "{{\"audit\":\"" ++ audit_kind ++ "\",\"observed_states\":{d},\"never_varied_fields\":{d},\"baseline_passed\":{any},\"all_detected\":{any},\"incomplete\":{any},\"total_fields\":{d},\"checked_fields\":{d},\"detected_fields\":{d},\"undetected_fields\":{d},\"skipped_fields\":{d},\"baseline_failure\":",
                 .{
+                    self.observed_states,
+                    self.never_varied_fields,
                     self.baseline_passed,
                     self.all_detected,
                     self.incomplete,
