@@ -9,7 +9,7 @@ All notable changes to Sinebar are documented in this file.
 * **Replayable verdicts:** The harness verdict JSON embeds the shrunk steps, fault plans, shadow configuration, action schema hash, and a base64 `.sbtr` for the planted and clean failures. `replayVerdictJson`, `ShadowRunner.replaySbtr`, and `replaySbtrBase64` replay them. BFS and shrink JSON embed the same trace object.
 * **Trigger IDs:** Optional `Sut.failureTriggerId`, `FailureSignature.trigger_id`, `ShrinkResult.trigger_changed`, and `ShrinkConfig.require_same_trigger`.
 * **Fast lane:** `zig build test-fast`, `-Dtest-filter`, `check-rules`, `audit-debug`, and `addFastTest` for consumers. A filter that matches nothing fails.
-* **C ABI comparison:** `addCAbiAudit` compares header prototypes and struct layouts with the Zig exports and rejects exports missing from `.symbols`.
+* **C ABI comparison:** `addCAbiAudit` compares header prototypes and struct layouts with the Zig exports and rejects exports missing from `.symbols`. Returned pointers must match in constness, a name with several differently typed declarations is reported as ambiguous, and only the exact Zig runtime members are exempt.
 * **Never-varied fields:** Harness and sensitivity reports list projection fields that held one value across all clean runs. `require_varying_fields` makes them inconclusive.
 * **Child stderr:** `SBPP` results keep the last 4 KiB of child stderr. `ChildRunResult`, `CrossBinaryResult`, `DifferentialOracle.CompareResult`, and `SliceCompareResult` gained `writeJson`.
 * **Freestanding attestation:** `addAttestedContractAudit` returns a generated module that exists only after the freestanding compiles succeed. `verifyAttestedContract` requires it.
@@ -21,7 +21,7 @@ All notable changes to Sinebar are documented in this file.
 * **Verdict schema is now `sinebar.harness_verdict.v2`.** `replayVerdictJson` rejects v1.
 * **Failures print by default.** `verifyHarness` writes a report to stderr for `killed` and `inconclusive` verdicts when no writer is configured.
 * **Planted startup failures no longer count as kills.** They are `inconclusive` unless `planted_expect_startup_failure` or `planted_expected_kind = .startup_error` is set.
-* **Audit matrices gate optimized legs on Debug.**
+* **Audit matrices gate optimized legs on Debug.** `.prerequisites` hold back every leg, including Debug.
 * **C ABI audits are stricter.** Existing audits can fail on mismatched prototypes or unlisted exports. See `.allowed_unlisted_exports`, `.unverified_signatures`, and `.compare_signatures`.
 * **Sensitivity audits are labelled `comparator_coverage`,** which is what they measure.
 * **`CrashOracle` checks the simple prefixes of every epoch before it spends the reorder budget.** A bug that both kinds of plan can reach is now reported as a prefix.
