@@ -841,9 +841,16 @@ fn isValidCIdentifier(sym: []const u8) bool {
 }
 
 const SignatureFlags = struct {
-    prelude: []const u8,
+    defines: []const u8,
+    macro_args: []const []const u8,
+    has_macro_files: bool,
+    forced_includes: []const []const u8,
     include_args: []const []const u8,
     unsupported: []const []const u8,
+
+    fn needsWrapper(self: SignatureFlags) bool {
+        return self.defines.len > 0 or self.has_macro_files or self.forced_includes.len > 0;
+    }
 };
 
 fn stdcVersionDirective(standard: []const u8) []const u8 {
@@ -887,8 +894,9 @@ fn splitSignatureFlags(b: *std.Build, c_flags: []const []const u8) SignatureFlag
     };
     const arena = b.allocator;
     var defines: std.ArrayList(u8) = .empty;
-    var macro_files: std.ArrayList(u8) = .empty;
-    var includes: std.ArrayList(u8) = .empty;
+    var macro_args: std.ArrayList([]const u8) = .empty;
+    var has_macro_files = false;
+    var forced_includes: std.ArrayList([]const u8) = .empty;
     var include_args: std.ArrayList([]const u8) = .empty;
     var unsupported: std.ArrayList([]const u8) = .empty;
 
@@ -903,6 +911,7 @@ fn splitSignatureFlags(b: *std.Build, c_flags: []const []const u8) SignatureFlag
         }
         if (std.mem.startsWith(u8, flag, "-std=")) {
             defines.appendSlice(arena, stdcVersionDirective(flag["-std=".len..])) catch @panic("OOM");
+            macro_args.append(arena, flag) catch @panic("OOM");
             continue;
         }
         const name = for (operand_flags) |candidate| {
@@ -913,6 +922,11 @@ fn splitSignatureFlags(b: *std.Build, c_flags: []const []const u8) SignatureFlag
             if (idx == c_flags.len) break;
             break :blk c_flags[idx];
         };
+        if (std.mem.eql(u8, name, "-include")) {
+            forced_includes.append(arena, operand) catch @panic("OOM");
+            continue;
+        }
+        macro_args.appendSlice(arena, &.{ name, operand }) catch @panic("OOM");
         if (std.mem.eql(u8, name, "-D")) {
             const eq = std.mem.findScalar(u8, operand, '=');
             defines.appendSlice(arena, b.fmt("#define {s} {s}\n", .{
@@ -922,19 +936,48 @@ fn splitSignatureFlags(b: *std.Build, c_flags: []const []const u8) SignatureFlag
         } else if (std.mem.eql(u8, name, "-U")) {
             defines.appendSlice(arena, b.fmt("#undef {s}\n", .{operand})) catch @panic("OOM");
         } else if (std.mem.eql(u8, name, "-imacros")) {
-            macro_files.appendSlice(arena, b.fmt("#include \"{s}\"\n", .{operand})) catch @panic("OOM");
-        } else if (std.mem.eql(u8, name, "-include")) {
-            includes.appendSlice(arena, b.fmt("#include \"{s}\"\n", .{operand})) catch @panic("OOM");
+            has_macro_files = true;
         } else {
             const translate_name = if (std.mem.eql(u8, name, "-iquote")) "-I" else name;
             include_args.appendSlice(arena, &.{ translate_name, operand }) catch @panic("OOM");
         }
     }
     return .{
-        .prelude = std.mem.concat(arena, u8, &.{ defines.items, macro_files.items, includes.items }) catch @panic("OOM"),
+        .defines = defines.items,
+        .macro_args = macro_args.items,
+        .has_macro_files = has_macro_files,
+        .forced_includes = forced_includes.items,
         .include_args = include_args.items,
         .unsupported = unsupported.items,
     };
+}
+
+fn addMacroFileDump(
+    b: *std.Build,
+    opts: CAbiAuditOptions,
+    header: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    macro_args: []const []const u8,
+) std.Build.LazyPath {
+    const dump = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "cc",
+        "-target",
+        target.result.zigTriple(b.allocator) catch @panic("OOM"),
+        b.fmt("-mcpu={s}", .{std.zig.serializeCpuAlloc(b.allocator, target.result.cpu) catch @panic("OOM")}),
+        "-E",
+        "-dD",
+        "-MD",
+        "-MF",
+    });
+    dump.setName(b.fmt("read -imacros files for {s}", .{opts.name}));
+    _ = dump.addDepFileOutputArg2("macros.d", .{});
+    dump.addPrefixedDirectoryArg("-I", header.dirname());
+    for (opts.include_paths) |inc| dump.addPrefixedDirectoryArg("-I", inc);
+    dump.addArgs(macro_args);
+    dump.addArgs(&.{ "-x", "c" });
+    dump.addFileArg(b.addWriteFiles().add("_sinebar_c_abi_empty.c", ""));
+    return dump.captureStdOut(.{ .basename = "macros.txt" });
 }
 
 fn addCAbiSignatureCheck(
@@ -954,9 +997,14 @@ fn addCAbiSignatureCheck(
         )).step);
         return;
     }
-    const configured_header = if (flags.prelude.len == 0) header else blk: {
-        const prelude = b.addWriteFiles().add("_sinebar_c_abi_prelude.h", flags.prelude);
+    const configured_header = if (!flags.needsWrapper()) header else blk: {
+        const prelude = b.addWriteFiles().add("_sinebar_c_abi_prelude.h", flags.defines);
         audit_tool.addPrefixedFileArg("--signature-prelude=", prelude);
+        if (flags.has_macro_files) {
+            audit_tool.addPrefixedFileArg("--signature-macros=", addMacroFileDump(b, opts, header, target, flags.macro_args));
+        }
+        for (flags.forced_includes) |operand| audit_tool.addArg(b.fmt("--signature-include={s}", .{operand}));
+        if (flags.forced_includes.len > 0) audit_tool.has_side_effects = true;
         break :blk audit_tool.addPrefixedOutputFileArg("--signature-wrapper=", "_sinebar_c_abi_header.h");
     };
     const translate = b.addTranslateC(.{
@@ -968,7 +1016,6 @@ fn addCAbiSignatureCheck(
     translate.addIncludePath(header.dirname());
     for (opts.include_paths) |inc| translate.addIncludePath(inc);
     translate.addCFlags(flags.include_args);
-    if (flags.prelude.len > 0) translate.addAfterIncludePath(b.path("."));
 
     const names = b.addOptions();
     names.addOption([]const []const u8, "symbols", opts.symbols);

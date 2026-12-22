@@ -169,7 +169,8 @@ pub fn build(b: *std.Build) !void {
         "-std=c11",        "-Wall",             "-Wextra",
         "-Werror",         "-DFLAGGED_REMOVED", "-U",
         "FLAGGED_REMOVED", "-include",          "include/flagged_config.h",
-        "-D",
+        "-imacros",        "flagged_macros.h",  "-include",
+        "flagged_order.h", "-D",
     };
     sinebar_build.addCAbiAudit(b, audit_step, .{
         .name = "consumer-c-abi-flagged",

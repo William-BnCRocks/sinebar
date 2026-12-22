@@ -1951,3 +1951,18 @@ test "guided runs tag failures with the same trigger as a replay" {
         try std.testing.expect(guided_sig.eql(Runner.runTrace(guided.steps, config).signature().?));
     }
 }
+
+test "shrinking keeps the trigger when its buffer overlaps the detail buffer" {
+    const F = TriggerFixture;
+    const Runner = ShadowRunner(F.Model, F.Sut("sut_trigger"), F.Action);
+    const steps = [_]Runner.Step{ .init(.noop), .init(.{ .diverge = 4 }) };
+    var detail_buf: [64]u8 = undefined;
+    const config: ShadowConfig = .{ .detail_buffer = &detail_buf, .trigger_buffer = detail_buf[0..6] };
+    const original = Runner.runTrace(&steps, config).signature().?;
+    try std.testing.expectEqualStrings("sut_trigger", original.trigger_id);
+
+    var res = try Runner.shrinkFailure(std.testing.allocator, &steps, original, config, .{});
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), res.steps.len);
+    try std.testing.expectEqualStrings("sut_trigger", Runner.shrinkOracle(config, res.steps).?.trigger_id);
+}
