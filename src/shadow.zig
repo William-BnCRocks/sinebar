@@ -121,6 +121,20 @@ fn resolveDetailBuffer(config: ShadowConfig, id_buf: []const u8) []u8 {
     return chosen;
 }
 
+fn resolveTriggerBuffer(config: ShadowConfig, id_buf: []const u8, detail_buf: []const u8) []u8 {
+    const chosen = config.trigger_buffer orelse return &default_trigger_buffer;
+    if (slicesOverlap(chosen, id_buf) or slicesOverlap(chosen, detail_buf)) return &default_trigger_buffer;
+    return chosen;
+}
+
+fn truncatedTriggerLen(id: []const u8, max_len: usize) usize {
+    if (id.len <= max_len) return id.len;
+    if (!std.unicode.utf8ValidateSlice(id)) return max_len;
+    var len = max_len;
+    while (len > 0 and id[len] & 0xc0 == 0x80) len -= 1;
+    return len;
+}
+
 pub const FailureInfo = struct {
     step_index: usize,
     initial_state_failure: bool = false,
@@ -974,6 +988,7 @@ fn resolveTriggerId(
     sut_ptr: *const Sut,
     action: Action,
     config: ShadowConfig,
+    buf: []u8,
 ) []const u8 {
     const from_sut: []const u8 = if (comptime @hasDecl(Sut, "failureTriggerId"))
         sut_ptr.failureTriggerId()
@@ -982,8 +997,7 @@ fn resolveTriggerId(
     if (from_sut.len == 0) {
         return if (config.failing_action_trigger) actionTagName(Action, action) else "";
     }
-    const buf = config.trigger_buffer orelse &default_trigger_buffer;
-    const len = @min(from_sut.len, buf.len);
+    const len = truncatedTriggerLen(from_sut, buf.len);
     @memmove(buf[0..len], from_sut[0..len]);
     return buf[0..len];
 }
@@ -1603,6 +1617,22 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             }
         }
 
+        fn tagFailureTrigger(
+            summary: RunSummary,
+            sut: *const Sut,
+            action: Action,
+            config: ShadowConfig,
+            id_buf: []const u8,
+            detail_buf: []const u8,
+        ) RunSummary {
+            var tagged = summary;
+            if (tagged.failure) |*f| {
+                const buf = resolveTriggerBuffer(config, id_buf, detail_buf);
+                f.signature.trigger_id = resolveTriggerId(Sut, Action, sut, action, config, buf);
+            }
+            return tagged;
+        }
+
         fn trimGeneratedSteps(
             allocator: std.mem.Allocator,
             generated: []Step,
@@ -1687,11 +1717,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     id_buf,
                     detail_buf,
                 )) |fail_summary| {
-                    var tagged = fail_summary;
-                    if (tagged.failure) |*f| {
-                        f.signature.trigger_id = resolveTriggerId(Sut, Action, &sut, step.action, config);
-                    }
-                    return tagged.withSeeds(null, config.seed);
+                    return tagFailureTrigger(fail_summary, &sut, step.action, config, id_buf, detail_buf)
+                        .withSeeds(null, config.seed);
                 }
                 if (oom_probe) |probe| {
                     if (idx == probe.step_index and faults.oom_reached > oom_before) {
@@ -2015,7 +2042,8 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     &faults,
                     id_buf,
                     detail_buf,
-                )) |fail_summary| {
+                )) |untagged_summary| {
+                    const fail_summary = tagFailureTrigger(untagged_summary, &sut, step.action, config, id_buf, detail_buf);
                     deinitSutEarly(&env_inst, &sut, &sut_deinited);
                     deinitModel(Model, StateT, &model, model_alloc, model_used_alloc);
                     model_deinited = true;

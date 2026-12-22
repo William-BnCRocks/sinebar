@@ -391,6 +391,19 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
         seen_alt_hashes: [max_tracked_alternate_signatures]u64 = undefined,
         seen_alt_len: usize = 0,
         hit_eval_budget: bool = false,
+        accepted_trigger: []const u8 = "",
+
+        fn acceptTrigger(self: *Self, trigger_id: []const u8) error{OutOfMemory}!void {
+            if (std.mem.eql(u8, trigger_id, self.accepted_trigger)) return;
+            const copy: []const u8 = if (trigger_id.len > 0) try self.allocator.dupe(u8, trigger_id) else "";
+            self.deinitAcceptedTrigger();
+            self.accepted_trigger = copy;
+        }
+
+        fn deinitAcceptedTrigger(self: *Self) void {
+            if (self.accepted_trigger.len > 0) self.allocator.free(self.accepted_trigger);
+            self.accepted_trigger = "";
+        }
 
         fn deinitTrackedAlternates(self: *Self, keep_first: bool) void {
             const start: usize = if (keep_first and self.seen_alt_len > 0) 1 else 0;
@@ -436,6 +449,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                 else
                     sig.eqlIgnoringTrigger(self.target);
                 if (same) {
+                    try self.acceptTrigger(sig.trigger_id);
                     self.matched_count += 1;
                     return true;
                 }
@@ -982,6 +996,8 @@ pub fn shrinkTrace(
         .evaluations = 1,
         .hit_eval_budget = false,
     };
+    errdefer session.deinitAcceptedTrigger();
+    try session.acceptTrigger(target_sig.trigger_id);
     errdefer session.deinitTrackedAlternates(false);
     defer session.deinitTrackedAlternates(true);
 
@@ -1119,25 +1135,10 @@ pub fn shrinkTrace(
         if (best.items.len == len_before_round and session.matched_count == matches_before_simplify) break;
     }
 
-    var original_trigger_id: []const u8 = "";
-    errdefer if (original_trigger_id.len > 0) allocator.free(original_trigger_id);
-    var trigger_changed = false;
-    if (target_sig.trigger_id.len > 0) {
-        original_trigger_id = try allocator.dupe(u8, target_sig.trigger_id);
-        session.evaluations += 1;
-        const final_sig = (try invokeOracle(Action, context, oracle, best.items)) orelse
-            return error.FailureNotReproduced;
-        if (!final_sig.eqlIgnoringTrigger(target_sig)) return error.FailureNotReproduced;
-        if (!final_sig.eql(target_sig)) {
-            const replacement = try final_sig.dupe(allocator);
-            target_sig.deinitOwned(allocator);
-            target_sig = replacement;
-            session.target = target_sig;
-            trigger_changed = true;
-        }
-    }
-
     const owned = try best.toOwnedSlice(allocator);
+    const original_trigger_id = target_sig.trigger_id;
+    const trigger_changed = !std.mem.eql(u8, original_trigger_id, session.accepted_trigger);
+    target_sig.trigger_id = session.accepted_trigger;
     return .{
         .steps = owned,
         .signature = target_sig,
@@ -2639,4 +2640,79 @@ test "shrink: trigger_id is part of signature equality but absent triggers keep 
         error.SignatureMismatch,
         shrinkTrace(TwoTriggerFixture.Action, std.testing.allocator, &TwoTriggerFixture.steps, expected, .{}, {}, TwoTriggerFixture.oracle),
     );
+}
+
+test "shrink: an untagged failure that shrinks to a tagged one reports the change" {
+    const alloc = std.testing.allocator;
+    const F = TwoTriggerFixture;
+    const Untagged = struct {
+        fn oracle(_: void, candidate: []const F.Step) ?FailureSignature {
+            var sig = F.oracle({}, candidate) orelse return null;
+            if (std.mem.eql(u8, sig.trigger_id, "long_path")) sig.trigger_id = "";
+            return sig;
+        }
+    };
+    var res = try shrinkTrace(F.Action, alloc, &F.steps, null, .{}, {}, Untagged.oracle);
+    defer res.deinit(alloc);
+    try std.testing.expect(res.trigger_changed);
+    try std.testing.expectEqualStrings("", res.original_trigger_id);
+    try std.testing.expectEqualStrings("short_path", res.signature.trigger_id);
+    try std.testing.expect(Untagged.oracle({}, res.steps).?.eql(res.signature));
+}
+
+test "shrink: triggers never push the evaluation count past max_evals" {
+    const alloc = std.testing.allocator;
+    const F = TwoTriggerFixture;
+    for ([_]bool{ false, true }) |strict| {
+        var max_evals: usize = 1;
+        while (max_evals <= 24) : (max_evals += 1) {
+            var calls: usize = 0;
+            const Counting = struct {
+                fn oracle(count: *usize, candidate: []const F.Step) ?FailureSignature {
+                    count.* += 1;
+                    return F.oracle({}, candidate);
+                }
+            };
+            var res = try shrinkTrace(F.Action, alloc, &F.steps, null, .{
+                .max_evals = max_evals,
+                .require_same_trigger = strict,
+            }, &calls, Counting.oracle);
+            defer res.deinit(alloc);
+            try std.testing.expect(calls <= max_evals);
+            try std.testing.expectEqual(calls, res.evaluations);
+            try std.testing.expect(F.oracle({}, res.steps).?.eql(res.signature));
+            try std.testing.expectEqual(!std.mem.eql(u8, "long_path", res.signature.trigger_id), res.trigger_changed);
+            if (strict) try std.testing.expect(!res.trigger_changed);
+        }
+    }
+}
+
+test "shrink: strict trigger matching holds when the oracle later reports another trigger" {
+    const alloc = std.testing.allocator;
+    const F = TwoTriggerFixture;
+    const Drifting = struct {
+        fn oracle(count: *usize, candidate: []const F.Step) ?FailureSignature {
+            count.* += 1;
+            var sig = F.oracle({}, candidate) orelse return null;
+            if (count.* > 4) sig.trigger_id = "drifted";
+            return sig;
+        }
+    };
+    var strict_calls: usize = 0;
+    var strict = try shrinkTrace(F.Action, alloc, &F.steps, null, .{ .require_same_trigger = true }, &strict_calls, Drifting.oracle);
+    defer strict.deinit(alloc);
+    try std.testing.expect(!strict.trigger_changed);
+    try std.testing.expectEqualStrings("long_path", strict.signature.trigger_id);
+    try std.testing.expect(F.oracle({}, strict.steps).?.eql(strict.signature));
+}
+
+test "shrink: trigger bookkeeping does not leak when an allocation fails" {
+    const F = TwoTriggerFixture;
+    const Probe = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var res = try shrinkTrace(F.Action, alloc, &F.steps, null, .{}, {}, F.oracle);
+            res.deinit(alloc);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
 }
