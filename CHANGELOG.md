@@ -14,6 +14,9 @@ All notable changes to Sinebar are documented in this file.
 * **Child stderr:** `SBPP` results keep the last 4 KiB of child stderr. `ChildRunResult`, `CrossBinaryResult`, `DifferentialOracle.CompareResult`, and `SliceCompareResult` gained `writeJson`.
 * **Freestanding attestation:** `addAttestedContractAudit` returns a generated module that exists only after the freestanding compiles succeed. `verifyAttestedContract` requires it.
 * **Schema mismatch details:** `DecodeDiagnostic` and `ConformanceResult` report the expected and actual action schema hashes.
+* **Scenario runner and replay files:** `sinebar.scenario`, `sinebar.replay`, `addScenarioRunner`, and `zig build scenario -- --test <name>`, `--replay <path>`, or `--list`. A replay must reproduce its `sinebar.replay.v1` file byte for byte.
+* **Protocol framing example:** `examples/protocol_framing.zig` checks HTTP/1.1, WebSocket, and multipart decoders against separate specifications, with one planted violation per invariant.
+* **`replayEnabledTrace`** replays a trace and also requires every action to be enabled in its state. `verify.Options` gained `max_stutter_steps`.
 * **32-bit check:** `zig build check-32bit`, included in `audit`, and `default_32bit_freestanding_targets`.
 
 ### Changed
@@ -29,6 +32,8 @@ All notable changes to Sinebar are documented in this file.
 
 ### Fixed
 
+* `auto_shrink` no longer reports a minimal result when an array or scalar search cap left values unsearched. It now searches whole arrays, and `ShrinkResult` gained `search_truncated` and `isMinimal`.
+* BFS shrinking replays each candidate once instead of twice.
 * `canonicalHash` and `canonicalOrder` now compile for vectors.
 
 ## [0.1.1] - 2026-12-08

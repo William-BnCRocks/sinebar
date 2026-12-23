@@ -289,6 +289,7 @@ pub fn Report(comptime Model: type) type {
 pub const Options = struct {
     max_states: usize = 4096,
     max_depth: u32 = 32,
+    max_stutter_steps: u32 = 0,
     shrink: auto_shrink.Config = .{},
 };
 
@@ -298,7 +299,11 @@ pub fn verify(comptime Model: type, allocator: std.mem.Allocator, options: Optio
 
     const Checker = bfs.BfsModelChecker(Model, Model.Action);
     const Shrinker = auto_shrink.BfsShrinker(Model, Model.Action);
-    const config: Checker.Config = .{ .max_states = options.max_states, .max_depth = options.max_depth };
+    const config: Checker.Config = .{
+        .max_states = options.max_states,
+        .max_depth = options.max_depth,
+        .max_stutter_steps = options.max_stutter_steps,
+    };
     var result = try Checker.check(allocator, config);
     defer result.deinit(allocator);
 

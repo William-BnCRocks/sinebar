@@ -30,6 +30,9 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-sbpp", .source_path = "src/sbpp_wire.zig" },
     .{ .step_name = "test-conformance", .source_path = "src/conformance.zig" },
     .{ .step_name = "test-contract", .source_path = "src/contract.zig" },
+    .{ .step_name = "test-scenario", .source_path = "src/replay.zig" },
+    .{ .step_name = "test-scenario", .source_path = "src/scenario.zig" },
+    .{ .step_name = "test-scenario", .source_path = "src/scenario_tests.zig" },
 };
 
 const sealed_os_modules = [_][]const u8{
@@ -48,6 +51,7 @@ const registered_test_only_modules = [_][]const u8{
     "src/shadow_tests.zig",
     "src/shadow_diag_tests.zig",
     "src/shadow_harness_tests.zig",
+    "src/scenario_tests.zig",
 };
 
 const builtin_allowed_modules = [_][]const u8{

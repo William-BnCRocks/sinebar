@@ -1937,6 +1937,36 @@ pub fn replayTrace(
     steps: []const trace.TraceStep(Action),
     config: BfsConfig(Model.State),
 ) ReplayResult(Model.State) {
+    return replayTraceGuarded(Model, Action, steps, config, false);
+}
+
+pub fn replayEnabledTrace(
+    comptime Model: type,
+    comptime Action: type,
+    steps: []const trace.TraceStep(Action),
+    config: BfsConfig(Model.State),
+) ReplayResult(Model.State) {
+    return replayTraceGuarded(Model, Action, steps, config, true);
+}
+
+fn isActionEnabled(comptime Model: type, comptime Action: type, state: *const Model.State, wanted: Action) bool {
+    const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
+    var actions_buf: [max_actions_per_state]Action = undefined;
+    const enabled = Model.actions(state, &actions_buf);
+    validateActionsSlice(Action, enabled, &actions_buf);
+    for (enabled) |action| {
+        if (std.meta.eql(action, wanted)) return true;
+    }
+    return false;
+}
+
+fn replayTraceGuarded(
+    comptime Model: type,
+    comptime Action: type,
+    steps: []const trace.TraceStep(Action),
+    config: BfsConfig(Model.State),
+    comptime require_enabled: bool,
+) ReplayResult(Model.State) {
     const State = Model.State;
     const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
 
@@ -1963,7 +1993,9 @@ pub fn replayTrace(
     var stutter_run: u32 = 0;
 
     for (steps, 0..) |step, idx| {
-        if (isStateTerminal(Model, &state)) {
+        const blocked = isStateTerminal(Model, &state) or
+            (require_enabled and !isActionEnabled(Model, Action, &state, step.action));
+        if (blocked) {
             return .{
                 .status = .rejected_step,
                 .failed_step_index = idx,

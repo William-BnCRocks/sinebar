@@ -91,13 +91,6 @@ fn sameTag(comptime Action: type, a: Action, b: Action) bool {
     };
 }
 
-fn containsAction(comptime Action: type, actions: []const Action, wanted: Action) bool {
-    for (actions) |action| {
-        if (std.meta.eql(action, wanted)) return true;
-    }
-    return false;
-}
-
 fn runShrinker(
     comptime Action: type,
     allocator: std.mem.Allocator,
@@ -181,11 +174,12 @@ pub fn shrinkWithOracle(
         .shrink_fault_plans = config.shrink_fault_plans,
         .shrink_payloads = config.shrink_payloads and domain.len == 0,
         .shrink_enum_tags = config.shrink_enum_tags,
+        .max_array_shrink_elems = std.math.maxInt(usize),
     };
     var best = try runShrinker(Action, allocator, original_steps, expected_signature, shrink_config, context, oracle);
     errdefer best.deinit(allocator);
     var used = best.evaluations;
-    var is_minimal = !best.hit_eval_budget;
+    var is_minimal = best.isMinimal();
 
     if (use_domain and is_minimal) {
         is_minimal = false;
@@ -215,7 +209,7 @@ pub fn shrinkWithOracle(
         .signature = best.signature,
         .original_len = original_steps.len,
         .shrink_steps = used,
-        .is_minimal = is_minimal,
+        .is_minimal = is_minimal and best.isMinimal(),
     };
     best.steps = &.{};
     best.signature = .{ .failure_kind = result.signature.failure_kind };
@@ -253,26 +247,8 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
 
 pub fn BfsShrinker(comptime Model: type, comptime Action: type) type {
     const Checker = bfs.BfsModelChecker(Model, Action);
-    const State = Model.State;
-    const max_actions: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
     return struct {
         pub const Step = trace.TraceStep(Action);
-
-        fn isAdmissible(config: Checker.Config, steps: []const Step) bool {
-            var state: State = config.initial_state orelse Model.init();
-            for (steps) |step| {
-                var actions_buf: [max_actions]Action = undefined;
-                if (!containsAction(Action, Model.actions(&state, &actions_buf), step.action)) return false;
-                const single = [_]Step{step};
-                const replay = bfs.replayTrace(Model, Action, &single, .{ .initial_state = state });
-                switch (replay.status) {
-                    .safety_violation => return true,
-                    .rejected_step => return false,
-                    else => state = replay.final_state,
-                }
-            }
-            return true;
-        }
 
         pub fn signatureOf(status: bfs.BfsStatus, failed_invariant: ?[]const u8) ?shrink.FailureSignature {
             return switch (status) {
@@ -288,8 +264,7 @@ pub fn BfsShrinker(comptime Model: type, comptime Action: type) type {
         }
 
         pub fn shrinkOracle(config: Checker.Config, steps: []const Step) ?shrink.FailureSignature {
-            if (!isAdmissible(config, steps)) return null;
-            const replay = bfs.replayTrace(Model, Action, steps, config);
+            const replay = bfs.replayEnabledTrace(Model, Action, steps, config);
             return signatureOf(replay.status, replay.failed_invariant);
         }
 
