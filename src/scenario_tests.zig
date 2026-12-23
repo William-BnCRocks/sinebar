@@ -406,3 +406,25 @@ test "replay: contradictory metadata is rejected even when no failure reproduces
     defer testing.allocator.free(bad_orig);
     try testing.expectError(error.InvalidReplayFile, replayVerdict(fixed, bad_orig));
 }
+
+test "replay.run accepts both infallible and fallible execute callbacks" {
+    const bytes = try runOnce(bfs_failing, .{});
+    defer testing.allocator.free(bytes);
+    var file = try replay.File.parse(testing.allocator, bytes);
+    defer file.deinit();
+    const base: replay.Config = .{ .bfs = .{ .max_states = 4096, .max_depth = 16, .max_stutter_steps = 8 } };
+    const Callbacks = struct {
+        fn infallible(_: []const trace.TraceStep(Action), _: replay.Config) ?replay.Failure {
+            return null;
+        }
+        fn fallible(_: []const trace.TraceStep(Action), _: replay.Config) replay.Error!?replay.Failure {
+            return null;
+        }
+    };
+    var r1 = try replay.run(Action, testing.allocator, &file, "counter/bfs", base, Callbacks.infallible);
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(replay.Verdict.no_failure, r1.verdict);
+    var r2 = try replay.run(Action, testing.allocator, &file, "counter/bfs", base, Callbacks.fallible);
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqual(replay.Verdict.no_failure, r2.verdict);
+}

@@ -204,8 +204,13 @@ pub fn run(
     file: *const File,
     scenario: []const u8,
     base_config: Config,
-    comptime execute: fn (steps: []const trace.TraceStep(Action), config: Config) Error!?Failure,
+    comptime execute: anytype,
 ) Error!Replayed(Action) {
+    const ExecuteReturn = @typeInfo(@TypeOf(execute)).@"fn".return_type.?;
+    const is_fallible = comptime @typeInfo(ExecuteReturn) == .error_union;
+    const execute_payload = if (is_fallible) @typeInfo(ExecuteReturn).error_union.payload else ExecuteReturn;
+    if (execute_payload != ?Failure) @compileError("execute must return ?replay.Failure or replay.Error!?replay.Failure");
+
     if (!std.mem.eql(u8, file.scenario, scenario)) return error.ScenarioMismatch;
     if (file.engine != std.meta.activeTag(base_config)) return error.EngineMismatch;
 
@@ -226,7 +231,8 @@ pub fn run(
     errdefer allocator.free(steps);
     if (original_len < steps.len or shrink_evaluations > shrink_budget) return error.InvalidReplayFile;
 
-    const transient = (try execute(steps, config)) orelse
+    const maybe_failure = if (is_fallible) try execute(steps, config) else execute(steps, config);
+    const transient = maybe_failure orelse
         return .{ .verdict = .no_failure, .minimality = minimality, .observed = null, .steps = steps };
     var observed: Failure = .{
         .signature = try transient.signature.dupe(allocator),
