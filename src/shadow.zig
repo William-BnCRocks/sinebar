@@ -370,6 +370,15 @@ fn validateShadowPropertyDecls(comptime Model: type, comptime StateT: type) void
     }
 }
 
+fn observerStops(observer: anytype) bool {
+    const Observer = switch (@typeInfo(@TypeOf(observer))) {
+        .pointer => |info| info.child,
+        else => @TypeOf(observer),
+    };
+    if (comptime @typeInfo(Observer) != .@"struct" or !@hasDecl(Observer, "shouldStop")) return false;
+    return observer.shouldStop();
+}
+
 pub fn PropertyTracker(comptime Model: type) type {
     const StateT = ModelStateType(Model);
     comptime {
@@ -1703,7 +1712,9 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
 
             const id_buf = resolveIdBuffer(config);
             const detail_buf = resolveDetailBuffer(config, id_buf);
+            var steps_executed: usize = 0;
             for (steps, 0..) |step, idx| {
+                if (observerStops(tracker)) break;
                 const oom_before = faults.oom_reached;
                 if (executeStep(
                     &env_inst,
@@ -1726,13 +1737,14 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     }
                 }
                 if (comptime @TypeOf(tracker) != @TypeOf(null)) tracker.observe(&model);
+                steps_executed += 1;
             }
 
             return finalizeDeinit(
                 &env_inst,
                 &sut,
                 &sut_deinited,
-                steps.len,
+                steps_executed,
                 oom_injections,
                 expected_rejections,
                 faults,

@@ -11,6 +11,12 @@ pub const MAX_TRACE_LEN: usize = 4096;
 pub const deadlock_code = "deadlock";
 pub const livelock_code = "livelock";
 
+const deadlock_signature: shrink.FailureSignature = .{
+    .failure_kind = .custom,
+    .origin = .model,
+    .error_code = deadlock_code,
+};
+
 pub const Config = struct {
     max_steps: usize = 4096,
     shrink_payloads: bool = true,
@@ -116,33 +122,48 @@ fn runShrinker(
     };
 }
 
-fn oracleMatches(
+fn matchingSignature(
     context: anytype,
     comptime oracle: anytype,
     steps: anytype,
     target: shrink.FailureSignature,
-) error{OracleFailed}!bool {
+) error{ OutOfMemory, OracleFailed }!?shrink.FailureSignature {
     const outcome = oracle(context, steps);
     const signature: ?shrink.FailureSignature = if (@typeInfo(@TypeOf(outcome)) == .error_union)
-        outcome catch return error.OracleFailed
+        outcome catch |err| switch (@as(anyerror, err)) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.OracleFailed,
+        }
     else
         outcome;
-    const found = signature orelse return false;
-    return found.eqlIgnoringTrigger(target);
+    const found = signature orelse return null;
+    return if (found.eqlIgnoringTrigger(target)) found else null;
+}
+
+fn adoptTrigger(
+    allocator: std.mem.Allocator,
+    signature: *shrink.FailureSignature,
+    trigger_id: []const u8,
+) error{OutOfMemory}!void {
+    if (std.mem.eql(u8, trigger_id, signature.trigger_id)) return;
+    const copy: []const u8 = if (trigger_id.len > 0) try allocator.dupe(u8, trigger_id) else "";
+    if (signature.trigger_id.len > 0) allocator.free(signature.trigger_id);
+    signature.trigger_id = copy;
 }
 
 const PassOutcome = enum { unchanged, changed, exhausted };
 
 fn substituteFromDomain(
     comptime Action: type,
+    allocator: std.mem.Allocator,
     steps: []trace.TraceStep(Action),
     domain: []const Action,
-    target: shrink.FailureSignature,
+    signature: *shrink.FailureSignature,
     config: Config,
     used: *usize,
     context: anytype,
     comptime oracle: anytype,
-) error{OracleFailed}!PassOutcome {
+) error{ OutOfMemory, OracleFailed }!PassOutcome {
     var outcome: PassOutcome = .unchanged;
     for (steps) |*step| {
         const original = step.action;
@@ -152,7 +173,8 @@ fn substituteFromDomain(
             if (used.* >= config.max_steps) return .exhausted;
             used.* += 1;
             step.action = candidate;
-            if (try oracleMatches(context, oracle, @as([]const trace.TraceStep(Action), steps), target)) {
+            if (try matchingSignature(context, oracle, @as([]const trace.TraceStep(Action), steps), signature.*)) |found| {
+                try adoptTrigger(allocator, signature, found.trigger_id);
                 outcome = .changed;
                 break;
             }
@@ -190,7 +212,7 @@ pub fn shrinkWithOracle(
     if (use_domain and is_minimal) {
         is_minimal = false;
         for (0..MAX_SHRINK_ROUNDS) |_| {
-            switch (try substituteFromDomain(Action, best.steps, domain, best.signature, config, &used, context, oracle)) {
+            switch (try substituteFromDomain(Action, allocator, best.steps, domain, &best.signature, config, &used, context, oracle)) {
                 .unchanged => {
                     is_minimal = true;
                     break;
@@ -229,7 +251,56 @@ fn actionDomain(comptime Model: type, comptime Action: type) []const Action {
 
 pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action: type) type {
     const Runner = shadow.ShadowRunner(Model, Sut, Action);
+    const max_actions: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
     return struct {
+        pub const Boundary = enum { open, terminal, deadlock };
+
+        pub const Walk = struct {
+            signature: ?shrink.FailureSignature,
+            steps_executed: usize,
+            boundary: Boundary,
+        };
+
+        const BoundaryObserver = struct {
+            boundary: Boundary = .open,
+
+            pub fn observe(self: *@This(), state: *const Runner.State) void {
+                self.boundary = boundaryOf(state);
+            }
+
+            pub fn shouldStop(self: *const @This()) bool {
+                return self.boundary != .open;
+            }
+        };
+
+        fn boundaryOf(state: *const Runner.State) Boundary {
+            if (comptime @hasDecl(Model, "isTerminal")) {
+                if (bfs.isStateTerminal(Model, state)) return .terminal;
+            }
+            if (comptime @hasDecl(Model, "actions")) {
+                var actions_buf: [max_actions]Action = undefined;
+                if (Model.actions(state, &actions_buf).len == 0) return .deadlock;
+            }
+            return .open;
+        }
+
+        pub fn runWalk(steps: []const Runner.Step, shadow_config: shadow.ShadowConfig) Walk {
+            var observer: BoundaryObserver = .{};
+            const summary = Runner.runTraceWithObserver(steps, shadow_config, &observer);
+            const stuck: ?shrink.FailureSignature = if (observer.boundary == .deadlock) deadlock_signature else null;
+            return .{
+                .signature = summary.signature() orelse stuck,
+                .steps_executed = summary.steps_executed,
+                .boundary = observer.boundary,
+            };
+        }
+
+        pub fn shrinkOracle(shadow_config: shadow.ShadowConfig, steps: []const Runner.Step) ?shrink.FailureSignature {
+            const walk = runWalk(steps, shadow_config);
+            if (walk.boundary != .open and walk.steps_executed < steps.len) return null;
+            return walk.signature;
+        }
+
         pub fn shrinkFailure(
             allocator: std.mem.Allocator,
             steps: []const Runner.Step,
@@ -245,7 +316,7 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
                 comptime actionDomain(Model, Action),
                 config,
                 shadow_config,
-                Runner.shrinkOracle,
+                shrinkOracle,
             );
         }
     };
@@ -281,7 +352,7 @@ pub fn BfsShrinker(comptime Model: type, comptime Action: type) type {
                     .origin = .model,
                     .failed_invariant_id = failed_invariant orelse "",
                 },
-                .deadlock => .{ .failure_kind = .custom, .origin = .model, .error_code = deadlock_code },
+                .deadlock => deadlock_signature,
                 .livelock => .{ .failure_kind = .custom, .origin = .model, .error_code = livelock_code },
                 else => null,
             };

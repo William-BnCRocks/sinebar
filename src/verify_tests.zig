@@ -100,6 +100,14 @@ const CounterState = struct {
     fn withinLimit(self: *const CounterState) bool {
         return self.value <= 10;
     }
+
+    fn atOne(self: *const CounterState) bool {
+        return self.value == 1;
+    }
+
+    fn atMostOne(self: *const CounterState) bool {
+        return self.value <= 1;
+    }
 };
 
 const CounterAction = enum { increment };
@@ -128,6 +136,31 @@ const QuiescentCounter = verify.model(.{
     .transitions = .{ .increment = .{ .requires = CounterState.belowLimit, .apply = CounterState.increment } },
     .invariants = .{ .within_limit = CounterState.withinLimit },
     .allow_deadlock = true,
+});
+
+const StopsAtOne = verify.model(.{
+    .State = CounterState,
+    .Action = CounterAction,
+    .init = CounterState{},
+    .transitions = .{ .increment = CounterState.increment },
+    .invariants = .{ .at_most_one = CounterState.atMostOne },
+    .terminal = CounterState.atOne,
+});
+
+const PassesOne = verify.model(.{
+    .State = CounterState,
+    .Action = CounterAction,
+    .init = CounterState{},
+    .transitions = .{ .increment = CounterState.increment },
+    .invariants = .{ .at_most_one = CounterState.atMostOne },
+});
+
+const StuckStart = verify.model(.{
+    .State = CounterState,
+    .Action = CounterAction,
+    .init = CounterState{ .value = 10 },
+    .transitions = .{ .increment = .{ .requires = CounterState.belowLimit, .apply = CounterState.increment } },
+    .invariants = .{ .within_limit = CounterState.withinLimit },
 });
 
 const BrokenStart = verify.model(.{
@@ -319,6 +352,52 @@ test "deadlock is a failure unless the model allows it" {
     try testing.expectEqual(verify.Outcome.verified, quiescent.outcome);
 }
 
+test "seeded walks stop at a terminal state" {
+    const options: verify.ShadowOptions = .{ .runs = 1, .steps_per_run = 2 };
+    var stopped = try verify.verifyWalks(StopsAtOne, testing.allocator, options);
+    defer stopped.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.bound_reached, stopped.outcome);
+    try testing.expect(stopped.counterexample == null);
+
+    var unbounded = try verify.verifyWalks(PassesOne, testing.allocator, options);
+    defer unbounded.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.failed, unbounded.outcome);
+    try testing.expectEqualStrings("at_most_one", unbounded.failingInvariant().?);
+
+    const Shrinker = auto_shrink.ShadowShrinker(StopsAtOne, verify.ModelSut(StopsAtOne), CounterAction);
+    const steps: [2]trace.TraceStep(CounterAction) = @splat(.init(.increment));
+    const walk = Shrinker.runWalk(&steps, .{});
+    try testing.expectEqual(@as(usize, 1), walk.steps_executed);
+    try testing.expect(walk.boundary == .terminal);
+    try testing.expectError(
+        error.FailureNotReproduced,
+        Shrinker.shrinkFailure(testing.allocator, &steps, null, .{}, .{}),
+    );
+}
+
+test "seeded walks report deadlock unless the model allows it" {
+    const options: verify.ShadowOptions = .{ .runs = 1, .steps_per_run = 12 };
+    var stuck = try verify.verifyWalks(DeadlockCounter, testing.allocator, options);
+    defer stuck.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.failed, stuck.outcome);
+    try testing.expectEqualStrings(auto_shrink.deadlock_code, stuck.failingInvariant().?);
+    const found = stuck.counterexample.?;
+    try testing.expectEqual(@as(usize, 10), found.original_len);
+    try testing.expectEqual(@as(usize, 10), found.steps.len);
+    try testing.expect(found.is_minimal);
+    try testing.expectEqual(bfs.BfsStatus.deadlock, bfs.replayTraceFor(DeadlockCounter, found.steps, .{}).status);
+
+    var quiescent = try verify.verifyWalks(QuiescentCounter, testing.allocator, options);
+    defer quiescent.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.bound_reached, quiescent.outcome);
+    try testing.expect(quiescent.counterexample == null);
+
+    var at_start = try verify.verifyWalks(StuckStart, testing.allocator, options);
+    defer at_start.deinit(testing.allocator);
+    try testing.expectEqualStrings(auto_shrink.deadlock_code, at_start.failingInvariant().?);
+    try testing.expectEqual(@as(usize, 0), at_start.counterexample.?.steps.len);
+}
+
 test "initial state violation yields an empty minimal trace" {
     var report = try verify.verify(BrokenStart, testing.allocator, .{});
     defer report.deinit(testing.allocator);
@@ -389,6 +468,72 @@ test "free payload shrinking finds exact argument boundaries without a declared 
     try testing.expectEqual(@as(u32, 1234), found.steps[0].action.add);
 }
 
+const LoadAction = union(enum) { load: u8 };
+const LoadStep = trace.TraceStep(LoadAction);
+const load_domain = [_]LoadAction{ .{ .load = 1 }, .{ .load = 3 } };
+
+fn LoadOracle(comptime wanted_len: usize) type {
+    return struct {
+        fn eval(buffer: *[32]u8, steps: []const LoadStep) ?shrink.FailureSignature {
+            if (steps.len != wanted_len) return null;
+            var total: usize = 0;
+            for (steps) |step| total += step.action.load;
+            return .{
+                .failure_kind = .invariant_violation,
+                .failed_invariant_id = "load_is_safe",
+                .trigger_id = std.fmt.bufPrint(buffer, "load_{d}", .{total}) catch unreachable,
+            };
+        }
+    };
+}
+
+test "domain substitution that spends the budget keeps the replayed trigger" {
+    const alloc = testing.allocator;
+    var buffer: [32]u8 = undefined;
+    const single = LoadOracle(1).eval;
+    const steps = [_]LoadStep{.init(.{ .load = 3 })};
+    var found = try auto_shrink.shrinkWithOracle(LoadAction, alloc, &steps, null, &load_domain, .{ .max_steps = 3 }, &buffer, single);
+    defer found.deinit(alloc);
+    try testing.expectEqual(@as(usize, 3), found.shrink_steps);
+    try testing.expect(!found.is_minimal);
+    try testing.expectEqual(@as(u8, 1), found.steps[0].action.load);
+    try testing.expect(found.signature.eql(single(&buffer, found.steps).?));
+    try testing.expectEqualStrings("load_1", found.signature.trigger_id);
+
+    const pair = LoadOracle(2).eval;
+    const two_steps: [2]LoadStep = @splat(.init(.{ .load = 3 }));
+    var partly_substituted = false;
+    for (1..32) |budget| {
+        var partial = try auto_shrink.shrinkWithOracle(LoadAction, alloc, &two_steps, null, &load_domain, .{ .max_steps = budget }, &buffer, pair);
+        defer partial.deinit(alloc);
+        try testing.expect(partial.signature.eql(pair(&buffer, partial.steps).?));
+        if (partial.steps[0].action.load != partial.steps[1].action.load) partly_substituted = true;
+    }
+    try testing.expect(partly_substituted);
+}
+
+test "domain substitution propagates oracle allocation failure" {
+    const Oracle = struct {
+        fn eval(_: void, steps: []const LoadStep) error{OutOfMemory}!?shrink.FailureSignature {
+            if (steps.len == 0) return null;
+            if (steps[0].action.load < 3) return error.OutOfMemory;
+            return .{ .failure_kind = .invariant_violation, .failed_invariant_id = "load_is_safe" };
+        }
+    };
+    const steps = [_]LoadStep{.init(.{ .load = 3 })};
+    try testing.expectError(
+        error.OutOfMemory,
+        auto_shrink.shrinkWithOracle(LoadAction, testing.allocator, &steps, null, &load_domain, .{}, {}, Oracle.eval),
+    );
+}
+
+fn exerciseTriggerShrink(allocator: std.mem.Allocator) !void {
+    var buffer: [32]u8 = undefined;
+    const steps = [_]LoadStep{.init(.{ .load = 3 })};
+    var found = try auto_shrink.shrinkWithOracle(LoadAction, allocator, &steps, null, &load_domain, .{}, &buffer, LoadOracle(1).eval);
+    defer found.deinit(allocator);
+}
+
 test "shrunk trace round-trips through SBTR bytes and base64 and still fails on replay" {
     const alloc = testing.allocator;
     var report = try verify.verifyWalks(Reactor, alloc, .{});
@@ -449,4 +594,5 @@ test "every allocation failure in verify and auto shrink is leak free" {
     try testing.checkAllAllocationFailures(testing.allocator, exerciseBfs, .{});
     try testing.checkAllAllocationFailures(testing.allocator, exerciseShrink, .{});
     try testing.checkAllAllocationFailures(testing.allocator, exerciseWalks, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseTriggerShrink, .{});
 }
