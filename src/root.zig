@@ -19,6 +19,8 @@ pub const contract = @import("contract.zig");
 pub const effects = @import("effects.zig");
 pub const auto_shrink = @import("auto_shrink.zig");
 pub const verify = @import("verify.zig");
+pub const replay = @import("replay.zig");
+pub const scenario = @import("scenario.zig");
 
 pub const Env = env.Env;
 pub const VirtualClock = env.VirtualClock;
@@ -103,6 +105,7 @@ pub const WitnessKind = bfs.WitnessKind;
 pub const WitnessEntry = bfs.WitnessEntry;
 pub const BfsResult = bfs.BfsResult;
 pub const replayTrace = bfs.replayTrace;
+pub const replayEnabledTrace = bfs.replayEnabledTrace;
 pub const replayTraceFor = bfs.replayTraceFor;
 
 pub const FailureKind = shrink.FailureKind;
@@ -247,5 +250,7 @@ test {
     _ = @import("effects_tests.zig");
     _ = auto_shrink;
     _ = verify;
+    _ = replay;
+    _ = scenario;
     _ = @import("verify_tests.zig");
 }

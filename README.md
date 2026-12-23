@@ -95,6 +95,22 @@ Run it with `zig build audit -Denable-audit=true`.
 * **Static-lib C ABI & PIC linkability (`addCAbiAudit`):** Pass a static library (`*std.Build.Step.Compile`), its exported `.symbols`, and an optional `.header` to enforce `.pic = true` at configure time, verify every listed symbol is defined in the emitted static archive's symbol table, compile a strict C11 probe (`-std=c11 -Wall -Wextra -Werror`) against the original header (checking header self-containment and missing/misspelled declarations), compare the header's prototypes and struct layouts with the Zig exports, reject exports missing from `.symbols`, and link every archive member into a `.dynamic` shared library (with ELF undefined-symbol rejection) to catch missing `comptime` references and non-PIC relocations across host and cross targets. List intentional extra exports in `.allowed_unlisted_exports`. List functions whose types cannot be compared in `.unverified_signatures`, or turn the comparison off with `.compare_signatures = false`. If two public declarations share an exported name but have different C types, the audit reports the name as ambiguous. The comparison applies preprocessor and include-path flags from `.c_flags` (`-D`, `-U`, `-include`, `-I`, and similar). It cannot apply flags that change type layouts, such as `-fshort-enums`, and fails if you pass one.
 * **Zero-comments enforcement (`addNoCommentsAudit`):** Pass directories or `.zig` files in `.paths` to fail `audit` if any `.zig` file contains `//`, `///`, or `//!` comments (slashes inside string literals are ignored). One run lists every violation with its file and line. To permit some comments, set `.allow = .{ .safety = true, .doc_comments = true, .zig_fmt = true }`: `// SAFETY: reason` with the comment lines directly below it, doc comments, and `// zig fmt: off` / `// zig fmt: on`.
 
+## Running one scenario and replaying its file
+
+`sinebar.scenario.shadowScenario` and `bfsScenario` give a model check a name. Collect them in a `pub const scenarios` array and build a runner with `addScenarioRunner`. In this repository the scenarios live in `examples/protocol_framing.zig`:
+
+```bash
+zig build scenario -- --list
+zig build scenario -- --test http1/content-length/wraps --out /tmp/wraps.json
+zig build scenario -- --replay /tmp/wraps.json
+```
+
+`--test` takes the exact name and runs only that scenario. It also accepts `--seed` (shadow scenarios only) and `--shrink-budget`. Exit codes: `0` no failure, or the replay matched; `2` bad arguments or an unreadable file; `3` counterexample found; `4` the replay did not match. `zig build` itself reports any nonzero code as a failed step. Run `zig build install-scenario` and call `zig-out/bin/sinebar-scenario` to get the code directly.
+
+The replay file (`sinebar.replay.v1`) is JSON with the scenario name, seed, configuration, failure signature, failing step, and shrunk trace. A replay is `verbatim` only if running the trace again reproduces the file byte for byte. The runner checks this before it saves a file.
+
+`"minimality":"minimal"` means that the shrinker finished: none of the removals or simplifications it tries keeps the failure. A shorter trace of a different shape may still exist. `not_minimal` means that the evaluation budget or a search cap stopped it early. The budget counts evaluations rather than time, so results do not depend on the machine.
+
 ## Reading and replaying a failure
 
 `verifyHarness` prints a report to stderr whenever a verdict is `killed` or `inconclusive`, even with no writer configured, unless `emit_report` is false. It contains the seed, the failure signature, the shrunk steps, and the encoded trace.
@@ -139,4 +155,4 @@ For a fixed-size history array, the example supplies one frame per operation. On
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

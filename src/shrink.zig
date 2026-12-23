@@ -237,8 +237,13 @@ pub fn ShrinkResult(comptime Action: type) type {
         alternate_failures_seen: usize = 0,
         first_alternate_signature: ?FailureSignature = null,
         hit_eval_budget: bool,
+        search_truncated: bool = false,
         original_trigger_id: []const u8 = "",
         trigger_changed: bool = false,
+
+        pub fn isMinimal(self: Self) bool {
+            return !self.hit_eval_budget and !self.search_truncated;
+        }
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.steps);
@@ -391,6 +396,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
         seen_alt_hashes: [max_tracked_alternate_signatures]u64 = undefined,
         seen_alt_len: usize = 0,
         hit_eval_budget: bool = false,
+        search_truncated: bool = false,
         accepted_trigger: []const u8 = "",
 
         fn acceptTrigger(self: *Self, trigger_id: []const u8) error{OutOfMemory}!void {
@@ -434,6 +440,53 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                 self.seen_alt_len += 1;
                 self.alternate_failures_seen += 1;
             }
+        }
+
+        fn isMinimalValue(comptime T: type, a: T, b: T) bool {
+            return switch (@typeInfo(T)) {
+                .float => a == b and std.math.signbit(a) == std.math.signbit(b),
+                .array => |arr| blk: {
+                    for (a, b) |ax, bx| {
+                        if (!isMinimalValue(arr.child, ax, bx)) break :blk false;
+                    }
+                    break :blk true;
+                },
+                .@"struct" => |st| blk: {
+                    inline for (st.field_names, st.field_types) |fname, FieldT| {
+                        if (!isMinimalValue(FieldT, @field(a, fname), @field(b, fname))) break :blk false;
+                    }
+                    break :blk true;
+                },
+                .@"union" => |u| blk: {
+                    if (u.tag_type == null) break :blk std.meta.eql(a, b);
+                    if (std.meta.activeTag(a) != std.meta.activeTag(b)) break :blk false;
+                    break :blk switch (a) {
+                        inline else => |payload, tag| isMinimalValue(@TypeOf(payload), payload, @field(b, @tagName(tag))),
+                    };
+                },
+                .optional => |opt| blk: {
+                    const av = a orelse break :blk b == null;
+                    const bv = b orelse break :blk false;
+                    break :blk isMinimalValue(opt.child, av, bv);
+                },
+                else => std.meta.eql(a, b),
+            };
+        }
+
+        fn noteUnsearchedElements(self: *Self, comptime Child: type, unsearched: []const Child) void {
+            for (unsearched) |elem| {
+                if (comptime defaultMinimalValue(Child)) |minimal| {
+                    if (isMinimalValue(Child, elem, minimal)) continue;
+                }
+                self.search_truncated = true;
+                return;
+            }
+        }
+
+        fn noteUnfinishedBisection(self: *Self, comptime T: type, lo: T, hi: T) void {
+            const U = @Int(.unsigned, @typeInfo(T).int.bits);
+            const gap: U = if (hi > lo) @bitCast(hi -% lo) else @bitCast(lo -% hi);
+            if (gap > 1) self.search_truncated = true;
         }
 
         fn matches(self: *Self, steps: []const Step) anyerror!bool {
@@ -482,6 +535,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                     lo = mid;
                 }
             }
+            self.noteUnfinishedBisection(T, lo, hi);
             ptr.* = hi;
         }
 
@@ -539,6 +593,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                     }
                 }
             }
+            self.noteUnfinishedBisection(T, lo, hi);
             ptr.* = hi;
         }
 
@@ -570,6 +625,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                     break;
                 }
             }
+            if (iter == self.config.max_scalar_shrink_steps) self.search_truncated = true;
         }
 
         fn shrinkUnalignedValue(
@@ -651,6 +707,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                             }
                         }
                     }
+                    self.noteUnfinishedBisection(FieldT, lo, hi);
                     Accessor.write(container_ctx, hi);
                 },
                 .float => {
@@ -678,6 +735,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                             break;
                         }
                     }
+                    if (iter == self.config.max_scalar_shrink_steps) self.search_truncated = true;
                 },
                 .optional => |opt| {
                     const orig = Accessor.read(container_ctx);
@@ -718,6 +776,8 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                         if (self.hit_eval_budget) break;
                         try self.shrinkUnalignedValue(arr.child, ElemAccessor, ElemCtx{ .parent = container_ctx, .index = i }, trace_steps);
                     }
+                    const current = Accessor.read(container_ctx);
+                    self.noteUnsearchedElements(arr.child, current[limit..]);
                 },
                 .@"struct" => |s| {
                     inline for (s.field_names, s.field_types) |field_name, SubFieldT| {
@@ -825,6 +885,7 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
                         if (self.hit_eval_budget) break;
                         try self.shrinkValueInPlace(arr.child, &ptr.*[i], trace_steps);
                     }
+                    self.noteUnsearchedElements(arr.child, ptr.*[limit..]);
                 },
                 .@"struct" => |s| {
                     inline for (s.field_names, s.field_types) |field_name, FieldT| {
@@ -1011,6 +1072,7 @@ pub fn shrinkTrace(
 
     while (!session.hit_eval_budget) {
         const len_before_round = best.items.len;
+        session.search_truncated = false;
 
         if (best.items.len > 0 and !session.hit_eval_budget) {
             if (try session.matches(&.{})) {
@@ -1149,6 +1211,7 @@ pub fn shrinkTrace(
         .alternate_failures_seen = session.alternate_failures_seen,
         .first_alternate_signature = session.first_alternate_signature,
         .hit_eval_budget = session.hit_eval_budget,
+        .search_truncated = session.search_truncated,
         .original_trigger_id = original_trigger_id,
         .trigger_changed = trigger_changed,
     };

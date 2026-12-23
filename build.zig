@@ -643,6 +643,35 @@ pub fn addFastTest(
     parent_step.dependOn(&run_tool.step);
 }
 
+pub const ScenarioRunnerOptions = struct {
+    name: []const u8 = "sinebar-scenario",
+    root_source_file: std.Build.LazyPath,
+    sinebar: *std.Build.Module,
+    optimize: std.builtin.Optimize = .debug,
+};
+
+pub fn addScenarioRunner(b: *std.Build, opts: ScenarioRunnerOptions) *std.Build.Step.Compile {
+    const use_llvm = if (opts.optimize == .debug) preferSelfHostedBackend(b.graph.host) else null;
+    const wf = b.addWriteFiles();
+    return b.addExecutable(.{
+        .name = opts.name,
+        .root_module = b.createModule(.{
+            .root_source_file = wf.add("scenario_main.zig", @embedFile("tools/scenario_main.zig")),
+            .target = b.graph.host,
+            .optimize = opts.optimize,
+            .imports = &.{
+                .{ .name = "sinebar", .module = opts.sinebar },
+                .{ .name = "scenarios", .module = b.createModule(.{
+                    .root_source_file = opts.root_source_file,
+                    .imports = &.{.{ .name = "sinebar", .module = opts.sinebar }},
+                }) },
+            },
+        }),
+        .use_llvm = use_llvm,
+        .use_lld = use_llvm,
+    });
+}
+
 pub const default_freestanding_targets = [_]std.Target.Query{
     .{ .cpu_arch = .x86_64, .os_tag = .freestanding, .abi = .none },
     .{ .cpu_arch = .aarch64, .os_tag = .freestanding, .abi = .none },
@@ -1193,6 +1222,7 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-effects", .source_path = "src/effects.zig", .description = "Run unit tests for src/effects.zig" },
     .{ .step_name = "test-auto-shrink", .source_path = "src/auto_shrink.zig", .description = "Run unit tests for src/auto_shrink.zig" },
     .{ .step_name = "test-verify", .source_path = "src/verify.zig", .description = "Run unit tests for src/verify.zig" },
+    .{ .step_name = "test-scenario", .source_path = "src/scenario.zig", .description = "Run unit tests for src/scenario.zig and src/replay.zig" },
 };
 
 fn makeLeaseReplayImports(
@@ -1635,6 +1665,57 @@ pub fn build(b: *std.Build) void {
     check_verify_dsl.expectStdOutMatch("never_overdrawn");
     check_verify_dsl.expectStdOutMatch("sbtr_base64: U0JUUg");
 
+    const example_protocol_tests = b.addTest(.{
+        .name = "example-protocol-framing",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/protocol_framing.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        }),
+    });
+    const run_example_protocol_tests = b.addRunArtifact(example_protocol_tests);
+
+    const protocol_step = b.step("test-protocol-framing", "Run the protocol framing example tests in Debug; combine with -Dtest-filter=<text>");
+    addFastTest(b, protocol_step, .{
+        .name = "protocol-framing-fast",
+        .root_source_file = b.path("examples/protocol_framing.zig"),
+        .target = target,
+        .filters = test_filters,
+        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+    });
+
+    const scenario_exe = addScenarioRunner(b, .{
+        .root_source_file = b.path("examples/protocol_framing.zig"),
+        .sinebar = sinebar_mod,
+    });
+    const run_scenario = b.addRunArtifact(scenario_exe);
+    run_scenario.has_side_effects = true;
+    run_scenario.addPassthruArgs();
+    const scenario_step = b.step("scenario", "Run one model scenario: -- --list, -- --test <name> [--out <path>], or -- --replay <path>");
+    scenario_step.dependOn(&run_scenario.step);
+    const check_scenario_replays = b.step("check-scenario-replays", "Save a replay file from a failing scenario of each engine and replay it in a new process");
+    for ([_]struct { name: []const u8, steps: []const u8 }{
+        .{ .name = "http1/content-length/wraps", .steps = "42 -> 21 steps" },
+        .{ .name = "http1/header-count/off-by-one", .steps = "65 -> 65 steps" },
+    }) |entry| {
+        const save = b.addRunArtifact(scenario_exe);
+        save.addArgs(&.{ "--test", entry.name, "--out" });
+        const saved = save.addOutputFileArg("replay.json");
+        save.expectExitCode(3);
+        save.expectStdOutMatch(entry.steps);
+        save.expectStdOutMatch("(minimal=true)");
+        save.expectStdOutMatch("scenarios_run=1");
+        const replayed = b.addRunArtifact(scenario_exe);
+        replayed.addArg("--replay");
+        replayed.addFileArg(saved);
+        replayed.expectExitCode(0);
+        replayed.expectStdOutMatch("verdict=verbatim minimality=minimal");
+        check_scenario_replays.dependOn(&replayed.step);
+    }
+    const install_scenario_step = b.step("install-scenario", "Install the scenario runner to zig-out/bin");
+    install_scenario_step.dependOn(&b.addInstallArtifact(scenario_exe, .{}).step);
+
     const test_step = b.step("test", "Run unit tests");
     if (test_filters.len > 0) {
         test_step.dependOn(&b.addFail("-Dtest-filter applies to test-fast and test-<module>, not to the full test step").step);
@@ -1645,6 +1726,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_example_shadow_tests.step);
     test_step.dependOn(&run_example_raster_tests.step);
     test_step.dependOn(&run_example_sbpp_conformance_tests.step);
+    test_step.dependOn(&run_example_protocol_tests.step);
+    test_step.dependOn(check_scenario_replays);
     test_step.dependOn(&run_no_comments_tests.step);
     test_step.dependOn(&run_c_abi_tool_tests.step);
     test_step.dependOn(&run_c_abi_signature_tests.step);
@@ -1721,6 +1804,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "auto_shrink", .path = "src/auto_shrink.zig", .needs_opts = true },
         .{ .name = "verify", .path = "src/verify.zig", .needs_opts = true },
         .{ .name = "verify_tests", .path = "src/verify_tests.zig", .needs_opts = true },
+        .{ .name = "replay", .path = "src/replay.zig", .needs_opts = true },
+        .{ .name = "scenario", .path = "src/scenario.zig", .needs_opts = true },
         .{ .name = "sim_net", .path = "src/sim_net.zig", .needs_opts = false },
     };
     var pure_freestanding_imports: [pure_freestanding_paths.len]std.Build.Module.Import = undefined;
