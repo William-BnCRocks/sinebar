@@ -252,6 +252,9 @@ fn actionDomain(comptime Model: type, comptime Action: type) []const Action {
 pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action: type) type {
     const Runner = shadow.ShadowRunner(Model, Sut, Action);
     const max_actions: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
+    const can_probe_actions = @hasDecl(Model, "actions") and @hasDecl(Model, "State") and
+        @typeInfo(@TypeOf(Model.step)).@"fn".param_types.len == 2 and
+        !bfs.typeContainsMutablePointer(Runner.State, &.{});
     return struct {
         pub const Boundary = enum { open, terminal, deadlock };
 
@@ -277,7 +280,9 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             if (comptime @hasDecl(Model, "isTerminal")) {
                 if (bfs.isStateTerminal(Model, state)) return .terminal;
             }
-            if (comptime @hasDecl(Model, "actions")) {
+            if (comptime can_probe_actions) {
+                if (!bfs.hasEnabledAction(Model, Action, state)) return .deadlock;
+            } else if (comptime @hasDecl(Model, "actions")) {
                 var actions_buf: [max_actions]Action = undefined;
                 if (Model.actions(state, &actions_buf).len == 0) return .deadlock;
             }
@@ -296,7 +301,7 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
         }
 
         pub fn shrinkOracle(shadow_config: shadow.ShadowConfig, steps: []const Runner.Step) ?shrink.FailureSignature {
-            const walk = runWalk(steps, shadow_config);
+            const walk = runWalk(steps, Runner.shrinkOracleConfig(shadow_config));
             if (walk.boundary != .open and walk.steps_executed < steps.len) return null;
             return walk.signature;
         }

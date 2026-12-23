@@ -1,6 +1,7 @@
 const std = @import("std");
 const auto_shrink = @import("auto_shrink.zig");
 const bfs = @import("bfs.zig");
+const shadow = @import("shadow.zig");
 const shrink = @import("shrink.zig");
 const trace = @import("trace.zig");
 const verify = @import("verify.zig");
@@ -396,6 +397,168 @@ test "seeded walks report deadlock unless the model allows it" {
     defer at_start.deinit(testing.allocator);
     try testing.expectEqualStrings(auto_shrink.deadlock_code, at_start.failingInvariant().?);
     try testing.expectEqual(@as(usize, 0), at_start.counterexample.?.steps.len);
+}
+
+fn UnconditionalCounter(comptime stops_at_one: bool) type {
+    return struct {
+        pub const State = CounterState;
+        pub const Action = CounterAction;
+        pub const name: []const u8 = "unconditional_counter";
+        pub const action_domain: []const Action = &.{.increment};
+        pub const max_actions: usize = 1;
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .increment;
+            return out[0..1];
+        }
+
+        pub fn step(state: *State, _: Action) verify.PreconditionError!void {
+            if (state.atOne()) return error.PreconditionFailed;
+            state.increment();
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return stops_at_one and state.atOne();
+        }
+    };
+}
+
+test "seeded walks report deadlock when every enumerated action rejects" {
+    const options: verify.ShadowOptions = .{ .runs = 1, .steps_per_run = 4 };
+    const Stuck = UnconditionalCounter(false);
+    var stuck = try verify.verifyWalks(Stuck, testing.allocator, options);
+    defer stuck.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.failed, stuck.outcome);
+    try testing.expectEqualStrings(auto_shrink.deadlock_code, stuck.failingInvariant().?);
+    const found = stuck.counterexample.?;
+    try testing.expectEqual(@as(usize, 1), found.original_len);
+    try testing.expectEqual(@as(usize, 1), found.steps.len);
+    const replay = bfs.replayTraceFor(Stuck, found.steps, .{});
+    try testing.expectEqual(bfs.BfsStatus.deadlock, replay.status);
+    try testing.expectEqual(@as(u8, 1), replay.final_state.value);
+
+    var stopped = try verify.verifyWalks(UnconditionalCounter(true), testing.allocator, options);
+    defer stopped.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.bound_reached, stopped.outcome);
+}
+
+test "walk boundary checks never step a model state that owns mutable memory" {
+    const HeapCounter = struct {
+        pub const State = struct {
+            cell: *u8,
+
+            pub fn canonicalView(self: *const State) u8 {
+                return self.cell.*;
+            }
+        };
+
+        pub fn init(allocator: std.mem.Allocator) !State {
+            const cell = try allocator.create(u8);
+            cell.* = 0;
+            return .{ .cell = cell };
+        }
+
+        pub fn deinit(state: *State, allocator: std.mem.Allocator) void {
+            allocator.destroy(state.cell);
+        }
+
+        pub fn actions(_: *const State, out: []CounterAction) []const CounterAction {
+            out[0] = .increment;
+            return out[0..1];
+        }
+
+        pub fn step(state: *State, _: CounterAction) void {
+            state.cell.* += 1;
+        }
+    };
+    const HeapSut = struct {
+        const Self = @This();
+
+        allocator: std.mem.Allocator,
+        state: HeapCounter.State,
+
+        pub fn init(allocator: std.mem.Allocator) !Self {
+            return .{ .allocator = allocator, .state = try HeapCounter.init(allocator) };
+        }
+
+        pub fn deinit(self: *Self) void {
+            HeapCounter.deinit(&self.state, self.allocator);
+        }
+
+        pub fn step(self: *Self, action: CounterAction) void {
+            HeapCounter.step(&self.state, action);
+        }
+
+        pub fn projectToModel(self: *const Self) HeapCounter.State {
+            return self.state;
+        }
+    };
+    const steps: [3]trace.TraceStep(CounterAction) = @splat(.init(.increment));
+    const walk = auto_shrink.ShadowShrinker(HeapCounter, HeapSut, CounterAction).runWalk(&steps, .{});
+    try testing.expect(walk.signature == null);
+    try testing.expect(walk.boundary == .open);
+    try testing.expectEqual(@as(usize, 3), walk.steps_executed);
+}
+
+test "shadow shrinking preserves the original projection mismatch detail" {
+    const Action = union(enum) { add: u8 };
+    const Model = struct {
+        pub const State = struct { total: u32 = 0 };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn step(state: *State, action: Action) void {
+            state.total += action.add;
+        }
+    };
+    const Sut = struct {
+        const Self = @This();
+
+        state: Model.State = .{},
+
+        pub fn init() Self {
+            return .{};
+        }
+
+        pub fn step(self: *Self, action: Action) void {
+            Model.step(&self.state, action);
+        }
+
+        pub fn projectToModel(self: *const Self) Model.State {
+            return .{ .total = if (self.state.total >= 10) self.state.total + 1 else self.state.total };
+        }
+
+        pub fn failureTriggerId(_: *const Self) []const u8 {
+            return "overflow";
+        }
+    };
+    const steps = [_]trace.TraceStep(Action){ .init(.{ .add = 4 }), .init(.{ .add = 90 }) };
+    var detail_buf: [256]u8 = @splat(0);
+    const config: shadow.ShadowConfig = .{ .detail_buffer = &detail_buf, .trigger_buffer = &detail_buf };
+    const summary = shadow.ShadowRunner(Model, Sut, Action).runTrace(&steps, config);
+    const detail = summary.failure.?.mismatch_detail;
+    try testing.expect(std.mem.indexOf(u8, detail, "95") != null);
+    try testing.expect(detail.ptr == &detail_buf);
+    const original = detail_buf;
+
+    var found = try auto_shrink.ShadowShrinker(Model, Sut, Action).shrinkFailure(
+        testing.allocator,
+        &steps,
+        summary.signature(),
+        config,
+        .{},
+    );
+    defer found.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), found.steps.len);
+    try testing.expectEqual(@as(u8, 10), found.steps[0].action.add);
+    try testing.expectEqualStrings("overflow", found.signature.trigger_id);
+    try testing.expectEqualSlices(u8, &original, &detail_buf);
 }
 
 test "initial state violation yields an empty minimal trace" {

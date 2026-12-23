@@ -1898,12 +1898,16 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             };
         }
 
-        pub fn shrinkOracle(config: ShadowConfig, steps: []const Step) ?FailureSignature {
+        pub fn shrinkOracleConfig(config: ShadowConfig) ShadowConfig {
             var oracle_cfg = config;
             const id_buf = resolveIdBuffer(config);
             oracle_cfg.trigger_buffer = resolveTriggerBuffer(config, id_buf, resolveDetailBuffer(config, id_buf));
             oracle_cfg.detail_buffer = &.{};
-            return runTrace(steps, oracle_cfg).signature();
+            return oracle_cfg;
+        }
+
+        pub fn shrinkOracle(config: ShadowConfig, steps: []const Step) ?FailureSignature {
+            return runTrace(steps, shrinkOracleConfig(config)).signature();
         }
 
         pub fn shrinkFailure(
