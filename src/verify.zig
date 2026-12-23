@@ -214,7 +214,7 @@ pub fn ModelSut(comptime Model: type) type {
             return .{ .state = Model.init() };
         }
 
-        pub fn step(self: *Self, action: Model.Action) PreconditionError!void {
+        pub fn step(self: *Self, action: Model.Action) @typeInfo(@TypeOf(Model.step)).@"fn".return_type.? {
             return Model.step(&self.state, action);
         }
 
@@ -339,23 +339,25 @@ pub fn verifyShadow(
     if (options.runs == 0 or options.runs > MAX_RUNS) return error.InvalidRunBound;
     if (options.steps_per_run == 0 or options.steps_per_run > auto_shrink.MAX_TRACE_LEN) return error.InvalidRunLength;
 
-    const Runner = shadow.ShadowRunner(Model, Sut, Model.Action);
     const Shrinker = auto_shrink.ShadowShrinker(Model, Sut, Model.Action);
-    const Generator = struct {
-        fn next(_: void, prng: *std.Random.SplitMix64, _: usize) trace.TraceStep(Model.Action) {
-            const index: usize = @intCast(prng.next() % Model.action_domain.len);
-            return .init(Model.action_domain[index]);
-        }
-    };
 
     var shadow_config = options.shadow;
     if (shadow_config.backing_allocator == null) shadow_config.backing_allocator = allocator;
+    if (shadow_config.replay_allocator == null) shadow_config.replay_allocator = allocator;
+
+    const steps = try allocator.alloc(trace.TraceStep(Model.Action), options.steps_per_run);
+    defer allocator.free(steps);
 
     for (0..options.runs) |run| {
         const seed = options.seed +% run;
-        var seeded = try Runner.runSeeded(allocator, seed, options.steps_per_run, shadow_config, {}, Generator.next);
-        defer seeded.deinit(allocator);
-        const signature: shrink.FailureSignature = seeded.summary.signature() orelse continue;
+        var prng = std.Random.SplitMix64.init(seed);
+        for (steps) |*step| {
+            const index: usize = @intCast(prng.next() % Model.action_domain.len);
+            const action = Model.action_domain[index];
+            step.* = .{ .action = action, .fault_plan = bfs.faultPlanForAction(Model, action) };
+        }
+        const walk = try Shrinker.runWalk(steps, shadow_config);
+        const signature: shrink.FailureSignature = walk.signature orelse continue;
         return .{
             .outcome = .failed,
             .engine = .shadow,
@@ -363,7 +365,7 @@ pub fn verifyShadow(
             .failing_seed = seed,
             .counterexample = try Shrinker.shrinkFailure(
                 allocator,
-                seeded.steps,
+                steps[0..walk.steps_executed],
                 signature,
                 shadow_config,
                 options.shrink,

@@ -559,7 +559,7 @@ fn evalWitnessBucket(comptime Model: type, state_ptr: *const Model.State) ?u32 {
     };
 }
 
-fn validateActionsSlice(comptime Action: type, actions: []const Action, buf: []const Action) void {
+pub fn validateActionsSlice(comptime Action: type, actions: []const Action, buf: []const Action) void {
     if (@sizeOf(Action) == 0 or actions.len == 0 or buf.len == 0) return;
     const buf_start = @intFromPtr(buf.ptr);
     const buf_end = buf_start + buf.len * @sizeOf(Action);
@@ -593,7 +593,7 @@ fn evalProgressMetric(comptime Model: type, state_ptr: *const Model.State) u64 {
     return 0;
 }
 
-fn faultPlanForAction(comptime Model: type, action: anytype) env.StepFaultPlan {
+pub fn faultPlanForAction(comptime Model: type, action: anytype) env.StepFaultPlan {
     if (@hasDecl(Model, "traceFaultPlan")) {
         return Model.traceFaultPlan(action);
     }
@@ -736,11 +736,23 @@ fn applyModelStep(
     }
 }
 
+pub fn hasEnabledAction(comptime Model: type, comptime Action: type, state_ptr: *const Model.State) bool {
+    const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
+    var actions_buf: [max_actions_per_state]Action = undefined;
+    const candidate_actions = Model.actions(state_ptr, &actions_buf);
+    validateActionsSlice(Action, candidate_actions, &actions_buf);
+    for (candidate_actions) |action| {
+        var probe = state_ptr.*;
+        if (applyModelStep(Model, &probe, action, faultPlanForAction(Model, action))) return true;
+    }
+    return false;
+}
+
 fn hasCanonicalize(comptime Model: type) bool {
     return @hasDecl(Model, "canonicalize");
 }
 
-fn typeContainsMutablePointer(comptime T: type, comptime visited: []const type) bool {
+pub fn typeContainsMutablePointer(comptime T: type, comptime visited: []const type) bool {
     inline for (visited) |prev| {
         if (prev == T) return false;
     }
@@ -1938,7 +1950,6 @@ pub fn replayTrace(
     config: BfsConfig(Model.State),
 ) ReplayResult(Model.State) {
     const State = Model.State;
-    const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
 
     var state: State = config.initial_state orelse Model.init();
     if (checkStateInvariants(Model, &state)) |inv_name| {
@@ -2019,24 +2030,12 @@ pub fn replayTrace(
         }
     }
 
-    if (!isStateTerminal(Model, &state)) {
-        var actions_buf: [max_actions_per_state]Action = undefined;
-        const candidate_actions = Model.actions(&state, &actions_buf);
-        validateActionsSlice(Action, candidate_actions, &actions_buf);
-        var enabled_count: usize = 0;
-        for (candidate_actions) |act| {
-            var probe = state;
-            if (applyModelStep(Model, &probe, act, faultPlanForAction(Model, act))) {
-                enabled_count += 1;
-            }
-        }
-        if (enabled_count == 0) {
-            return .{
-                .status = .deadlock,
-                .failed_step_index = steps.len,
-                .final_state = state,
-            };
-        }
+    if (!isStateTerminal(Model, &state) and !hasEnabledAction(Model, Action, &state)) {
+        return .{
+            .status = .deadlock,
+            .failed_step_index = steps.len,
+            .final_state = state,
+        };
     }
 
     return .{

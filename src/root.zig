@@ -16,6 +16,7 @@ pub const diff = @import("diff.zig");
 pub const sbpp = @import("sbpp.zig");
 pub const conformance = @import("conformance.zig");
 pub const contract = @import("contract.zig");
+pub const effects = @import("effects.zig");
 pub const auto_shrink = @import("auto_shrink.zig");
 pub const verify = @import("verify.zig");
 
@@ -171,6 +172,13 @@ pub const assertBoundedType = contract.assertBoundedType;
 pub const verifyContract = contract.verifyContract;
 pub const verifyAttestedContract = contract.verifyAttestedContract;
 
+pub const validateServiceBundle = effects.validateServiceBundle;
+pub const MemoryClock = effects.MemoryClock;
+pub const MemoryNet = effects.MemoryNet;
+pub const MemoryFs = effects.MemoryFs;
+pub const DeterministicRng = effects.DeterministicRng;
+pub const TestLayer = effects.TestLayer;
+
 pub const version = "0.1.1";
 pub const sbtr_magic: [4]u8 = "SBTR".*;
 pub const sbtr_format_version: u16 = 1;
@@ -235,6 +243,8 @@ test {
     _ = sbpp;
     _ = conformance;
     _ = contract;
+    _ = effects;
+    _ = @import("effects_tests.zig");
     _ = auto_shrink;
     _ = verify;
     _ = @import("verify_tests.zig");

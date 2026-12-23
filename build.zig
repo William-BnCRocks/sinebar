@@ -1190,6 +1190,7 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-sbpp", .source_path = "src/sbpp.zig", .description = "Run unit tests for src/sbpp.zig" },
     .{ .step_name = "test-conformance", .source_path = "src/conformance.zig", .description = "Run unit tests for src/conformance.zig" },
     .{ .step_name = "test-contract", .source_path = "src/contract.zig", .description = "Run unit tests for src/contract.zig" },
+    .{ .step_name = "test-effects", .source_path = "src/effects.zig", .description = "Run unit tests for src/effects.zig" },
     .{ .step_name = "test-auto-shrink", .source_path = "src/auto_shrink.zig", .description = "Run unit tests for src/auto_shrink.zig" },
     .{ .step_name = "test-verify", .source_path = "src/verify.zig", .description = "Run unit tests for src/verify.zig" },
 };
@@ -1541,6 +1542,56 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_filter_tool_tests = b.addRunArtifact(test_filter_tool_tests);
 
+    const example_effects_mod = b.createModule(.{
+        .root_source_file = b.path("examples/effects_service.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+    });
+    const example_effects_tests = b.addTest(.{
+        .name = "example-effects-service-test",
+        .root_module = example_effects_mod,
+    });
+    const run_example_effects_tests = b.addRunArtifact(example_effects_tests);
+    const example_effects_exe = b.addExecutable(.{
+        .name = "example-effects-service",
+        .root_module = example_effects_mod,
+    });
+    const run_example_effects = b.addRunArtifact(example_effects_exe);
+    const example_effects_step = b.step("example-effects", "Run examples/effects_service.zig on the deterministic test layer");
+    example_effects_step.dependOn(&run_example_effects.step);
+
+    const audit_effects_test_mod = b.createModule(.{
+        .root_source_file = b.path("tools/audit_effects_tool.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    audit_effects_test_mod.addAnonymousImport("effects_source", .{ .root_source_file = b.path("src/effects.zig") });
+    audit_effects_test_mod.addAnonymousImport("effects_tests_source", .{ .root_source_file = b.path("src/effects_tests.zig") });
+    audit_effects_test_mod.addAnonymousImport("effects_service_source", .{ .root_source_file = b.path("examples/effects_service.zig") });
+    const audit_effects_tests = b.addTest(.{
+        .name = "sinebar-audit-effects-tool-test",
+        .root_module = audit_effects_test_mod,
+    });
+    const run_audit_effects_tests = b.addRunArtifact(audit_effects_tests);
+
+    const audit_effects_exe = b.addExecutable(.{
+        .name = "sinebar-audit-effects-tool",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/audit_effects_tool.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+        .use_llvm = preferSelfHostedBackend(b.graph.host),
+        .use_lld = preferSelfHostedBackend(b.graph.host),
+    });
+    const run_audit_effects = b.addRunArtifact(audit_effects_exe);
+    run_audit_effects.addArgs(&.{ "--default=src", "--sealed=src/sim_io.zig", "--sealed=src/sbpp.zig", "--sealed=src/shadow_harness.zig" });
+    run_audit_effects.addPassthruArgs();
+    run_audit_effects.setCwd(b.path("."));
+    const audit_effects_step = b.step("audit-effects", "Report direct OS and std I/O outside cmd/, tools/, examples/, and tests; pass paths after --");
+    audit_effects_step.dependOn(&run_audit_effects.step);
+
     const harness_failure_exe = b.addExecutable(.{
         .name = "example-harness-failure-report",
         .root_module = b.createModule(.{
@@ -1599,11 +1650,15 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_c_abi_signature_tests.step);
     test_step.dependOn(&run_audit_tool_tests.step);
     test_step.dependOn(&run_test_filter_tool_tests.step);
+    test_step.dependOn(&run_audit_effects_tests.step);
+    test_step.dependOn(&run_example_effects_tests.step);
     if (isHostRunnableTarget(target)) {
         test_step.dependOn(&run_harness_failure.step);
+        test_step.dependOn(&run_example_effects.step);
         test_step.dependOn(&check_verify_dsl.step);
     } else {
         test_step.dependOn(&harness_failure_exe.step);
+        test_step.dependOn(&example_effects_exe.step);
         test_step.dependOn(&verify_dsl_exe.step);
     }
 
@@ -1661,6 +1716,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "shadow_sensitivity", .path = "src/shadow_sensitivity.zig", .needs_opts = true },
         .{ .name = "sbpp_wire", .path = "src/sbpp_wire.zig", .needs_opts = false },
         .{ .name = "crash_oracle", .path = "src/crash_oracle.zig", .needs_opts = false },
+        .{ .name = "effects", .path = "src/effects.zig", .needs_opts = false },
+        .{ .name = "effects_tests", .path = "src/effects_tests.zig", .needs_opts = false },
         .{ .name = "auto_shrink", .path = "src/auto_shrink.zig", .needs_opts = true },
         .{ .name = "verify", .path = "src/verify.zig", .needs_opts = true },
         .{ .name = "verify_tests", .path = "src/verify_tests.zig", .needs_opts = true },
