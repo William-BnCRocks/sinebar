@@ -1191,6 +1191,8 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-conformance", .source_path = "src/conformance.zig", .description = "Run unit tests for src/conformance.zig" },
     .{ .step_name = "test-contract", .source_path = "src/contract.zig", .description = "Run unit tests for src/contract.zig" },
     .{ .step_name = "test-effects", .source_path = "src/effects.zig", .description = "Run unit tests for src/effects.zig" },
+    .{ .step_name = "test-auto-shrink", .source_path = "src/auto_shrink.zig", .description = "Run unit tests for src/auto_shrink.zig" },
+    .{ .step_name = "test-verify", .source_path = "src/verify.zig", .description = "Run unit tests for src/verify.zig" },
 };
 
 fn makeLeaseReplayImports(
@@ -1618,6 +1620,21 @@ pub fn build(b: *std.Build) void {
     };
     for (failure_report_needles) |needle| run_harness_failure.expectStdErrMatch(needle);
 
+    const verify_dsl_exe = b.addExecutable(.{
+        .name = "example-verify-dsl",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/verify_dsl.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "sinebar", .module = sinebar_mod }},
+        }),
+    });
+    const example_verify_dsl_step = b.step("example-verify-dsl", "Run the verify DSL example");
+    example_verify_dsl_step.dependOn(&b.addRunArtifact(verify_dsl_exe).step);
+    const check_verify_dsl = b.addRunArtifact(verify_dsl_exe);
+    check_verify_dsl.expectStdOutMatch("never_overdrawn");
+    check_verify_dsl.expectStdOutMatch("sbtr_base64: U0JUUg");
+
     const test_step = b.step("test", "Run unit tests");
     if (test_filters.len > 0) {
         test_step.dependOn(&b.addFail("-Dtest-filter applies to test-fast and test-<module>, not to the full test step").step);
@@ -1638,9 +1655,11 @@ pub fn build(b: *std.Build) void {
     if (isHostRunnableTarget(target)) {
         test_step.dependOn(&run_harness_failure.step);
         test_step.dependOn(&run_example_effects.step);
+        test_step.dependOn(&check_verify_dsl.step);
     } else {
         test_step.dependOn(&harness_failure_exe.step);
         test_step.dependOn(&example_effects_exe.step);
+        test_step.dependOn(&verify_dsl_exe.step);
     }
 
     const fmt_paths = [_]std.Build.LazyPath{
@@ -1699,6 +1718,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "crash_oracle", .path = "src/crash_oracle.zig", .needs_opts = false },
         .{ .name = "effects", .path = "src/effects.zig", .needs_opts = false },
         .{ .name = "effects_tests", .path = "src/effects_tests.zig", .needs_opts = false },
+        .{ .name = "auto_shrink", .path = "src/auto_shrink.zig", .needs_opts = true },
+        .{ .name = "verify", .path = "src/verify.zig", .needs_opts = true },
+        .{ .name = "verify_tests", .path = "src/verify_tests.zig", .needs_opts = true },
         .{ .name = "sim_net", .path = "src/sim_net.zig", .needs_opts = false },
     };
     var pure_freestanding_imports: [pure_freestanding_paths.len]std.Build.Module.Import = undefined;
