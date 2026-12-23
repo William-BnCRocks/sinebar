@@ -370,12 +370,16 @@ fn validateShadowPropertyDecls(comptime Model: type, comptime StateT: type) void
     }
 }
 
-fn observerStops(observer: anytype) bool {
-    const Observer = switch (@typeInfo(@TypeOf(observer))) {
+fn observerDeclares(comptime ObserverArg: type, comptime decl_name: []const u8) bool {
+    const Observer = switch (@typeInfo(ObserverArg)) {
         .pointer => |info| info.child,
-        else => @TypeOf(observer),
+        else => ObserverArg,
     };
-    if (comptime @typeInfo(Observer) != .@"struct" or !@hasDecl(Observer, "shouldStop")) return false;
+    return @typeInfo(Observer) == .@"struct" and @hasDecl(Observer, decl_name);
+}
+
+fn observerStops(observer: anytype) bool {
+    if (comptime !observerDeclares(@TypeOf(observer), "shouldStop")) return false;
     return observer.shouldStop();
 }
 
@@ -1077,8 +1081,22 @@ fn callModelStep(
                 Model.step(state_ptr, &fault_reader_ptr.cursor, action);
             }
             return null;
+        } else if (MidParam == Action) {
+            const PlanT = fn_info.param_types[2] orelse env.StepFaultPlan;
+            const plan_arg = if (PlanT == env.StepFaultPlan)
+                fault_reader_ptr.initial_plan
+            else if (PlanT == *const env.StepFaultPlan)
+                &fault_reader_ptr.initial_plan
+            else
+                @compileError("shadow: Model.step(state, action, fault_plan) must take env.StepFaultPlan or *const env.StepFaultPlan");
+            if (is_err) {
+                Model.step(state_ptr, action, plan_arg) catch |err| return @errorName(err);
+            } else {
+                Model.step(state_ptr, action, plan_arg);
+            }
+            return null;
         }
-        @compileError("shadow: 3-arg Model.step middle parameter must be *const VirtualClock, *StepFaultReader, or *StepFaultCursor");
+        @compileError("shadow: 3-arg Model.step middle parameter must be Action, *const VirtualClock, *StepFaultReader, or *StepFaultCursor");
     } else if (fn_info.param_types.len == 4) {
         const ThirdParam = fn_info.param_types[2] orelse *env.StepFaultCursor;
         if (ThirdParam == *env.StepFaultReader) {
@@ -1281,9 +1299,11 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             oom_injections: *usize,
             expected_rejections: *usize,
             faults: *FaultCoverage,
+            model_oom: *bool,
             id_buf: []u8,
             detail_buf: []u8,
         ) ?RunSummary {
+            model_oom.* = false;
             if (step.fault_plan.oomIndex() != null) {
                 faults.oom_scheduled += 1;
             }
@@ -1361,6 +1381,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     };
                 }
 
+                model_oom.* = true;
                 callModelOnOom(Model, StateT, Action, model, step.action);
 
                 const projected = sut.projectToModel();
@@ -1574,6 +1595,45 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             return null;
         }
 
+        pub fn probeModelStep(
+            live: *const StateT,
+            live_clock: env.VirtualClock,
+            prefix: []const Step,
+            model_ooms: anytype,
+            candidate: Step,
+            config: ShadowConfig,
+        ) anyerror!?[]const u8 {
+            if (comptime !bfs.typeContainsMutablePointer(StateT, &.{})) {
+                var copy = live.*;
+                return stepModelAt(&copy, live_clock, candidate);
+            }
+            const model_alloc = resolveModelAllocator(config);
+            const used_alloc = if (config.near_limit != null)
+                comptime modelNearLimitTakesAllocator(Model)
+            else
+                comptime modelInitTakesAllocator(Model);
+            var replayed = try initModel(Model, StateT, model_alloc, config.near_limit);
+            defer deinitModel(Model, StateT, &replayed, model_alloc, used_alloc);
+            var clock = env.VirtualClock.init(config.initial_mono_ns, config.initial_wall_ns);
+            for (prefix, 0..) |step, idx| {
+                if (model_ooms.isSet(idx)) {
+                    callModelOnOom(Model, StateT, Action, &replayed, step.action);
+                } else {
+                    _ = stepModelAt(&replayed, clock, step);
+                }
+                clock.advance(step.fault_plan.mono_delta_ns, step.fault_plan.wall_delta_ns);
+            }
+            if (!hash.canonicalEql(replayed, live.*)) return error.ModelReplayDiverged;
+            return stepModelAt(&replayed, live_clock, candidate);
+        }
+
+        fn stepModelAt(state: *StateT, clock_before: env.VirtualClock, step: Step) ?[]const u8 {
+            var clock = clock_before;
+            clock.advance(step.fault_plan.mono_delta_ns, step.fault_plan.wall_delta_ns);
+            var model_faults = env.StepFaultReader.init(step.fault_plan);
+            return callModelStep(Model, StateT, Action, state, &clock, &model_faults, step.action);
+        }
+
         fn finalizeDeinit(
             env_inst: *env.Env,
             sut: *Sut,
@@ -1716,6 +1776,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             for (steps, 0..) |step, idx| {
                 if (observerStops(tracker)) break;
                 const oom_before = faults.oom_reached;
+                var model_oom = false;
                 if (executeStep(
                     &env_inst,
                     &model,
@@ -1725,6 +1786,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     &oom_injections,
                     &expected_rejections,
                     &faults,
+                    &model_oom,
                     id_buf,
                     detail_buf,
                 )) |fail_summary| {
@@ -1736,6 +1798,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                         probe.oom_reached = true;
                     }
                 }
+                if (comptime observerDeclares(@TypeOf(tracker), "recordStep")) tracker.recordStep(step, model_oom);
                 if (comptime @TypeOf(tracker) != @TypeOf(null)) tracker.observe(&model);
                 steps_executed += 1;
             }
@@ -2049,6 +2112,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             for (0..step_count) |idx| {
                 const step = nextStep(gen_ctx, &prng, &model, idx);
                 generated[idx] = step;
+                var model_oom = false;
                 if (executeStep(
                     &env_inst,
                     &model,
@@ -2058,6 +2122,7 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     &oom_injections,
                     &expected_rejections,
                     &faults,
+                    &model_oom,
                     id_buf,
                     detail_buf,
                 )) |untagged_summary| {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const bfs = @import("bfs.zig");
+const env = @import("env.zig");
 const shadow = @import("shadow.zig");
 const shrink = @import("shrink.zig");
 const trace = @import("trace.zig");
@@ -252,9 +253,6 @@ fn actionDomain(comptime Model: type, comptime Action: type) []const Action {
 pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action: type) type {
     const Runner = shadow.ShadowRunner(Model, Sut, Action);
     const max_actions: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
-    const can_probe_actions = @hasDecl(Model, "actions") and @hasDecl(Model, "State") and
-        @typeInfo(@TypeOf(Model.step)).@"fn".param_types.len == 2 and
-        !bfs.typeContainsMutablePointer(Runner.State, &.{});
     return struct {
         pub const Boundary = enum { open, terminal, deadlock };
 
@@ -265,32 +263,75 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
         };
 
         const BoundaryObserver = struct {
+            steps: []const Runner.Step,
+            config: shadow.ShadowConfig,
+            clock: env.VirtualClock,
+            executed: usize = 0,
+            model_ooms: std.StaticBitSet(MAX_TRACE_LEN) = .empty,
+            replayable: bool = true,
             boundary: Boundary = .open,
 
+            pub fn recordStep(self: *@This(), step: Runner.Step, model_oom: bool) void {
+                if (self.executed < MAX_TRACE_LEN) {
+                    self.model_ooms.setValue(self.executed, model_oom);
+                } else {
+                    self.replayable = false;
+                }
+                self.clock.advance(step.fault_plan.mono_delta_ns, step.fault_plan.wall_delta_ns);
+                self.executed += 1;
+            }
+
             pub fn observe(self: *@This(), state: *const Runner.State) void {
-                self.boundary = boundaryOf(state);
+                self.boundary = self.boundaryOf(state);
             }
 
             pub fn shouldStop(self: *const @This()) bool {
                 return self.boundary != .open;
             }
+
+            fn boundaryOf(self: *const @This(), state: *const Runner.State) Boundary {
+                if (comptime @hasDecl(Model, "isTerminal")) {
+                    if (bfs.isStateTerminal(Model, state)) return .terminal;
+                }
+                if (comptime @hasDecl(Model, "actions")) {
+                    var actions_buf: [max_actions]Action = undefined;
+                    const candidates = Model.actions(state, &actions_buf);
+                    bfs.validateActionsSlice(Action, candidates, &actions_buf);
+                    for (candidates) |action| {
+                        if (self.isActionEnabled(state, action)) return .open;
+                    }
+                    return .deadlock;
+                }
+                return .open;
+            }
+
+            fn isActionEnabled(self: *const @This(), state: *const Runner.State, action: Action) bool {
+                if (comptime @hasDecl(Model, "isEnabled")) return Model.isEnabled(state, action);
+                if (comptime bfs.typeContainsMutablePointer(Runner.State, &.{})) {
+                    if (!self.replayable) return true;
+                }
+                const candidate: Runner.Step = .{
+                    .action = action,
+                    .fault_plan = bfs.faultPlanForAction(Model, action),
+                };
+                const step_error = Runner.probeModelStep(
+                    state,
+                    self.clock,
+                    self.steps[0..self.executed],
+                    &self.model_ooms,
+                    candidate,
+                    self.config,
+                ) catch return true;
+                return !std.mem.eql(u8, step_error orelse return true, "PreconditionFailed");
+            }
         };
 
-        fn boundaryOf(state: *const Runner.State) Boundary {
-            if (comptime @hasDecl(Model, "isTerminal")) {
-                if (bfs.isStateTerminal(Model, state)) return .terminal;
-            }
-            if (comptime can_probe_actions) {
-                if (!bfs.hasEnabledAction(Model, Action, state)) return .deadlock;
-            } else if (comptime @hasDecl(Model, "actions")) {
-                var actions_buf: [max_actions]Action = undefined;
-                if (Model.actions(state, &actions_buf).len == 0) return .deadlock;
-            }
-            return .open;
-        }
-
         pub fn runWalk(steps: []const Runner.Step, shadow_config: shadow.ShadowConfig) Walk {
-            var observer: BoundaryObserver = .{};
+            var observer: BoundaryObserver = .{
+                .steps = steps,
+                .config = shadow_config,
+                .clock = .init(shadow_config.initial_mono_ns, shadow_config.initial_wall_ns),
+            };
             const summary = Runner.runTraceWithObserver(steps, shadow_config, &observer);
             const stuck: ?shrink.FailureSignature = if (observer.boundary == .deadlock) deadlock_signature else null;
             return .{

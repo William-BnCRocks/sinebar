@@ -1,6 +1,7 @@
 const std = @import("std");
 const auto_shrink = @import("auto_shrink.zig");
 const bfs = @import("bfs.zig");
+const env = @import("env.zig");
 const shadow = @import("shadow.zig");
 const shrink = @import("shrink.zig");
 const trace = @import("trace.zig");
@@ -502,6 +503,294 @@ test "walk boundary checks never step a model state that owns mutable memory" {
     try testing.expect(walk.signature == null);
     try testing.expect(walk.boundary == .open);
     try testing.expectEqual(@as(usize, 3), walk.steps_executed);
+}
+
+const FullDisk = struct {
+    pub const State = CounterState;
+    pub const Action = CounterAction;
+    pub const name: []const u8 = "full_disk";
+    pub const action_domain: []const Action = &.{.increment};
+    pub const max_actions: usize = 1;
+
+    pub fn init() State {
+        return .{};
+    }
+
+    pub fn actions(_: *const State, out: []Action) []const Action {
+        out[0] = .increment;
+        return out[0..1];
+    }
+
+    pub fn step(state: *State, _: Action) error{ PreconditionFailed, DiskFull }!void {
+        if (state.atOne()) return error.DiskFull;
+        state.increment();
+    }
+};
+
+test "seeded walks treat operational model errors as enabled actions" {
+    const options: verify.ShadowOptions = .{ .runs = 1, .steps_per_run = 4 };
+    var agreed = try verify.verifyWalks(FullDisk, testing.allocator, options);
+    defer agreed.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.bound_reached, agreed.outcome);
+    try testing.expect(agreed.counterexample == null);
+
+    const steps: [4]trace.TraceStep(CounterAction) = @splat(.init(.increment));
+    const walk = auto_shrink.ShadowShrinker(FullDisk, verify.ModelSut(FullDisk), CounterAction).runWalk(&steps, .{});
+    try testing.expect(walk.boundary == .open);
+    try testing.expectEqual(@as(usize, 4), walk.steps_executed);
+
+    const SilentSut = struct {
+        const Self = @This();
+
+        state: CounterState = .{},
+
+        pub fn init() Self {
+            return .{};
+        }
+
+        pub fn step(self: *Self, _: CounterAction) void {
+            if (!self.state.atOne()) self.state.increment();
+        }
+
+        pub fn projectToModel(self: *const Self) CounterState {
+            return self.state;
+        }
+    };
+    var silent = try verify.verifyShadow(FullDisk, SilentSut, testing.allocator, options);
+    defer silent.deinit(testing.allocator);
+    const found = silent.counterexample.?;
+    try testing.expect(found.signature.failure_kind == .missing_expected_error);
+    try testing.expectEqualStrings("DiskFull", found.signature.expected_error_code);
+    try testing.expectEqual(@as(usize, 2), found.steps.len);
+}
+
+fn PlannedCounter(comptime PlanArg: type, comptime candidate_plan: env.StepFaultPlan) type {
+    return struct {
+        pub const State = CounterState;
+        pub const Action = CounterAction;
+        pub const name: []const u8 = "planned_counter";
+        pub const action_domain: []const Action = &.{.increment};
+        pub const max_actions: usize = 1;
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .increment;
+            return out[0..1];
+        }
+
+        pub fn traceFaultPlan(_: Action) env.StepFaultPlan {
+            return candidate_plan;
+        }
+
+        pub fn step(state: *State, _: Action, fault_plan: PlanArg) verify.PreconditionError!void {
+            if (state.atOne() and fault_plan.mono_delta_ns == 0) return error.PreconditionFailed;
+            if (!state.atOne()) state.increment();
+        }
+    };
+}
+
+const PlannedSut = struct {
+    const Self = @This();
+
+    state: CounterState = .{},
+
+    pub fn init() Self {
+        return .{};
+    }
+
+    pub fn step(self: *Self, _: CounterAction) verify.PreconditionError!void {
+        if (self.state.atOne()) return error.PreconditionFailed;
+        self.state.increment();
+    }
+
+    pub fn projectToModel(self: *const Self) CounterState {
+        return self.state;
+    }
+};
+
+test "seeded walks report deadlock when a fault plan step rejects every action" {
+    const options: verify.ShadowOptions = .{ .runs = 1, .steps_per_run = 4 };
+    inline for (.{ env.StepFaultPlan, *const env.StepFaultPlan }) |PlanArg| {
+        const Stuck = PlannedCounter(PlanArg, .none);
+        var stuck = try verify.verifyShadow(Stuck, PlannedSut, testing.allocator, options);
+        defer stuck.deinit(testing.allocator);
+        try testing.expectEqualStrings(auto_shrink.deadlock_code, stuck.failingInvariant().?);
+        const found = stuck.counterexample.?;
+        try testing.expectEqual(@as(usize, 1), found.steps.len);
+        try testing.expectEqual(bfs.BfsStatus.deadlock, bfs.replayTraceFor(Stuck, found.steps, .{}).status);
+
+        var open = try verify.verifyShadow(PlannedCounter(PlanArg, .withClock(1, 0)), PlannedSut, testing.allocator, options);
+        defer open.deinit(testing.allocator);
+        try testing.expectEqual(verify.Outcome.bound_reached, open.outcome);
+    }
+}
+
+test "walk boundary checks give clock driven steps the current clock" {
+    const Model = struct {
+        pub const State = CounterState;
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn actions(_: *const State, out: []CounterAction) []const CounterAction {
+            out[0] = .increment;
+            return out[0..1];
+        }
+
+        pub fn step(state: *State, clock: *const env.VirtualClock, _: CounterAction) verify.PreconditionError!void {
+            if (clock.mono_ns >= 10) return error.PreconditionFailed;
+            state.increment();
+        }
+    };
+    const Sut = struct {
+        const Self = @This();
+
+        state: CounterState = .{},
+
+        pub fn init() Self {
+            return .{};
+        }
+
+        pub fn step(self: *Self, e: *env.Env, action: CounterAction) verify.PreconditionError!void {
+            return Model.step(&self.state, &e.clock, action);
+        }
+
+        pub fn projectToModel(self: *const Self) CounterState {
+            return self.state;
+        }
+    };
+    const steps: [4]trace.TraceStep(CounterAction) = @splat(.{ .action = .increment, .fault_plan = .withClock(3, 0) });
+    const walk = auto_shrink.ShadowShrinker(Model, Sut, CounterAction).runWalk(&steps, .{ .initial_mono_ns = 4 });
+    try testing.expect(walk.boundary == .deadlock);
+    try testing.expectEqual(@as(usize, 2), walk.steps_executed);
+}
+
+const HeapAction = enum { refuse, increment };
+
+fn HeapModel(comptime limit: u8, comptime declares_enabled: bool) type {
+    const Cells = struct { value: u8 = 0, refused: u8 = 0, ooms: u8 = 0 };
+    const Base = struct {
+        pub const State = struct {
+            cells: *Cells,
+
+            pub fn canonicalView(self: *const @This()) Cells {
+                return self.cells.*;
+            }
+        };
+        pub const Action = HeapAction;
+        pub const name: []const u8 = "heap_model";
+        pub const action_domain: []const Action = &.{ .refuse, .increment };
+        pub const max_actions: usize = 2;
+
+        pub fn init(allocator: std.mem.Allocator) !State {
+            const cells = try allocator.create(Cells);
+            cells.* = .{};
+            return .{ .cells = cells };
+        }
+
+        pub fn deinit(state: *State, allocator: std.mem.Allocator) void {
+            allocator.destroy(state.cells);
+        }
+
+        pub fn actions(_: *const State, out: []Action) []const Action {
+            out[0] = .refuse;
+            out[1] = .increment;
+            return out[0..2];
+        }
+
+        pub fn step(state: *State, action: Action) verify.PreconditionError!void {
+            if (action == .refuse or (!declares_enabled and state.cells.value >= limit)) {
+                state.cells.refused += 1;
+                return error.PreconditionFailed;
+            }
+            state.cells.value += 1;
+        }
+
+        pub fn onOom(state: *State) void {
+            state.cells.ooms += 1;
+        }
+    };
+    if (!declares_enabled) return Base;
+    return struct {
+        pub const State = Base.State;
+        pub const Action = Base.Action;
+        pub const name = Base.name;
+        pub const action_domain = Base.action_domain;
+        pub const max_actions = Base.max_actions;
+        pub const init = Base.init;
+        pub const deinit = Base.deinit;
+        pub const actions = Base.actions;
+        pub const step = Base.step;
+        pub const onOom = Base.onOom;
+
+        pub fn isEnabled(state: *const State, action: Action) bool {
+            return action == .increment and state.cells.value < limit;
+        }
+    };
+}
+
+fn HeapModelSut(comptime Model: type) type {
+    return struct {
+        const Self = @This();
+
+        allocator: std.mem.Allocator,
+        state: Model.State,
+
+        pub fn init(allocator: std.mem.Allocator) !Self {
+            return .{ .allocator = allocator, .state = try Model.init(allocator) };
+        }
+
+        pub fn deinit(self: *Self) void {
+            Model.deinit(&self.state, self.allocator);
+        }
+
+        pub fn step(self: *Self, action: HeapAction) error{ PreconditionFailed, OutOfMemory }!void {
+            const scratch = self.allocator.create(u8) catch |err| {
+                Model.onOom(&self.state);
+                return err;
+            };
+            defer self.allocator.destroy(scratch);
+            return Model.step(&self.state, action);
+        }
+
+        pub fn projectToModel(self: *const Self) Model.State {
+            return self.state;
+        }
+    };
+}
+
+test "seeded walks report deadlock for mutable pointer states without touching them" {
+    inline for (.{ false, true }) |declares_enabled| {
+        const Model = HeapModel(2, declares_enabled);
+        const Sut = HeapModelSut(Model);
+        const Shrinker = auto_shrink.ShadowShrinker(Model, Sut, HeapAction);
+        const Step = trace.TraceStep(HeapAction);
+
+        var stuck = try verify.verifyShadow(Model, Sut, testing.allocator, .{ .runs = 1, .steps_per_run = 32 });
+        defer stuck.deinit(testing.allocator);
+        try testing.expectEqualStrings(auto_shrink.deadlock_code, stuck.failingInvariant().?);
+        try testing.expectEqual(@as(usize, 2), stuck.counterexample.?.steps.len);
+
+        const steps = [_]Step{
+            .init(.refuse),
+            .{ .action = .increment, .fault_plan = .withOom(0) },
+            .init(.increment),
+            .init(.refuse),
+            .init(.increment),
+            .init(.increment),
+        };
+        const early = Shrinker.runWalk(steps[0..4], .{});
+        try testing.expect(early.signature == null);
+        try testing.expect(early.boundary == .open);
+        const walk = Shrinker.runWalk(&steps, .{});
+        try testing.expectEqualStrings(auto_shrink.deadlock_code, walk.signature.?.error_code);
+        try testing.expect(walk.boundary == .deadlock);
+        try testing.expectEqual(@as(usize, 5), walk.steps_executed);
+    }
 }
 
 test "shadow shrinking preserves the original projection mismatch detail" {

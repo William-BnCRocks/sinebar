@@ -559,7 +559,7 @@ fn evalWitnessBucket(comptime Model: type, state_ptr: *const Model.State) ?u32 {
     };
 }
 
-fn validateActionsSlice(comptime Action: type, actions: []const Action, buf: []const Action) void {
+pub fn validateActionsSlice(comptime Action: type, actions: []const Action, buf: []const Action) void {
     if (@sizeOf(Action) == 0 or actions.len == 0 or buf.len == 0) return;
     const buf_start = @intFromPtr(buf.ptr);
     const buf_end = buf_start + buf.len * @sizeOf(Action);
@@ -593,7 +593,7 @@ fn evalProgressMetric(comptime Model: type, state_ptr: *const Model.State) u64 {
     return 0;
 }
 
-fn faultPlanForAction(comptime Model: type, action: anytype) env.StepFaultPlan {
+pub fn faultPlanForAction(comptime Model: type, action: anytype) env.StepFaultPlan {
     if (@hasDecl(Model, "traceFaultPlan")) {
         return Model.traceFaultPlan(action);
     }

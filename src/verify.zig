@@ -214,7 +214,7 @@ pub fn ModelSut(comptime Model: type) type {
             return .{ .state = Model.init() };
         }
 
-        pub fn step(self: *Self, action: Model.Action) PreconditionError!void {
+        pub fn step(self: *Self, action: Model.Action) @typeInfo(@TypeOf(Model.step)).@"fn".return_type.? {
             return Model.step(&self.state, action);
         }
 
