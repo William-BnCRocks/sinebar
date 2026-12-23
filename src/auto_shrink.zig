@@ -1,5 +1,6 @@
 const std = @import("std");
 const bfs = @import("bfs.zig");
+const env = @import("env.zig");
 const shadow = @import("shadow.zig");
 const shrink = @import("shrink.zig");
 const trace = @import("trace.zig");
@@ -11,6 +12,12 @@ pub const MAX_TRACE_LEN: usize = 4096;
 pub const deadlock_code = "deadlock";
 pub const livelock_code = "livelock";
 
+const deadlock_signature: shrink.FailureSignature = .{
+    .failure_kind = .custom,
+    .origin = .model,
+    .error_code = deadlock_code,
+};
+
 pub const Config = struct {
     max_steps: usize = 4096,
     shrink_payloads: bool = true,
@@ -18,7 +25,7 @@ pub const Config = struct {
     shrink_enum_tags: bool = false,
 };
 
-pub const Error = shrink.ShrinkError || error{
+pub const Error = shrink.ShrinkError || shadow.ModelReplayError || error{
     TraceTooLong,
     ShrinkBudgetTooLarge,
     OracleFailed,
@@ -109,33 +116,48 @@ fn runShrinker(
     };
 }
 
-fn oracleMatches(
+fn matchingSignature(
     context: anytype,
     comptime oracle: anytype,
     steps: anytype,
     target: shrink.FailureSignature,
-) error{OracleFailed}!bool {
+) error{ OutOfMemory, OracleFailed }!?shrink.FailureSignature {
     const outcome = oracle(context, steps);
     const signature: ?shrink.FailureSignature = if (@typeInfo(@TypeOf(outcome)) == .error_union)
-        outcome catch return error.OracleFailed
+        outcome catch |err| switch (@as(anyerror, err)) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.OracleFailed,
+        }
     else
         outcome;
-    const found = signature orelse return false;
-    return found.eqlIgnoringTrigger(target);
+    const found = signature orelse return null;
+    return if (found.eqlIgnoringTrigger(target)) found else null;
+}
+
+fn adoptTrigger(
+    allocator: std.mem.Allocator,
+    signature: *shrink.FailureSignature,
+    trigger_id: []const u8,
+) error{OutOfMemory}!void {
+    if (std.mem.eql(u8, trigger_id, signature.trigger_id)) return;
+    const copy: []const u8 = if (trigger_id.len > 0) try allocator.dupe(u8, trigger_id) else "";
+    if (signature.trigger_id.len > 0) allocator.free(signature.trigger_id);
+    signature.trigger_id = copy;
 }
 
 const PassOutcome = enum { unchanged, changed, exhausted };
 
 fn substituteFromDomain(
     comptime Action: type,
+    allocator: std.mem.Allocator,
     steps: []trace.TraceStep(Action),
     domain: []const Action,
-    target: shrink.FailureSignature,
+    signature: *shrink.FailureSignature,
     config: Config,
     used: *usize,
     context: anytype,
     comptime oracle: anytype,
-) error{OracleFailed}!PassOutcome {
+) error{ OutOfMemory, OracleFailed }!PassOutcome {
     var outcome: PassOutcome = .unchanged;
     for (steps) |*step| {
         const original = step.action;
@@ -145,7 +167,8 @@ fn substituteFromDomain(
             if (used.* >= config.max_steps) return .exhausted;
             used.* += 1;
             step.action = candidate;
-            if (try oracleMatches(context, oracle, @as([]const trace.TraceStep(Action), steps), target)) {
+            if (try matchingSignature(context, oracle, @as([]const trace.TraceStep(Action), steps), signature.*)) |found| {
+                try adoptTrigger(allocator, signature, found.trigger_id);
                 outcome = .changed;
                 break;
             }
@@ -184,7 +207,7 @@ pub fn shrinkWithOracle(
     if (use_domain and is_minimal) {
         is_minimal = false;
         for (0..MAX_SHRINK_ROUNDS) |_| {
-            switch (try substituteFromDomain(Action, best.steps, domain, best.signature, config, &used, context, oracle)) {
+            switch (try substituteFromDomain(Action, allocator, best.steps, domain, &best.signature, config, &used, context, oracle)) {
                 .unchanged => {
                     is_minimal = true;
                     break;
@@ -223,7 +246,130 @@ fn actionDomain(comptime Model: type, comptime Action: type) []const Action {
 
 pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action: type) type {
     const Runner = shadow.ShadowRunner(Model, Sut, Action);
+    const max_actions: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
     return struct {
+        pub const Boundary = enum { open, terminal, deadlock };
+
+        pub const Walk = struct {
+            signature: ?shrink.FailureSignature,
+            steps_executed: usize,
+            boundary: Boundary,
+        };
+
+        const ProbeError = shadow.ModelReplayError || error{TraceTooLong};
+
+        const step_can_reject_plan = blk: {
+            const step_info = @typeInfo(@TypeOf(Model.step)).@"fn";
+            break :blk step_info.param_types.len > 2 and @typeInfo(step_info.return_type.?) == .error_union;
+        };
+
+        const BoundaryObserver = struct {
+            steps: []const Runner.Step,
+            config: shadow.ShadowConfig,
+            clock: env.VirtualClock,
+            executed: usize = 0,
+            model_ooms: std.StaticBitSet(MAX_TRACE_LEN) = .empty,
+            replayable: bool = true,
+            boundary: Boundary = .open,
+            probe_error: ?ProbeError = null,
+
+            pub fn recordStep(self: *@This(), step: Runner.Step, model_oom: bool) void {
+                if (self.executed < MAX_TRACE_LEN) {
+                    self.model_ooms.setValue(self.executed, model_oom);
+                } else {
+                    self.replayable = false;
+                }
+                self.clock.advance(step.fault_plan.mono_delta_ns, step.fault_plan.wall_delta_ns);
+                self.executed += 1;
+            }
+
+            pub fn observe(self: *@This(), state: *const Runner.State) void {
+                self.boundary = self.boundaryOf(state) catch |err| {
+                    self.probe_error = err;
+                    return;
+                };
+            }
+
+            pub fn shouldStop(self: *const @This()) bool {
+                return self.boundary != .open or self.probe_error != null;
+            }
+
+            fn boundaryOf(self: *const @This(), state: *const Runner.State) ProbeError!Boundary {
+                if (comptime @hasDecl(Model, "isTerminal")) {
+                    if (bfs.isStateTerminal(Model, state)) return .terminal;
+                }
+                if (comptime @hasDecl(Model, "actions")) {
+                    var actions_buf: [max_actions]Action = undefined;
+                    const candidates = Model.actions(state, &actions_buf);
+                    bfs.validateActionsSlice(Action, candidates, &actions_buf);
+                    for (candidates) |action| {
+                        if (try self.isActionEnabled(state, action)) return .open;
+                    }
+                    if (try self.isNextStepEnabled(state, candidates)) return .open;
+                    return .deadlock;
+                }
+                return .open;
+            }
+
+            fn isActionEnabled(self: *const @This(), state: *const Runner.State, action: Action) ProbeError!bool {
+                if (comptime @hasDecl(Model, "isEnabled")) return Model.isEnabled(state, action);
+                return self.isStepEnabled(state, .{
+                    .action = action,
+                    .fault_plan = bfs.faultPlanForAction(Model, action),
+                });
+            }
+
+            fn isNextStepEnabled(
+                self: *const @This(),
+                state: *const Runner.State,
+                candidates: []const Action,
+            ) ProbeError!bool {
+                if (comptime !step_can_reject_plan or @hasDecl(Model, "isEnabled")) return false;
+                if (self.executed >= self.steps.len) return false;
+                const next = self.steps[self.executed];
+                if (std.meta.eql(next.fault_plan, bfs.faultPlanForAction(Model, next.action))) return false;
+                if (!containsAction(Action, candidates, next.action)) return false;
+                return self.isStepEnabled(state, next);
+            }
+
+            fn isStepEnabled(self: *const @This(), state: *const Runner.State, candidate: Runner.Step) ProbeError!bool {
+                if (comptime bfs.typeContainsMutablePointer(Runner.State, &.{})) {
+                    if (!self.replayable) return error.TraceTooLong;
+                }
+                const step_error = try Runner.probeModelStep(
+                    state,
+                    self.clock,
+                    self.steps[0..self.executed],
+                    &self.model_ooms,
+                    candidate,
+                    self.config,
+                );
+                return !std.mem.eql(u8, step_error orelse return true, "PreconditionFailed");
+            }
+        };
+
+        pub fn runWalk(steps: []const Runner.Step, shadow_config: shadow.ShadowConfig) Error!Walk {
+            var observer: BoundaryObserver = .{
+                .steps = steps,
+                .config = shadow_config,
+                .clock = .init(shadow_config.initial_mono_ns, shadow_config.initial_wall_ns),
+            };
+            const summary = Runner.runTraceWithObserver(steps, shadow_config, &observer);
+            if (observer.probe_error) |err| return err;
+            const stuck: ?shrink.FailureSignature = if (observer.boundary == .deadlock) deadlock_signature else null;
+            return .{
+                .signature = summary.signature() orelse stuck,
+                .steps_executed = summary.steps_executed,
+                .boundary = observer.boundary,
+            };
+        }
+
+        pub fn shrinkOracle(shadow_config: shadow.ShadowConfig, steps: []const Runner.Step) Error!?shrink.FailureSignature {
+            const walk = try runWalk(steps, Runner.shrinkOracleConfig(shadow_config));
+            if (walk.boundary != .open and walk.steps_executed < steps.len) return null;
+            return walk.signature;
+        }
+
         pub fn shrinkFailure(
             allocator: std.mem.Allocator,
             steps: []const Runner.Step,
@@ -231,6 +377,8 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             shadow_config: shadow.ShadowConfig,
             config: Config,
         ) Error!Counterexample(Action) {
+            var oracle_config = shadow_config;
+            if (oracle_config.replay_allocator == null) oracle_config.replay_allocator = allocator;
             return shrinkWithOracle(
                 Action,
                 allocator,
@@ -238,8 +386,8 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
                 expected_signature,
                 comptime actionDomain(Model, Action),
                 config,
-                shadow_config,
-                Runner.shrinkOracle,
+                oracle_config,
+                shrinkOracle,
             );
         }
     };
@@ -257,7 +405,7 @@ pub fn BfsShrinker(comptime Model: type, comptime Action: type) type {
                     .origin = .model,
                     .failed_invariant_id = failed_invariant orelse "",
                 },
-                .deadlock => .{ .failure_kind = .custom, .origin = .model, .error_code = deadlock_code },
+                .deadlock => deadlock_signature,
                 .livelock => .{ .failure_kind = .custom, .origin = .model, .error_code = livelock_code },
                 else => null,
             };
