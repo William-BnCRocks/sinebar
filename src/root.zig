@@ -16,6 +16,8 @@ pub const diff = @import("diff.zig");
 pub const sbpp = @import("sbpp.zig");
 pub const conformance = @import("conformance.zig");
 pub const contract = @import("contract.zig");
+pub const auto_shrink = @import("auto_shrink.zig");
+pub const verify = @import("verify.zig");
 
 pub const Env = env.Env;
 pub const VirtualClock = env.VirtualClock;
@@ -233,4 +235,7 @@ test {
     _ = sbpp;
     _ = conformance;
     _ = contract;
+    _ = auto_shrink;
+    _ = verify;
+    _ = @import("verify_tests.zig");
 }

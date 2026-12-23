@@ -1,0 +1,452 @@
+const std = @import("std");
+const auto_shrink = @import("auto_shrink.zig");
+const bfs = @import("bfs.zig");
+const shrink = @import("shrink.zig");
+const trace = @import("trace.zig");
+const verify = @import("verify.zig");
+
+const testing = std.testing;
+
+const ReactorState = struct {
+    armed: bool = false,
+    charge: u8 = 0,
+    released: u8 = 0,
+    pings: u8 = 0,
+
+    fn arm(self: *ReactorState) void {
+        self.armed = true;
+    }
+
+    fn disarm(self: *ReactorState) void {
+        self.armed = false;
+        self.charge = 0;
+    }
+
+    fn isArmed(self: *const ReactorState) bool {
+        return self.armed;
+    }
+
+    fn canLoad(self: *const ReactorState, amount: u8) bool {
+        return self.armed and self.charge + amount <= 16;
+    }
+
+    fn load(self: *ReactorState, amount: u8) void {
+        self.charge += amount;
+    }
+
+    fn release(self: *ReactorState) void {
+        self.released = self.charge;
+        self.charge = 0;
+    }
+
+    fn ping(self: *ReactorState) void {
+        self.pings = (self.pings + 1) % 4;
+    }
+
+    fn releaseIsSafe(self: *const ReactorState) bool {
+        return self.released < 5;
+    }
+
+    fn chargeIsBounded(self: *const ReactorState) bool {
+        return self.charge <= 16;
+    }
+};
+
+const ReactorAction = union(enum) {
+    ping,
+    arm,
+    disarm,
+    load: u8,
+    release,
+};
+
+const Reactor = verify.model(.{
+    .name = "reactor",
+    .State = ReactorState,
+    .Action = ReactorAction,
+    .init = ReactorState{},
+    .actions = [_]ReactorAction{ .ping, .arm, .disarm, .{ .load = 1 }, .{ .load = 3 }, .{ .load = 4 }, .{ .load = 8 }, .release },
+    .transitions = .{
+        .ping = ReactorState.ping,
+        .arm = ReactorState.arm,
+        .disarm = ReactorState.disarm,
+        .load = .{ .requires = ReactorState.canLoad, .apply = ReactorState.load },
+        .release = .{ .requires = ReactorState.isArmed, .apply = ReactorState.release },
+    },
+    .invariants = .{
+        .charge_is_bounded = ReactorState.chargeIsBounded,
+        .release_is_safe = ReactorState.releaseIsSafe,
+    },
+});
+
+const ReactorStep = trace.TraceStep(ReactorAction);
+const ReactorShrinker = auto_shrink.BfsShrinker(Reactor, ReactorAction);
+
+const CounterState = struct {
+    value: u8 = 0,
+
+    fn increment(self: *CounterState) void {
+        self.value += 1;
+    }
+
+    fn belowLimit(self: *const CounterState) bool {
+        return self.value < 10;
+    }
+
+    fn atLimit(self: *const CounterState) bool {
+        return self.value == 10;
+    }
+
+    fn withinLimit(self: *const CounterState) bool {
+        return self.value <= 10;
+    }
+};
+
+const CounterAction = enum { increment };
+
+const Counter = verify.model(.{
+    .State = CounterState,
+    .Action = CounterAction,
+    .init = CounterState{},
+    .transitions = .{ .increment = .{ .requires = CounterState.belowLimit, .apply = CounterState.increment } },
+    .invariants = .{ .within_limit = CounterState.withinLimit },
+    .terminal = CounterState.atLimit,
+});
+
+const DeadlockCounter = verify.model(.{
+    .State = CounterState,
+    .Action = CounterAction,
+    .init = CounterState{},
+    .transitions = .{ .increment = .{ .requires = CounterState.belowLimit, .apply = CounterState.increment } },
+    .invariants = .{ .within_limit = CounterState.withinLimit },
+});
+
+const QuiescentCounter = verify.model(.{
+    .State = CounterState,
+    .Action = CounterAction,
+    .init = CounterState{},
+    .transitions = .{ .increment = .{ .requires = CounterState.belowLimit, .apply = CounterState.increment } },
+    .invariants = .{ .within_limit = CounterState.withinLimit },
+    .allow_deadlock = true,
+});
+
+const BrokenStart = verify.model(.{
+    .State = CounterState,
+    .Action = CounterAction,
+    .init = CounterState{ .value = 11 },
+    .transitions = .{ .increment = CounterState.increment },
+    .invariants = .{ .within_limit = CounterState.withinLimit },
+});
+
+fn expectStepsEqual(expected: []const ReactorStep, actual: []const ReactorStep) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| {
+        try testing.expect(std.meta.eql(want.action, got.action));
+        try testing.expectEqualSlices(u8, &want.fault_plan.toBytes(), &got.fault_plan.toBytes());
+    }
+}
+
+fn expectReleaseFailure(steps: []const ReactorStep, reproduces: bool) !void {
+    const signature = ReactorShrinker.shrinkOracle(.{}, steps);
+    const matched = if (signature) |found|
+        std.mem.eql(u8, "release_is_safe", found.failed_invariant_id)
+    else
+        false;
+    try testing.expectEqual(reproduces, matched);
+}
+
+fn expectReactorMinimal(steps: []const ReactorStep) !void {
+    try testing.expect(steps.len > 0 and steps.len <= 16);
+    try expectReleaseFailure(steps, true);
+
+    var scratch: [16]ReactorStep = undefined;
+    for (0..steps.len) |skip| {
+        @memcpy(scratch[0..skip], steps[0..skip]);
+        @memcpy(scratch[skip .. steps.len - 1], steps[skip + 1 ..]);
+        try expectReleaseFailure(scratch[0 .. steps.len - 1], false);
+    }
+    for (steps, 0..) |step, idx| {
+        for (Reactor.action_domain) |candidate| {
+            if (std.meta.eql(candidate, step.action)) break;
+            if (std.meta.activeTag(candidate) != std.meta.activeTag(step.action)) continue;
+            @memcpy(scratch[0..steps.len], steps);
+            scratch[idx].action = candidate;
+            try expectReleaseFailure(scratch[0..steps.len], false);
+        }
+    }
+}
+
+fn buildNoisyTrace(out: []ReactorStep) void {
+    std.debug.assert(out.len >= 40);
+    for (out) |*step| step.* = .init(.ping);
+    out[3] = .init(.arm);
+    out[7] = .init(.{ .load = 8 });
+    out[9] = .init(.release);
+    out[11] = .init(.disarm);
+    out[20] = .init(.arm);
+    out[25] = .init(.{ .load = 3 });
+    out[30] = .init(.{ .load = 8 });
+    out[38] = .init(.release);
+}
+
+test "noisy failing sequence shrinks to the same minimal counterexample on every run" {
+    var steps: [200]ReactorStep = undefined;
+    buildNoisyTrace(&steps);
+
+    var first = try ReactorShrinker.shrinkFailure(testing.allocator, &steps, null, .{}, .{});
+    defer first.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 200), first.original_len);
+    try testing.expectEqualStrings("release_is_safe", first.failingInvariant());
+    try testing.expect(first.is_minimal);
+    try testing.expectEqual(@as(usize, 3), first.steps.len);
+    try expectReactorMinimal(first.steps);
+
+    for (0..8) |_| {
+        var again = try ReactorShrinker.shrinkFailure(testing.allocator, &steps, null, .{}, .{});
+        defer again.deinit(testing.allocator);
+        try expectStepsEqual(first.steps, again.steps);
+        try testing.expectEqual(first.shrink_steps, again.shrink_steps);
+    }
+}
+
+test "seeded walks find the injected fault and reproduce the same minimal trace" {
+    const options: verify.ShadowOptions = .{ .seed = 0x5eed, .runs = 32, .steps_per_run = 96 };
+    var first = try verify.verifyWalks(Reactor, testing.allocator, options);
+    defer first.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.failed, first.outcome);
+    try testing.expectError(error.CounterexampleFound, first.expectNoFailure());
+    try testing.expectEqualStrings("release_is_safe", first.failingInvariant().?);
+    const found = first.counterexample.?;
+    try testing.expect(found.is_minimal);
+    try testing.expect(found.original_len > found.steps.len);
+    try testing.expect(found.shrink_steps > 0);
+    try expectReactorMinimal(found.steps);
+
+    for (0..4) |_| {
+        var again = try verify.verifyWalks(Reactor, testing.allocator, options);
+        defer again.deinit(testing.allocator);
+        try testing.expectEqual(first.failing_seed, again.failing_seed);
+        try testing.expectEqual(first.runs, again.runs);
+        try testing.expectEqual(found.original_len, again.counterexample.?.original_len);
+        try testing.expectEqual(found.shrink_steps, again.counterexample.?.shrink_steps);
+        try expectStepsEqual(found.steps, again.counterexample.?.steps);
+    }
+}
+
+test "bfs verify reports the failing invariant with a replayable minimal trace" {
+    var report = try verify.verify(Reactor, testing.allocator, .{});
+    defer report.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.failed, report.outcome);
+    try testing.expectEqualStrings("release_is_safe", report.failingInvariant().?);
+    const found = report.counterexample.?;
+    try testing.expectEqual(@as(usize, 3), found.original_len);
+    try testing.expectEqual(@as(usize, 3), found.steps.len);
+    try testing.expect(found.shrink_steps > 0);
+    try expectReactorMinimal(found.steps);
+}
+
+test "bfs verify distinguishes full exploration from state and depth bounds" {
+    var full = try verify.verify(Counter, testing.allocator, .{});
+    defer full.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.verified, full.outcome);
+    try testing.expectEqual(@as(usize, 11), full.explored_states);
+    try testing.expectEqual(@as(u32, 10), full.max_depth_reached);
+
+    var by_states = try verify.verify(Counter, testing.allocator, .{ .max_states = 4 });
+    defer by_states.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.bound_reached, by_states.outcome);
+    try testing.expectEqual(@as(usize, 4), by_states.explored_states);
+
+    var by_depth = try verify.verify(Counter, testing.allocator, .{ .max_depth = 3 });
+    defer by_depth.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.bound_reached, by_depth.outcome);
+    try testing.expectEqual(@as(u32, 3), by_depth.max_depth_reached);
+
+    var shallow = try verify.verify(Reactor, testing.allocator, .{ .max_depth = 1 });
+    defer shallow.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.bound_reached, shallow.outcome);
+    try testing.expect(shallow.counterexample == null);
+}
+
+test "out of range verify and shrink bounds are rejected" {
+    const alloc = testing.allocator;
+    try testing.expectError(error.InvalidStateBound, verify.verify(Counter, alloc, .{ .max_states = 0 }));
+    try testing.expectError(error.InvalidStateBound, verify.verify(Counter, alloc, .{ .max_states = verify.MAX_STATES + 1 }));
+    try testing.expectError(error.InvalidDepthBound, verify.verify(Counter, alloc, .{ .max_depth = verify.MAX_DEPTH + 1 }));
+    try testing.expectError(error.InvalidRunBound, verify.verifyWalks(Counter, alloc, .{ .runs = 0 }));
+    try testing.expectError(error.InvalidRunLength, verify.verifyWalks(Counter, alloc, .{
+        .steps_per_run = auto_shrink.MAX_TRACE_LEN + 1,
+    }));
+
+    const long = try alloc.alloc(ReactorStep, auto_shrink.MAX_TRACE_LEN + 1);
+    defer alloc.free(long);
+    @memset(long, .init(.ping));
+    try testing.expectError(error.TraceTooLong, ReactorShrinker.shrinkFailure(alloc, long, null, .{}, .{}));
+    try testing.expectError(error.FailureNotReproduced, ReactorShrinker.shrinkFailure(alloc, long[0..4], null, .{}, .{}));
+    try testing.expectError(error.ShrinkBudgetTooLarge, ReactorShrinker.shrinkFailure(alloc, long[0..4], null, .{}, .{
+        .max_steps = auto_shrink.MAX_SHRINK_STEPS + 1,
+    }));
+    try testing.expectError(error.ZeroEvalBudget, ReactorShrinker.shrinkFailure(alloc, long[0..4], null, .{}, .{
+        .max_steps = 0,
+    }));
+}
+
+test "every shrink budget is respected and still yields a failing trace" {
+    var steps: [40]ReactorStep = undefined;
+    buildNoisyTrace(&steps);
+    var full = try ReactorShrinker.shrinkFailure(testing.allocator, &steps, null, .{}, .{});
+    defer full.deinit(testing.allocator);
+
+    for (1..full.shrink_steps + 2) |budget| {
+        var partial = try ReactorShrinker.shrinkFailure(testing.allocator, &steps, null, .{}, .{ .max_steps = budget });
+        defer partial.deinit(testing.allocator);
+        try testing.expect(partial.shrink_steps <= budget);
+        try expectReleaseFailure(partial.steps, true);
+        if (partial.is_minimal) try expectReactorMinimal(partial.steps);
+        if (budget > full.shrink_steps) try testing.expect(partial.is_minimal);
+    }
+}
+
+test "deadlock is a failure unless the model allows it" {
+    var stuck = try verify.verify(DeadlockCounter, testing.allocator, .{});
+    defer stuck.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.failed, stuck.outcome);
+    try testing.expectEqualStrings(auto_shrink.deadlock_code, stuck.failingInvariant().?);
+    try testing.expectEqual(@as(usize, 10), stuck.counterexample.?.steps.len);
+
+    var quiescent = try verify.verify(QuiescentCounter, testing.allocator, .{});
+    defer quiescent.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.verified, quiescent.outcome);
+}
+
+test "initial state violation yields an empty minimal trace" {
+    var report = try verify.verify(BrokenStart, testing.allocator, .{});
+    defer report.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.failed, report.outcome);
+    try testing.expectEqualStrings("within_limit", report.failingInvariant().?);
+    try testing.expectEqual(@as(usize, 0), report.counterexample.?.steps.len);
+}
+
+test "shadow verify catches a faulty implementation and shrinks its trace" {
+    const FaultySut = struct {
+        const Self = @This();
+
+        inner: verify.ModelSut(Reactor),
+
+        pub fn init() Self {
+            return .{ .inner = .init() };
+        }
+
+        pub fn step(self: *Self, action: ReactorAction) verify.PreconditionError!void {
+            try self.inner.step(action);
+            if (action == .disarm and self.inner.state.pings == 2) self.inner.state.armed = true;
+        }
+
+        pub fn projectToModel(self: *const Self) ReactorState {
+            return self.inner.projectToModel();
+        }
+    };
+
+    const options: verify.ShadowOptions = .{ .seed = 7, .runs = 64, .steps_per_run = 12 };
+    var checked: usize = 0;
+    for (0..32) |offset| {
+        var attempt = options;
+        attempt.seed = offset *% 1000;
+        var report = try verify.verifyShadow(Reactor, FaultySut, testing.allocator, attempt);
+        defer report.deinit(testing.allocator);
+        const found = report.counterexample orelse continue;
+        if (found.signature.failure_kind != .state_mismatch) continue;
+        checked += 1;
+        try testing.expectEqualStrings("armed", report.failingInvariant().?);
+        try testing.expectEqual(@as(usize, 3), found.steps.len);
+        try testing.expect(found.steps[0].action == .ping);
+        try testing.expect(found.steps[1].action == .ping);
+        try testing.expect(found.steps[2].action == .disarm);
+    }
+    try testing.expect(checked > 0);
+}
+
+test "free payload shrinking finds exact argument boundaries without a declared domain" {
+    const Action = union(enum) { noise: u16, add: u32 };
+    const Oracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(Action)) ?shrink.FailureSignature {
+            for (steps) |step| switch (step.action) {
+                .noise => {},
+                .add => |amount| if (amount >= 1234) return .{
+                    .failure_kind = .invariant_violation,
+                    .failed_invariant_id = "amount_is_small",
+                },
+            };
+            return null;
+        }
+    };
+    const steps = [_]trace.TraceStep(Action){
+        .init(.{ .noise = 9 }), .init(.{ .add = 900_000 }), .init(.{ .noise = 4 }), .init(.{ .add = 5000 }),
+    };
+    var found = try auto_shrink.shrinkWithOracle(Action, testing.allocator, &steps, null, &.{}, .{}, {}, Oracle.eval);
+    defer found.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), found.steps.len);
+    try testing.expectEqual(@as(u32, 1234), found.steps[0].action.add);
+}
+
+test "shrunk trace round-trips through SBTR bytes and base64 and still fails on replay" {
+    const alloc = testing.allocator;
+    var report = try verify.verifyWalks(Reactor, alloc, .{});
+    defer report.deinit(alloc);
+    const found = report.counterexample.?;
+
+    const bytes = try found.toSbtr(alloc);
+    defer alloc.free(bytes);
+    try testing.expectEqualStrings("SBTR", bytes[0..4]);
+    const decoded = try trace.decodeTrace(ReactorAction, alloc, bytes);
+    defer alloc.free(decoded);
+    try expectStepsEqual(found.steps, decoded);
+
+    const replay = bfs.replayTraceFor(Reactor, decoded, .{});
+    try testing.expectEqual(bfs.BfsStatus.safety_violation, replay.status);
+    try testing.expectEqualStrings("release_is_safe", replay.failed_invariant.?);
+    try testing.expectEqual(decoded.len - 1, replay.failed_step_index.?);
+
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    try found.writeSbtrBase64(&text.writer);
+    const from_text = try trace.decodeTraceBase64(ReactorAction, alloc, text.written());
+    defer alloc.free(from_text);
+    try expectStepsEqual(found.steps, from_text);
+}
+
+test "report summary names the model, the invariant and each minimal step" {
+    var report = try verify.verify(Reactor, testing.allocator, .{});
+    defer report.deinit(testing.allocator);
+    var text: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try report.writeSummary(&text.writer);
+    for ([_][]const u8{ "verify 'reactor'", "outcome=failed", "release_is_safe", "3 -> 3 steps", "  [2] " }) |needle| {
+        try testing.expect(std.mem.find(u8, text.written(), needle) != null);
+    }
+}
+
+fn exerciseBfs(allocator: std.mem.Allocator) !void {
+    var report = try verify.verify(Reactor, allocator, .{});
+    defer report.deinit(allocator);
+    const bytes = try report.counterexample.?.toSbtr(allocator);
+    defer allocator.free(bytes);
+}
+
+fn exerciseShrink(allocator: std.mem.Allocator) !void {
+    var steps: [40]ReactorStep = undefined;
+    buildNoisyTrace(&steps);
+    var found = try ReactorShrinker.shrinkFailure(allocator, &steps, null, .{}, .{});
+    defer found.deinit(allocator);
+}
+
+fn exerciseWalks(allocator: std.mem.Allocator) !void {
+    var report = try verify.verifyWalks(Reactor, allocator, .{ .runs = 8, .steps_per_run = 64 });
+    defer report.deinit(allocator);
+}
+
+test "every allocation failure in verify and auto shrink is leak free" {
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseBfs, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseShrink, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseWalks, .{});
+}
