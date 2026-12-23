@@ -330,7 +330,7 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
                 state: *const Runner.State,
                 candidates: []const Action,
             ) ProbeError!bool {
-                if (comptime !step_can_reject_plan) return false;
+                if (comptime !step_can_reject_plan or @hasDecl(Model, "isEnabled")) return false;
                 if (self.executed >= self.steps.len) return false;
                 const next = self.steps[self.executed];
                 if (std.meta.eql(next.fault_plan, bfs.faultPlanForAction(Model, next.action))) return false;

@@ -701,6 +701,34 @@ test "walk boundary checks honor the fault plan of the next explicit step" {
     }
 }
 
+test "walk boundary checks honor isEnabled over non-default explicit fault plans" {
+    const Step = trace.TraceStep(CounterAction);
+    const planned: Step = .{ .action = .increment, .fault_plan = .withClock(1, 0) };
+    inline for (.{ env.StepFaultPlan, *const env.StepFaultPlan }) |PlanArg| {
+        const Base = PlannedCounter(PlanArg, .none);
+        const Model = struct {
+            pub const State = Base.State;
+            pub const Action = Base.Action;
+            pub const name = Base.name;
+            pub const action_domain = Base.action_domain;
+            pub const max_actions = Base.max_actions;
+            pub const init = Base.init;
+            pub const actions = Base.actions;
+            pub const traceFaultPlan = Base.traceFaultPlan;
+            pub const step = Base.step;
+
+            pub fn isEnabled(state: *const State, action: Action) bool {
+                return action == .increment and !state.atOne();
+            }
+        };
+        const Shrinker = auto_shrink.ShadowShrinker(Model, PlannedSut, CounterAction);
+        const walk = try Shrinker.runWalk(&.{ .init(.increment), planned }, .{});
+        try testing.expect(walk.boundary == .deadlock);
+        try testing.expectEqualStrings(auto_shrink.deadlock_code, walk.signature.?.error_code);
+        try testing.expectEqual(@as(usize, 1), walk.steps_executed);
+    }
+}
+
 test "walk boundary checks give clock driven steps the current clock" {
     const Model = struct {
         pub const State = CounterState;

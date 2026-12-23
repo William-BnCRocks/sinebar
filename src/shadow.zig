@@ -38,7 +38,7 @@ pub fn writeShadowConfigJson(writer: *std.Io.Writer, config: ShadowConfig) std.I
             config.initial_wall_ns,
             config.check_initial_state,
             config.failing_action_trigger,
-            config.backing_allocator != null or config.model_allocator != null,
+            config.backing_allocator != null or config.model_allocator != null or config.replay_allocator != null,
         },
     );
     if (config.near_limit) |limit| {
@@ -2996,4 +2996,11 @@ test "shadow: runCorpus rejects custom initial_state corpus when shadow.near_lim
     try std.testing.expectEqual(@as(?usize, 0), res.failed_witness_index);
     const failure = res.failure_summary.?.failure.?;
     try std.testing.expectEqualStrings("corpus_custom_initial_state", failure.signature.failed_invariant_id);
+}
+
+test "writeShadowConfigJson marks custom_allocators true when only replay_allocator is set" {
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try writeShadowConfigJson(&writer, .{ .replay_allocator = std.testing.allocator });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"custom_allocators\":true") != null);
 }
