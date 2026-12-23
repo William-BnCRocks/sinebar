@@ -343,6 +343,7 @@ pub fn verifyShadow(
 
     var shadow_config = options.shadow;
     if (shadow_config.backing_allocator == null) shadow_config.backing_allocator = allocator;
+    if (shadow_config.replay_allocator == null) shadow_config.replay_allocator = allocator;
 
     const steps = try allocator.alloc(trace.TraceStep(Model.Action), options.steps_per_run);
     defer allocator.free(steps);
@@ -352,9 +353,10 @@ pub fn verifyShadow(
         var prng = std.Random.SplitMix64.init(seed);
         for (steps) |*step| {
             const index: usize = @intCast(prng.next() % Model.action_domain.len);
-            step.* = .init(Model.action_domain[index]);
+            const action = Model.action_domain[index];
+            step.* = .{ .action = action, .fault_plan = bfs.faultPlanForAction(Model, action) };
         }
-        const walk = Shrinker.runWalk(steps, shadow_config);
+        const walk = try Shrinker.runWalk(steps, shadow_config);
         const signature: shrink.FailureSignature = walk.signature orelse continue;
         return .{
             .outcome = .failed,

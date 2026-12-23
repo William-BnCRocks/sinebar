@@ -25,7 +25,7 @@ pub const Config = struct {
     shrink_enum_tags: bool = false,
 };
 
-pub const Error = shrink.ShrinkError || error{
+pub const Error = shrink.ShrinkError || shadow.ModelReplayError || error{
     TraceTooLong,
     ShrinkBudgetTooLarge,
     OracleFailed,
@@ -262,6 +262,13 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             boundary: Boundary,
         };
 
+        const ProbeError = shadow.ModelReplayError || error{TraceTooLong};
+
+        const step_can_reject_plan = blk: {
+            const step_info = @typeInfo(@TypeOf(Model.step)).@"fn";
+            break :blk step_info.param_types.len > 2 and @typeInfo(step_info.return_type.?) == .error_union;
+        };
+
         const BoundaryObserver = struct {
             steps: []const Runner.Step,
             config: shadow.ShadowConfig,
@@ -270,6 +277,7 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             model_ooms: std.StaticBitSet(MAX_TRACE_LEN) = .empty,
             replayable: bool = true,
             boundary: Boundary = .open,
+            probe_error: ?ProbeError = null,
 
             pub fn recordStep(self: *@This(), step: Runner.Step, model_oom: bool) void {
                 if (self.executed < MAX_TRACE_LEN) {
@@ -282,14 +290,17 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             }
 
             pub fn observe(self: *@This(), state: *const Runner.State) void {
-                self.boundary = self.boundaryOf(state);
+                self.boundary = self.boundaryOf(state) catch |err| {
+                    self.probe_error = err;
+                    return;
+                };
             }
 
             pub fn shouldStop(self: *const @This()) bool {
-                return self.boundary != .open;
+                return self.boundary != .open or self.probe_error != null;
             }
 
-            fn boundaryOf(self: *const @This(), state: *const Runner.State) Boundary {
+            fn boundaryOf(self: *const @This(), state: *const Runner.State) ProbeError!Boundary {
                 if (comptime @hasDecl(Model, "isTerminal")) {
                     if (bfs.isStateTerminal(Model, state)) return .terminal;
                 }
@@ -298,41 +309,59 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
                     const candidates = Model.actions(state, &actions_buf);
                     bfs.validateActionsSlice(Action, candidates, &actions_buf);
                     for (candidates) |action| {
-                        if (self.isActionEnabled(state, action)) return .open;
+                        if (try self.isActionEnabled(state, action)) return .open;
                     }
+                    if (try self.isNextStepEnabled(state, candidates)) return .open;
                     return .deadlock;
                 }
                 return .open;
             }
 
-            fn isActionEnabled(self: *const @This(), state: *const Runner.State, action: Action) bool {
+            fn isActionEnabled(self: *const @This(), state: *const Runner.State, action: Action) ProbeError!bool {
                 if (comptime @hasDecl(Model, "isEnabled")) return Model.isEnabled(state, action);
-                if (comptime bfs.typeContainsMutablePointer(Runner.State, &.{})) {
-                    if (!self.replayable) return true;
-                }
-                const candidate: Runner.Step = .{
+                return self.isStepEnabled(state, .{
                     .action = action,
                     .fault_plan = bfs.faultPlanForAction(Model, action),
-                };
-                const step_error = Runner.probeModelStep(
+                });
+            }
+
+            fn isNextStepEnabled(
+                self: *const @This(),
+                state: *const Runner.State,
+                candidates: []const Action,
+            ) ProbeError!bool {
+                if (comptime !step_can_reject_plan) return false;
+                if (self.executed >= self.steps.len) return false;
+                const next = self.steps[self.executed];
+                if (std.meta.eql(next.fault_plan, bfs.faultPlanForAction(Model, next.action))) return false;
+                if (!containsAction(Action, candidates, next.action)) return false;
+                return self.isStepEnabled(state, next);
+            }
+
+            fn isStepEnabled(self: *const @This(), state: *const Runner.State, candidate: Runner.Step) ProbeError!bool {
+                if (comptime bfs.typeContainsMutablePointer(Runner.State, &.{})) {
+                    if (!self.replayable) return error.TraceTooLong;
+                }
+                const step_error = try Runner.probeModelStep(
                     state,
                     self.clock,
                     self.steps[0..self.executed],
                     &self.model_ooms,
                     candidate,
                     self.config,
-                ) catch return true;
+                );
                 return !std.mem.eql(u8, step_error orelse return true, "PreconditionFailed");
             }
         };
 
-        pub fn runWalk(steps: []const Runner.Step, shadow_config: shadow.ShadowConfig) Walk {
+        pub fn runWalk(steps: []const Runner.Step, shadow_config: shadow.ShadowConfig) Error!Walk {
             var observer: BoundaryObserver = .{
                 .steps = steps,
                 .config = shadow_config,
                 .clock = .init(shadow_config.initial_mono_ns, shadow_config.initial_wall_ns),
             };
             const summary = Runner.runTraceWithObserver(steps, shadow_config, &observer);
+            if (observer.probe_error) |err| return err;
             const stuck: ?shrink.FailureSignature = if (observer.boundary == .deadlock) deadlock_signature else null;
             return .{
                 .signature = summary.signature() orelse stuck,
@@ -341,8 +370,8 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             };
         }
 
-        pub fn shrinkOracle(shadow_config: shadow.ShadowConfig, steps: []const Runner.Step) ?shrink.FailureSignature {
-            const walk = runWalk(steps, Runner.shrinkOracleConfig(shadow_config));
+        pub fn shrinkOracle(shadow_config: shadow.ShadowConfig, steps: []const Runner.Step) Error!?shrink.FailureSignature {
+            const walk = try runWalk(steps, Runner.shrinkOracleConfig(shadow_config));
             if (walk.boundary != .open and walk.steps_executed < steps.len) return null;
             return walk.signature;
         }
@@ -354,6 +383,8 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             shadow_config: shadow.ShadowConfig,
             config: Config,
         ) Error!Counterexample(Action) {
+            var oracle_config = shadow_config;
+            if (oracle_config.replay_allocator == null) oracle_config.replay_allocator = allocator;
             return shrinkWithOracle(
                 Action,
                 allocator,
@@ -361,7 +392,7 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
                 expected_signature,
                 comptime actionDomain(Model, Action),
                 config,
-                shadow_config,
+                oracle_config,
                 shrinkOracle,
             );
         }

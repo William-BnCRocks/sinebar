@@ -19,6 +19,7 @@ pub const ShadowConfig = struct {
     near_limit: ?env.NearLimitConfig = null,
     backing_allocator: ?std.mem.Allocator = null,
     model_allocator: ?std.mem.Allocator = null,
+    replay_allocator: ?std.mem.Allocator = null,
     max_fuzz_steps: usize = 64,
     max_fuzz_bytes: u32 = 4096,
     check_initial_state: bool = true,
@@ -337,6 +338,12 @@ pub fn SeededRunResult(comptime Action: type) type {
 
 pub const FieldSensitivityStatus = shadow_sensitivity.FieldSensitivityStatus;
 pub const FieldSensitivity = shadow_sensitivity.FieldSensitivity;
+pub const ModelReplayError = error{
+    OutOfMemory,
+    ModelReplayInitFailed,
+    ModelReplayDiverged,
+};
+
 pub const SensitivityConfig = shadow_sensitivity.SensitivityConfig;
 pub const SensitivityReport = shadow_sensitivity.SensitivityReport;
 pub const FieldVariationTracker = shadow_sensitivity.FieldVariationTracker;
@@ -1602,17 +1609,21 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             model_ooms: anytype,
             candidate: Step,
             config: ShadowConfig,
-        ) anyerror!?[]const u8 {
+        ) ModelReplayError!?[]const u8 {
             if (comptime !bfs.typeContainsMutablePointer(StateT, &.{})) {
                 var copy = live.*;
                 return stepModelAt(&copy, live_clock, candidate);
             }
-            const model_alloc = resolveModelAllocator(config);
+            var storage: env.StepFailingAllocator = .init(config.replay_allocator orelse resolveModelAllocator(config));
+            const model_alloc = storage.allocator();
             const used_alloc = if (config.near_limit != null)
                 comptime modelNearLimitTakesAllocator(Model)
             else
                 comptime modelInitTakesAllocator(Model);
-            var replayed = try initModel(Model, StateT, model_alloc, config.near_limit);
+            var replayed = initModel(Model, StateT, model_alloc, config.near_limit) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.ModelReplayInitFailed,
+            };
             defer deinitModel(Model, StateT, &replayed, model_alloc, used_alloc);
             var clock = env.VirtualClock.init(config.initial_mono_ns, config.initial_wall_ns);
             for (prefix, 0..) |step, idx| {
@@ -1623,8 +1634,15 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                 }
                 clock.advance(step.fault_plan.mono_delta_ns, step.fault_plan.wall_delta_ns);
             }
+            if (replayStorageFailed(&storage)) return error.OutOfMemory;
             if (!hash.canonicalEql(replayed, live.*)) return error.ModelReplayDiverged;
-            return stepModelAt(&replayed, live_clock, candidate);
+            const step_error = stepModelAt(&replayed, live_clock, candidate);
+            if (replayStorageFailed(&storage)) return error.OutOfMemory;
+            return step_error;
+        }
+
+        fn replayStorageFailed(storage: *const env.StepFailingAllocator) bool {
+            return storage.inner.allocations < storage.step_alloc_attempts;
         }
 
         fn stepModelAt(state: *StateT, clock_before: env.VirtualClock, step: Step) ?[]const u8 {
