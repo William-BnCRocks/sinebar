@@ -46,6 +46,7 @@ pub fn HeartbeatService(comptime Svc: type) type {
         pub const MAX_ATTEMPTS: u32 = 5;
         pub const poll_ns: u64 = 1 * std.time.ns_per_ms;
         pub const MAX_POLLS_PER_ATTEMPT: u32 = 10;
+        pub const MAX_REPLY_BYTES: usize = effects.MAX_NET_PAYLOAD_BYTES;
 
         svc: *Svc,
 
@@ -69,7 +70,7 @@ pub fn HeartbeatService(comptime Svc: type) type {
         fn awaitAck(self: Self, token: [8]u8) !bool {
             for (0..MAX_POLLS_PER_ATTEMPT) |_| {
                 try self.svc.clock.sleepNs(poll_ns);
-                var reply: [8]u8 = undefined;
+                var reply: [MAX_REPLY_BYTES]u8 = undefined;
                 while (try self.svc.net.recv(service_address, &reply)) |datagram| {
                     if (datagram.from == monitor_address and std.mem.eql(u8, reply[0..datagram.len], &token)) return true;
                 }
@@ -113,6 +114,27 @@ test "heartbeat ignores the dropped ack and accepts the delayed one" {
     var log: [64]u8 = undefined;
     const log_len = try layer.fs.readAt(log_path, 0, &log);
     try std.testing.expectEqualStrings("wall_ns=3000000 attempts=1\n", log[0..log_len]);
+}
+
+test "heartbeat drains oversized datagrams and accepts the ack behind them" {
+    for ([_]usize{ 9, effects.MAX_NET_PAYLOAD_BYTES }) |oversized_len| {
+        var layer: effects.TestLayer = undefined;
+        layer.init(.{ .seed = 7 });
+        var expected_rng = effects.DeterministicRng.init(7);
+        var token: [8]u8 = undefined;
+        expected_rng.fill(&token);
+
+        var oversized: [effects.MAX_NET_PAYLOAD_BYTES]u8 = @splat(0);
+        @memcpy(oversized[0..token.len], &token);
+        const unrelated_address: effects.Address = 3;
+        try layer.net.send(unrelated_address, service_address, oversized[0..oversized_len]);
+        try layer.net.send(monitor_address, service_address, oversized[0..oversized_len]);
+        try layer.net.send(monitor_address, service_address, &token);
+
+        const service: HeartbeatService(effects.TestLayer) = .{ .svc = &layer };
+        try std.testing.expectEqual(@as(u32, 1), try service.beat());
+        try std.testing.expectEqual(@as(usize, 1), layer.net.queuedCount());
+    }
 }
 
 test "heartbeat stops after its attempt limit without real time passing" {

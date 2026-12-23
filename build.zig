@@ -1584,7 +1584,7 @@ pub fn build(b: *std.Build) void {
         .use_lld = preferSelfHostedBackend(b.graph.host),
     });
     const run_audit_effects = b.addRunArtifact(audit_effects_exe);
-    run_audit_effects.addArgs(&.{ "--default=src", "--sealed=src/sim_io.zig", "--sealed=src/sbpp.zig" });
+    run_audit_effects.addArgs(&.{ "--default=src", "--sealed=src/sim_io.zig", "--sealed=src/sbpp.zig", "--sealed=src/shadow_harness.zig" });
     run_audit_effects.addPassthruArgs();
     run_audit_effects.setCwd(b.path("."));
     const audit_effects_step = b.step("audit-effects", "Report direct OS and std I/O outside cmd/, tools/, examples/, and tests; pass paths after --");

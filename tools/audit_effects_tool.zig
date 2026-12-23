@@ -10,6 +10,7 @@ pub const MAX_ALIASES: usize = 512;
 pub const MAX_ALIAS_PASSES: usize = 16;
 pub const MAX_PATH_SEGMENTS: usize = 8;
 pub const MAX_PATH_STEPS: usize = 64;
+pub const MAX_STRING_STEPS: usize = 64;
 
 const Rule = struct {
     path: []const []const u8,
@@ -21,6 +22,7 @@ const net_hint = "take 'comptime Svc: type' and use svc.net";
 const fs_hint = "take 'comptime Svc: type' and use svc.fs";
 const rng_hint = "take 'comptime Svc: type' and use svc.rng";
 const os_hint = "take 'comptime Svc: type' and use its services, or move this code under cmd/";
+const stderr_hint = "take a '*std.Io.Writer' from the caller, or move this code under cmd/";
 
 const rules = [_]Rule{
     .{ .path = &.{ "std", "fs" }, .hint = fs_hint },
@@ -41,8 +43,16 @@ const rules = [_]Rule{
     .{ .path = &.{ "std", "time", "Instant" }, .hint = clock_hint },
     .{ .path = &.{ "std", "time", "Timer" }, .hint = clock_hint },
     .{ .path = &.{ "std", "crypto", "random" }, .hint = rng_hint },
+    .{ .path = &.{ "std", "debug", "print" }, .hint = stderr_hint },
+    .{ .path = &.{ "std", "debug", "lockStderr" }, .hint = stderr_hint },
+    .{ .path = &.{ "std", "debug", "dumpHex" }, .hint = stderr_hint },
+    .{ .path = &.{ "std", "debug", "dumpCurrentStackTrace" }, .hint = stderr_hint },
+    .{ .path = &.{ "std", "debug", "dumpStackTrace" }, .hint = stderr_hint },
+    .{ .path = &.{ "std", "debug", "dumpErrorReturnTrace" }, .hint = stderr_hint },
+    .{ .path = &.{ "std", "debug", "dumpStackPointerAddr" }, .hint = stderr_hint },
 };
 
+const io_path = [_][]const u8{ "std", "Io" };
 const pure_io_members = [_][]const u8{ "Writer", "Reader", "Limit" };
 const exempt_dirs = [_][]const u8{ "cmd", "tools", "examples", "test", "tests" };
 const exempt_suffixes = [_][]const u8{ "_test.zig", "_tests.zig" };
@@ -106,6 +116,19 @@ const Alias = struct {
     name_token: Ast.TokenIndex,
     scope: TokenRange,
     path: Path,
+    init_node: Ast.Node.Index,
+    escapes: bool,
+};
+
+const StringConstant = struct {
+    name: []const u8,
+    scope: TokenRange,
+    init_node: Ast.Node.Index,
+};
+
+const MemberAccess = struct {
+    base: Ast.Node.Index,
+    name: []const u8,
 };
 
 fn containsString(list: []const []const u8, needle: []const u8) bool {
@@ -121,6 +144,7 @@ const Scanner = struct {
     scopes: std.ArrayList(TokenRange) = .empty,
     aliases: [MAX_ALIASES]Alias = undefined,
     alias_count: usize = 0,
+    strings: std.ArrayList(StringConstant) = .empty,
 
     fn identName(self: *Scanner, token: Ast.TokenIndex) ![]const u8 {
         const raw = self.tree.tokenSlice(token);
@@ -131,8 +155,80 @@ const Scanner = struct {
     }
 
     fn stringValue(self: *Scanner, node: Ast.Node.Index) !?[]const u8 {
-        if (self.tree.nodeTag(node) != .string_literal) return null;
-        return try std.zig.string_literal.parseAlloc(self.arena, self.tree.tokenSlice(self.tree.nodeMainToken(node)));
+        var steps: usize = 0;
+        return self.stringValueBounded(node, &steps);
+    }
+
+    fn stringValueBounded(
+        self: *Scanner,
+        start: Ast.Node.Index,
+        steps: *usize,
+    ) (std.mem.Allocator.Error || error{ InvalidLiteral, StringConstantTooDeep })!?[]const u8 {
+        var node = start;
+        while (steps.* < MAX_STRING_STEPS) {
+            steps.* += 1;
+            switch (self.tree.nodeTag(node)) {
+                .string_literal => return try std.zig.string_literal.parseAlloc(
+                    self.arena,
+                    self.tree.tokenSlice(self.tree.nodeMainToken(node)),
+                ),
+                .multiline_string_literal => {
+                    const first, const last = self.tree.nodeData(node).token_and_token;
+                    var text: std.ArrayList(u8) = .empty;
+                    for (first..last + 1) |token| {
+                        if (token > first) try text.append(self.arena, '\n');
+                        try text.appendSlice(self.arena, std.mem.trimEnd(u8, self.tree.tokenSlice(@intCast(token))[2..], "\r\n"));
+                    }
+                    return text.items;
+                },
+                .grouped_expression => node = self.tree.nodeData(node).node_and_token[0],
+                .array_cat => {
+                    const lhs, const rhs = self.tree.nodeData(node).node_and_node;
+                    const head = try self.stringValueBounded(lhs, steps) orelse return null;
+                    const tail = try self.stringValueBounded(rhs, steps) orelse return null;
+                    return try std.mem.concat(self.arena, u8, &.{ head, tail });
+                },
+                .identifier => {
+                    const token = self.tree.nodeMainToken(node);
+                    const constant = self.findString(try self.identName(token), token) orelse return null;
+                    node = constant.init_node;
+                },
+                else => return null,
+            }
+        }
+        return error.StringConstantTooDeep;
+    }
+
+    fn findString(self: *const Scanner, name: []const u8, token: Ast.TokenIndex) ?StringConstant {
+        var best: ?StringConstant = null;
+        for (self.strings.items) |constant| {
+            if (!constant.scope.contains(token) or !std.mem.eql(u8, constant.name, name)) continue;
+            if (best == null or constant.scope.width() < best.?.scope.width()) best = constant;
+        }
+        return best;
+    }
+
+    fn isConst(self: *const Scanner, decl: Ast.full.VarDecl) bool {
+        return self.tree.tokenTag(decl.ast.mut_token) == .keyword_const;
+    }
+
+    fn collectStrings(self: *Scanner) !void {
+        for (0..self.tree.nodes.len) |index| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+            const decl = self.tree.fullVarDecl(node) orelse continue;
+            if (!self.isConst(decl)) continue;
+            const init_node = decl.ast.init_node.unwrap() orelse continue;
+            switch (self.tree.nodeTag(init_node)) {
+                .string_literal, .multiline_string_literal, .grouped_expression, .array_cat, .identifier => {},
+                else => continue,
+            }
+            const name_token = decl.ast.mut_token + 1;
+            try self.strings.append(self.arena, .{
+                .name = try self.identName(name_token),
+                .scope = self.innermostScope(name_token),
+                .init_node = init_node,
+            });
+        }
     }
 
     fn collectScopes(self: *Scanner) !void {
@@ -186,6 +282,8 @@ const Scanner = struct {
                     .name_token = name_token,
                     .scope = self.innermostScope(name_token),
                     .path = path,
+                    .init_node = self.ungroup(init_node),
+                    .escapes = decl.visib_token != null or !self.isConst(decl),
                 };
                 self.alias_count += 1;
             }
@@ -243,12 +341,83 @@ const Scanner = struct {
         return null;
     }
 
-    fn isPureIoMember(self: *Scanner, node: Ast.Node.Index) !bool {
-        if (self.tree.nodeTag(node) != .field_access) return false;
-        const next = self.tree.nodeData(node).node_and_token[1] + 1;
-        const tags = self.tree.tokens.items(.tag);
-        if (next + 1 >= tags.len or tags[next] != .period or tags[next + 1] != .identifier) return false;
-        return containsString(&pure_io_members, try self.identName(next + 1));
+    fn ungroup(self: *const Scanner, start: Ast.Node.Index) Ast.Node.Index {
+        var node = start;
+        while (self.tree.nodeTag(node) == .grouped_expression) node = self.tree.nodeData(node).node_and_token[0];
+        return node;
+    }
+
+    fn memberAccess(self: *Scanner, node: Ast.Node.Index) !?MemberAccess {
+        switch (self.tree.nodeTag(node)) {
+            .field_access => {
+                const base, const member_token = self.tree.nodeData(node).node_and_token;
+                return .{ .base = self.ungroup(base), .name = try self.identName(member_token) };
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                if (!std.mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(node)), "@field")) return null;
+                var buffer: [2]Ast.Node.Index = undefined;
+                const params = self.tree.builtinCallParams(&buffer, node) orelse return null;
+                if (params.len != 2) return null;
+                const name = try self.stringValue(params[1]) orelse return null;
+                return .{ .base = self.ungroup(params[0]), .name = name };
+            },
+            else => return null,
+        }
+    }
+
+    fn isIo(self: *Scanner, node: Ast.Node.Index) !bool {
+        const path = try self.resolve(node) orelse return false;
+        return path.eql(&io_path);
+    }
+
+    fn findPureIoUses(self: *Scanner, in_test: []const bool) ![]const bool {
+        const pure = try self.arena.alloc(bool, self.tree.nodes.len);
+        @memset(pure, false);
+        for (0..self.tree.nodes.len) |index| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+            const access = try self.memberAccess(node) orelse continue;
+            if (try self.isIo(access.base)) {
+                if (containsString(&pure_io_members, access.name)) pure[@backingInt(access.base)] = true;
+            } else if (!in_test[self.tree.nodeMainToken(node)] and try self.resolve(node) == null) {
+                for (self.aliases[0..self.alias_count]) |*alias| {
+                    if (std.mem.eql(u8, alias.name, access.name)) alias.escapes = true;
+                }
+            }
+        }
+
+        for (0..self.tree.nodes.len) |index| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+            if (self.tree.nodeTag(node) != .identifier or pure[index]) continue;
+            const token = self.tree.nodeMainToken(node);
+            if (in_test[token] or self.isAliasInit(node) or !try self.isIo(node)) continue;
+            if (self.findAlias(try self.identName(token), token)) |alias| @constCast(alias).escapes = true;
+        }
+
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.aliases[0..self.alias_count]) |*alias| {
+                if (!alias.escapes or !alias.path.eql(&io_path)) continue;
+                if (self.tree.nodeTag(alias.init_node) != .identifier) continue;
+                const token = self.tree.nodeMainToken(alias.init_node);
+                const source = @constCast(self.findAlias(try self.identName(token), token) orelse continue);
+                if (source.escapes) continue;
+                source.escapes = true;
+                changed = true;
+            }
+        }
+
+        for (self.aliases[0..self.alias_count]) |*alias| {
+            if (!alias.escapes and alias.path.eql(&io_path)) pure[@backingInt(alias.init_node)] = true;
+        }
+        return pure;
+    }
+
+    fn isAliasInit(self: *const Scanner, node: Ast.Node.Index) bool {
+        for (self.aliases[0..self.alias_count]) |*alias| {
+            if (alias.init_node == node) return true;
+        }
+        return false;
     }
 };
 
@@ -295,7 +464,9 @@ pub fn scanSource(gpa: std.mem.Allocator, source: [:0]const u8, findings: *Findi
     const scanner = try arena.create(Scanner);
     scanner.* = .{ .arena = arena, .tree = &tree };
     try scanner.collectScopes();
+    try scanner.collectStrings();
     try scanner.collectAliases();
+    const pure_io = try scanner.findPureIoUses(in_test);
 
     for (0..tree.nodes.len) |index| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
@@ -306,7 +477,7 @@ pub fn scanSource(gpa: std.mem.Allocator, source: [:0]const u8, findings: *Findi
         if (in_test[tree.nodeMainToken(node)]) continue;
         const path = try scanner.resolve(node) orelse continue;
         const rule = matchRule(&path) orelse continue;
-        if (path.eql(&.{ "std", "Io" }) and try scanner.isPureIoMember(node)) continue;
+        if (pure_io[index]) continue;
         const location = tree.tokenLocation(0, tree.firstToken(node));
         findings.add(.{ .line = location.line + 1, .column = location.column + 1, .rule = rule });
     }
@@ -365,14 +536,25 @@ const File = struct {
     exempt: bool,
 
     fn lessThan(_: void, a: File, b: File) bool {
-        return std.mem.order(u8, a.path, b.path) == .lt;
+        return switch (std.mem.order(u8, a.path, b.path)) {
+            .lt => true,
+            .gt => false,
+            .eq => !a.exempt and b.exempt,
+        };
     }
+};
+
+const Location = struct {
+    path: []const u8,
+    in_root: bool,
 };
 
 const Audit = struct {
     io: std.Io,
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
+    dir: std.Io.Dir,
+    root: []const u8,
     sealed: []const []const u8 = &.{},
     log: bool = true,
     files: std.ArrayList(File) = .empty,
@@ -383,21 +565,37 @@ const Audit = struct {
 
     fn addFile(self: *Audit, path: []const u8, classified: []const u8) !void {
         if (self.files.items.len == MAX_FILES) return error.TooManyFiles;
-        try self.files.append(self.arena, .{
-            .path = path,
-            .exempt = isExemptPath(classified) or containsString(self.sealed, classified),
-        });
+        var exempt = isExemptPath(classified);
+        for (self.sealed) |sealed| {
+            if (exempt) break;
+            exempt = std.mem.eql(u8, (try self.canonicalize(sealed)).path, classified);
+        }
+        try self.files.append(self.arena, .{ .path = path, .exempt = exempt });
+    }
+
+    fn canonicalize(self: *Audit, raw_arg: []const u8) !Location {
+        if (raw_arg.len == 0) return error.EmptyPath;
+        const trimmed = std.mem.trimEnd(u8, raw_arg, "/\\");
+        const arg = if (trimmed.len == 0) raw_arg else trimmed;
+        const absolute = try std.fs.path.resolveAlloc(self.arena, &.{ self.root, arg });
+        if (std.fs.path.sep == '\\') std.mem.replaceScalar(u8, absolute, '\\', '/');
+        const root = try self.arena.dupe(u8, std.mem.trimEnd(u8, self.root, "/\\"));
+        if (std.fs.path.sep == '\\') std.mem.replaceScalar(u8, root, '\\', '/');
+        if (std.mem.eql(u8, absolute, root)) return .{ .path = ".", .in_root = true };
+        if (std.mem.startsWith(u8, absolute, root) and absolute[root.len] == '/') {
+            const relative = absolute[root.len + 1 ..];
+            return .{ .path = if (relative.len == 0) "." else relative, .in_root = true };
+        }
+        return .{ .path = absolute, .in_root = false };
     }
 
     fn collect(self: *Audit, raw_arg: []const u8) !void {
-        const trimmed = std.mem.trimEnd(u8, raw_arg, "/");
-        const arg = if (trimmed.len == 0) raw_arg else trimmed;
-        const is_absolute = std.fs.path.isAbsolute(arg);
-        const cwd = std.Io.Dir.cwd();
-        var dir = cwd.openDir(self.io, arg, .{ .iterate = true }) catch |err| switch (err) {
+        const location = try self.canonicalize(raw_arg);
+        const arg = location.path;
+        var dir = self.dir.openDir(self.io, arg, .{ .iterate = true }) catch |err| switch (err) {
             error.NotDir => {
                 if (!std.mem.endsWith(u8, arg, ".zig")) return error.NotAZigFile;
-                return self.addFile(arg, if (is_absolute) std.fs.path.basename(arg) else arg);
+                return self.addFile(arg, if (location.in_root) arg else std.fs.path.basename(arg));
             },
             else => return err,
         };
@@ -419,8 +617,8 @@ const Audit = struct {
             const full_path = if (std.mem.eql(u8, arg, "."))
                 sub_path
             else
-                try std.fmt.allocPrint(self.arena, "{s}/{s}", .{ arg, sub_path });
-            try self.addFile(full_path, if (is_absolute) sub_path else full_path);
+                try std.fmt.allocPrint(self.arena, "{s}/{s}", .{ std.mem.trimEnd(u8, arg, "/"), sub_path });
+            try self.addFile(full_path, if (location.in_root) full_path else sub_path);
         }
     }
 
@@ -433,7 +631,8 @@ const Audit = struct {
         }
         if (self.files.items.len == 0) return error.NoZigFiles;
         std.mem.sort(File, self.files.items, {}, File.lessThan);
-        for (self.files.items) |file| {
+        for (self.files.items, 0..) |file, index| {
+            if (index > 0 and std.mem.eql(u8, self.files.items[index - 1].path, file.path)) continue;
             if (file.exempt) {
                 self.exempt += 1;
             } else {
@@ -462,7 +661,7 @@ const Audit = struct {
     }
 
     fn scanFile(self: *Audit, path: []const u8, findings: *Findings) !void {
-        const source = try std.Io.Dir.cwd().readFileAllocOptions(
+        const source = try self.dir.readFileAllocOptions(
             self.io,
             path,
             self.gpa,
@@ -515,10 +714,16 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
+    const root = std.process.currentPathAlloc(init.io, arena) catch |err| {
+        std.debug.print("audit-effects: cannot find the working directory: {s}\n", .{@errorName(err)});
+        std.process.exit(2);
+    };
     var audit: Audit = .{
         .io = init.io,
         .arena = arena,
         .gpa = init.gpa,
+        .dir = .cwd(),
+        .root = root,
         .sealed = options.sealed[0..options.sealed_count],
     };
     audit.run(paths) catch |err| {
@@ -555,7 +760,11 @@ fn expectFindings(source: [:0]const u8, expected: []const Expected) !void {
 test "effects module, its tests, and the example service have no findings" {
     try expectFindings(@embedFile("effects_source"), &.{});
     try expectFindings(@embedFile("effects_tests_source"), &.{});
-    try expectFindings(@embedFile("effects_service_source"), &.{});
+    const example = @embedFile("effects_service_source");
+    const main_start = std.mem.find(u8, example, "pub fn main() !void {").?;
+    const service = try std.testing.allocator.dupeSentinel(u8, example[0..main_start], 0);
+    defer std.testing.allocator.free(service);
+    try expectFindings(service, &.{});
 }
 
 test "clean effect-parameterized code has no findings" {
@@ -629,6 +838,112 @@ test "aliases, inline imports, grouping, quoted names, and @field do not hide ef
         .{ 9, 9, "std.os" },
         .{ 10, 9, "std.process" },
     });
+}
+
+test "direct stderr output is reported" {
+    try expectFindings(
+        \\const std = @import("std");
+        \\const debug = std.debug;
+        \\pub fn run(io: anytype) !void {
+        \\    std.debug.print("x", .{});
+        \\    debug.print("x", .{});
+        \\    _ = std.debug.lockStderr(&.{});
+        \\    std.debug.dumpCurrentStackTrace(.{});
+        \\    try std.Io.File.stderr().writeStreamingAll(io, "x");
+        \\    _ = std.fs.File.stderr();
+        \\    _ = std.posix.STDERR_FILENO;
+        \\    std.debug.assert(true);
+        \\    std.debug.panic("x", .{});
+        \\}
+    , &.{
+        .{ 4, 5, "std.debug.print" },
+        .{ 5, 5, "std.debug.print" },
+        .{ 6, 9, "std.debug.lockStderr" },
+        .{ 7, 5, "std.debug.dumpCurrentStackTrace" },
+        .{ 8, 9, "std.Io" },
+        .{ 9, 9, "std.fs" },
+        .{ 10, 9, "std.posix" },
+    });
+}
+
+test "constant field names do not hide effects" {
+    try expectFindings(
+        \\const std = @import("std");
+        \\const lib = std;
+        \\const chained = files;
+        \\const files: []const u8 = "fs";
+        \\const joined = "po" ++ ("si" ++ "x");
+        \\const lines =
+        \\    \\process
+        \\;
+        \\pub fn run(comptime dynamic: []const u8) void {
+        \\    const local = "net";
+        \\    _ = @field(std, files).cwd();
+        \\    _ = @field(lib, chained).cwd();
+        \\    _ = @field(lib, joined).read;
+        \\    _ = @field(lib, local);
+        \\    _ = @field(lib, lines);
+        \\    _ = @field(lib, dynamic);
+        \\}
+        \\fn first() void {
+        \\    const name = "mem";
+        \\    _ = @field(std, name);
+        \\}
+        \\fn second() void {
+        \\    const name = "os";
+        \\    _ = @field(std, name);
+        \\}
+    , &.{
+        .{ 11, 9, "std.fs" },
+        .{ 12, 9, "std.fs" },
+        .{ 13, 9, "std.posix" },
+        .{ 14, 9, "std.net" },
+        .{ 15, 9, "std.process" },
+        .{ 24, 9, "std.os" },
+    });
+
+    var findings: Findings = .{};
+    try std.testing.expectError(error.StringConstantTooDeep, scanSource(
+        std.testing.allocator,
+        "const a = b; const b = a; const c = @field(@import(\"std\"), a);",
+        &findings,
+    ));
+}
+
+test "equivalent pure I/O type references have no findings" {
+    try expectFindings(
+        \\const std = @import("std");
+        \\const Io = std.Io;
+        \\const Again = (Io);
+        \\const member = "Writer";
+        \\const A = Io.Writer;
+        \\const B = Again.Reader;
+        \\const C = (std.Io).Limit;
+        \\const D = @field(std, "Io").Writer;
+        \\const E = @field(std.Io, member);
+        \\const F = std.Io.@"Reader";
+        \\const G = std.Io.Writer.Allocating;
+        \\pub fn run(w: *Io.Writer, r: *@field(Io, "Reader")) void {
+        \\    const Local = @import("std").Io;
+        \\    const limit: Local.Limit = .unlimited;
+        \\    _ = .{ w, r, limit };
+        \\}
+        \\test "boundary" {
+        \\    _ = Io.Dir.cwd();
+        \\}
+    , &.{});
+}
+
+test "an I/O alias with any impure use is reported at its declaration" {
+    for ([_][:0]const u8{
+        "const Io = @import(\"std\").Io; const W = Io.Writer; const D = Io.Dir;",
+        "const Io = @import(\"std\").Io; fn run(io: Io, w: *Io.Writer) void { _ = .{ io, w }; }",
+        "const Io = @import(\"std\").Io; const B = Io; const C = B; const D = C.Dir;",
+        "const Io = @import(\"std\").Io; const D = @field(Io, \"Dir\");",
+        "const Io = @import(\"std\").Io; const D = @This().Io.Dir;",
+        "const Io = @import(\"std\").Io; pub const B = Io;",
+    }) |source| try expectFindings(source, &.{.{ 1, 12, "std.Io" }});
+    try expectFindings("pub const Io = @import(\"std\").Io;", &.{.{ 1, 16, "std.Io" }});
 }
 
 test "an alias applies only inside its own scope" {
@@ -720,6 +1035,8 @@ test "directory audit checks sources, skips boundaries and caches, and honors se
         .io = io,
         .arena = arena_state.allocator(),
         .gpa = std.testing.allocator,
+        .dir = tmp.dir,
+        .root = root,
         .sealed = &.{"src/sealed.zig"},
         .log = false,
     };
@@ -729,4 +1046,74 @@ test "directory audit checks sources, skips boundaries and caches, and honors se
     try std.testing.expectEqual(@as(usize, 1), audit.finding_count);
     try std.testing.expectEqual(@as(usize, 1), audit.failed_files);
     try std.testing.expect(!audit.passed());
+}
+
+const Counts = struct { checked: usize, exempt: usize };
+
+fn expectAudit(dir: std.Io.Dir, root: []const u8, paths: []const []const u8, expected: Counts) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var audit: Audit = .{
+        .io = std.testing.io,
+        .arena = arena_state.allocator(),
+        .gpa = std.testing.allocator,
+        .dir = dir,
+        .root = root,
+        .sealed = &.{".//src/sealed.zig"},
+        .log = false,
+    };
+    try audit.run(paths);
+    errdefer std.debug.print("audited path: {s}\n", .{paths[0]});
+    try std.testing.expectEqual(expected, Counts{ .checked = audit.checked, .exempt = audit.exempt });
+    try std.testing.expectEqual(audit.checked, audit.finding_count);
+}
+
+test "path spelling does not change which sources are audited" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "tools/app/src", "tools/app/cmd", "tools/app-other/cmd" }) |path| try tmp.dir.createDirPath(io, path);
+    for ([_][]const u8{
+        "tools/app/src/bad.zig",   "tools/app/src/sealed.zig",
+        "tools/app/cmd/main.zig",  "tools/app-other/cmd/main.zig",
+        "tools/app-other/bad.zig",
+    }) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "pub const read = @import(\"std\").posix.read;\n" });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, "tools/app", arena);
+    var app = try tmp.dir.openDir(io, "tools/app", .{});
+    defer app.close(io);
+
+    const cases = [_]struct { []const u8, Counts }{
+        .{ "src", .{ .checked = 1, .exempt = 1 } },
+        .{ "./src//", .{ .checked = 1, .exempt = 1 } },
+        .{ "src\\", .{ .checked = 1, .exempt = 1 } },
+        .{ "src/\\/", .{ .checked = 1, .exempt = 1 } },
+        .{ "cmd/../src/.", .{ .checked = 1, .exempt = 1 } },
+        .{ "../app/src", .{ .checked = 1, .exempt = 1 } },
+        .{ ".", .{ .checked = 1, .exempt = 2 } },
+        .{ "cmd/..", .{ .checked = 1, .exempt = 2 } },
+        .{ "cmd/../src/bad.zig", .{ .checked = 1, .exempt = 0 } },
+        .{ "src/../cmd//main.zig", .{ .checked = 0, .exempt = 1 } },
+        .{ "src/./sealed.zig", .{ .checked = 0, .exempt = 1 } },
+    };
+    for (cases) |case| {
+        const path, const expected = case;
+        try expectAudit(app, root, &.{path}, expected);
+        const absolute = try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, path });
+        try expectAudit(app, root, &.{absolute}, expected);
+        try expectAudit(app, root, &.{ path, absolute }, expected);
+    }
+
+    for ([_][]const u8{ "bad.zig", "" }) |name| {
+        const relative = try std.fmt.allocPrint(arena, "../app-other/{s}", .{name});
+        const absolute = try std.fmt.allocPrint(arena, "{s}-other/{s}", .{ root, name });
+        const expected: Counts = .{ .checked = 1, .exempt = if (name.len == 0) 1 else 0 };
+        try expectAudit(app, root, &.{relative}, expected);
+        try expectAudit(app, root, &.{absolute}, expected);
+        try expectAudit(app, root, &.{ relative, absolute }, expected);
+    }
+    try std.testing.expectError(error.EmptyPath, expectAudit(app, root, &.{""}, .{ .checked = 0, .exempt = 0 }));
 }
