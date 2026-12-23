@@ -98,6 +98,13 @@ fn sameTag(comptime Action: type, a: Action, b: Action) bool {
     };
 }
 
+fn containsAction(comptime Action: type, actions: []const Action, wanted: Action) bool {
+    for (actions) |action| {
+        if (std.meta.eql(action, wanted)) return true;
+    }
+    return false;
+}
+
 fn runShrinker(
     comptime Action: type,
     allocator: std.mem.Allocator,

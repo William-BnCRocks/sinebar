@@ -442,10 +442,41 @@ fn ShrinkSession(comptime Action: type, comptime Context: type, comptime oracle:
             }
         }
 
+        fn isMinimalValue(comptime T: type, a: T, b: T) bool {
+            return switch (@typeInfo(T)) {
+                .float => a == b and std.math.signbit(a) == std.math.signbit(b),
+                .array => |arr| blk: {
+                    for (a, b) |ax, bx| {
+                        if (!isMinimalValue(arr.child, ax, bx)) break :blk false;
+                    }
+                    break :blk true;
+                },
+                .@"struct" => |st| blk: {
+                    inline for (st.field_names, st.field_types) |fname, FieldT| {
+                        if (!isMinimalValue(FieldT, @field(a, fname), @field(b, fname))) break :blk false;
+                    }
+                    break :blk true;
+                },
+                .@"union" => |u| blk: {
+                    if (u.tag_type == null) break :blk std.meta.eql(a, b);
+                    if (std.meta.activeTag(a) != std.meta.activeTag(b)) break :blk false;
+                    break :blk switch (a) {
+                        inline else => |payload, tag| isMinimalValue(@TypeOf(payload), payload, @field(b, @tagName(tag))),
+                    };
+                },
+                .optional => |opt| blk: {
+                    const av = a orelse break :blk b == null;
+                    const bv = b orelse break :blk false;
+                    break :blk isMinimalValue(opt.child, av, bv);
+                },
+                else => std.meta.eql(a, b),
+            };
+        }
+
         fn noteUnsearchedElements(self: *Self, comptime Child: type, unsearched: []const Child) void {
             for (unsearched) |elem| {
                 if (comptime defaultMinimalValue(Child)) |minimal| {
-                    if (std.meta.eql(elem, minimal)) continue;
+                    if (isMinimalValue(Child, elem, minimal)) continue;
                 }
                 self.search_truncated = true;
                 return;

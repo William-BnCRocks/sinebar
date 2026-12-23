@@ -248,3 +248,102 @@ test "shrink: capped array and scalar searches never claim a minimal result" {
     defer stopped.deinit(testing.allocator);
     try testing.expectEqual(stopped.steps[0].action == 700, stopped.isMinimal());
 }
+
+test "scenario: trigger change on final domain substitution still saves a verbatim replay" {
+    const TAction = union(enum) { hit: u8 };
+    const TModel = struct {
+        pub const name: []const u8 = "trig";
+        pub const Action = TAction;
+        pub const State = struct { last: u8 = 0 };
+        pub const action_domain: []const TAction = &.{ .{ .hit = 1 }, .{ .hit = 2 } };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn actions(_: *const State, out: []TAction) []const TAction {
+            @memcpy(out[0..action_domain.len], action_domain);
+            return out[0..action_domain.len];
+        }
+
+        pub fn step(state: *State, action: TAction) void {
+            state.last = action.hit;
+        }
+
+        pub fn inv_ok(state: *const State) bool {
+            return state.last == 0;
+        }
+    };
+    const TSut = struct {
+        last: u8 = 0,
+
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+
+        pub fn step(self: *@This(), _: *env.Env, action: TAction) void {
+            self.last = action.hit;
+        }
+
+        pub fn projectToModel(self: *const @This()) TModel.State {
+            return .{ .last = self.last };
+        }
+
+        pub fn failureTriggerId(self: *const @This()) []const u8 {
+            return if (self.last == 1) "trig_one" else "trig_two";
+        }
+    };
+
+    var saw_not_minimal_trig_one = false;
+    var budget: usize = 1;
+    while (budget <= 12) : (budget += 1) {
+        const target = scenario.shadowScenario("trig/shadow", TModel, TSut, .{
+            .runs = 1,
+            .steps_per_run = 1,
+            .seed = 2,
+        });
+        const bytes = try runOnce(target, .{ .shrink_budget = budget });
+        defer testing.allocator.free(bytes);
+        if (std.mem.find(u8, bytes, "\"minimality\":\"not_minimal\"") != null and
+            std.mem.find(u8, bytes, "\"trig_one\"") != null)
+        {
+            saw_not_minimal_trig_one = true;
+        }
+        try testing.expectEqual(.verbatim, try replayVerdict(target, bytes));
+    }
+    try testing.expect(saw_not_minimal_trig_one);
+}
+
+test "replay: contradictory shrink metadata is rejected" {
+    const bytes = try runOnce(bfs_failing, .{});
+    defer testing.allocator.free(bytes);
+
+    const orig_needle = "\"original_len\":";
+    const orig_pos = std.mem.find(u8, bytes, orig_needle).? + orig_needle.len;
+    const orig_end = std.mem.findScalarPos(u8, bytes, orig_pos, ',').?;
+    const bad_orig = try std.fmt.allocPrint(testing.allocator, "{s}0{s}", .{ bytes[0..orig_pos], bytes[orig_end..] });
+    defer testing.allocator.free(bad_orig);
+    try testing.expectError(error.InvalidReplayFile, replayVerdict(bfs_failing, bad_orig));
+
+    const eval_needle = "\"shrink_evaluations\":";
+    const eval_pos = std.mem.find(u8, bytes, eval_needle).? + eval_needle.len;
+    const eval_end = std.mem.findScalarPos(u8, bytes, eval_pos, ',').?;
+    const bad_eval = try std.fmt.allocPrint(testing.allocator, "{s}9999999{s}", .{ bytes[0..eval_pos], bytes[eval_end..] });
+    defer testing.allocator.free(bad_eval);
+    try testing.expectError(error.InvalidReplayFile, replayVerdict(bfs_failing, bad_eval));
+}
+
+test "shrink: negative zero beyond array cap is not reported minimal" {
+    const Floats = struct { vals: [17]f32 };
+    const Oracle = struct {
+        fn eval(_: void, steps: []const trace.TraceStep(Floats)) ?shrink.FailureSignature {
+            return if (steps.len > 0) .{ .failure_kind = .custom, .error_code = "any" } else null;
+        }
+    };
+    var vals: [17]f32 = @splat(0.0);
+    vals[16] = -0.0;
+    const steps = [_]trace.TraceStep(Floats){.init(.{ .vals = vals })};
+    var res = try shrink.shrinkTrace(Floats, testing.allocator, &steps, null, .{}, {}, Oracle.eval);
+    defer res.deinit(testing.allocator);
+    try testing.expect(!res.isMinimal());
+}

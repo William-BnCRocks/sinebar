@@ -226,14 +226,19 @@ pub fn run(
     };
     errdefer observed.signature.deinitOwned(allocator);
 
+    const original_len = try intField(usize, root, "original_len");
+    const shrink_evaluations = try intField(usize, root, "shrink_evaluations");
+    const shrink_budget = try intField(usize, root, "shrink_budget");
+    if (original_len < steps.len or shrink_evaluations > shrink_budget) return error.InvalidReplayFile;
+
     const rendered = try (Record(Action){
         .scenario = scenario,
         .config = config,
         .action_seed = try optionalSeed(root),
         .minimality = minimality,
-        .original_len = try intField(usize, root, "original_len"),
-        .shrink_evaluations = try intField(usize, root, "shrink_evaluations"),
-        .shrink_budget = try intField(usize, root, "shrink_budget"),
+        .original_len = original_len,
+        .shrink_evaluations = shrink_evaluations,
+        .shrink_budget = shrink_budget,
         .failure = observed,
         .steps = steps,
     }).toOwnedBytes(allocator);

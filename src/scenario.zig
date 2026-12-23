@@ -79,6 +79,7 @@ fn finish(
     const found = if (report.counterexample) |*c| c else return .{ .outcome = report.outcome };
 
     const failure = execute(found.steps, config) orelse return error.ReplayNotVerbatim;
+    if (!failure.signature.eqlIgnoringTrigger(found.signature)) return error.ReplayNotVerbatim;
     const bytes = try (replay.Record(Model.Action){
         .scenario = name,
         .config = config,
@@ -87,7 +88,7 @@ fn finish(
         .original_len = found.original_len,
         .shrink_evaluations = found.shrink_steps,
         .shrink_budget = budget,
-        .failure = .{ .signature = found.signature, .failed_step_index = failure.failed_step_index },
+        .failure = .{ .signature = failure.signature, .failed_step_index = failure.failed_step_index },
         .steps = found.steps,
     }).toOwnedBytes(allocator);
     errdefer allocator.free(bytes);
