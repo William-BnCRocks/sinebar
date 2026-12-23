@@ -52,6 +52,11 @@ const rules = [_]Rule{
     .{ .path = &.{ "std", "debug", "dumpStackPointerAddr" }, .hint = stderr_hint },
 };
 
+const computed_member_rule: Rule = .{
+    .path = &.{"@field"},
+    .hint = "a computed std member name cannot be audited; name the member with a string constant",
+};
+
 const io_path = [_][]const u8{ "std", "Io" };
 const pure_io_members = [_][]const u8{ "Writer", "Reader", "Limit" };
 const exempt_dirs = [_][]const u8{ "cmd", "tools", "examples", "test", "tests" };
@@ -365,6 +370,19 @@ const Scanner = struct {
         }
     }
 
+    fn isComputedEffectMember(self: *Scanner, node: Ast.Node.Index) !bool {
+        switch (self.tree.nodeTag(node)) {
+            .builtin_call_two, .builtin_call_two_comma => {},
+            else => return false,
+        }
+        if (!std.mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(node)), "@field")) return false;
+        var buffer: [2]Ast.Node.Index = undefined;
+        const params = self.tree.builtinCallParams(&buffer, node) orelse return false;
+        if (params.len != 2 or try self.stringValue(params[1]) != null) return false;
+        const base = try self.resolve(params[0]) orelse return false;
+        return containsEffects(&base);
+    }
+
     fn isIo(self: *Scanner, node: Ast.Node.Index) !bool {
         const path = try self.resolve(node) orelse return false;
         return path.eql(&io_path);
@@ -445,6 +463,13 @@ fn matchRule(path: *const Path) ?*const Rule {
     return null;
 }
 
+fn containsEffects(namespace: *const Path) bool {
+    for (&rules) |*rule| {
+        if (rule.path.len > namespace.len and namespace.eql(rule.path[0..namespace.len])) return true;
+    }
+    return false;
+}
+
 pub fn scanSource(gpa: std.mem.Allocator, source: [:0]const u8, findings: *Findings) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -475,8 +500,12 @@ pub fn scanSource(gpa: std.mem.Allocator, source: [:0]const u8, findings: *Findi
             else => continue,
         }
         if (in_test[tree.nodeMainToken(node)]) continue;
-        const path = try scanner.resolve(node) orelse continue;
-        const rule = matchRule(&path) orelse continue;
+        const rule = if (try scanner.resolve(node)) |path|
+            matchRule(&path) orelse continue
+        else if (try scanner.isComputedEffectMember(node))
+            &computed_member_rule
+        else
+            continue;
         if (pure_io[index]) continue;
         const location = tree.tokenLocation(0, tree.firstToken(node));
         findings.add(.{ .line = location.line + 1, .column = location.column + 1, .rule = rule });
@@ -568,7 +597,7 @@ const Audit = struct {
         var exempt = isExemptPath(classified);
         for (self.sealed) |sealed| {
             if (exempt) break;
-            exempt = std.mem.eql(u8, (try self.canonicalize(sealed)).path, classified);
+            exempt = std.mem.eql(u8, (try self.canonicalize(sealed)).path, path);
         }
         try self.files.append(self.arena, .{ .path = path, .exempt = exempt });
     }
@@ -899,6 +928,7 @@ test "constant field names do not hide effects" {
         .{ 13, 9, "std.posix" },
         .{ 14, 9, "std.net" },
         .{ 15, 9, "std.process" },
+        .{ 16, 9, "@field" },
         .{ 24, 9, "std.os" },
     });
 
@@ -908,6 +938,43 @@ test "constant field names do not hide effects" {
         "const a = b; const b = a; const c = @field(@import(\"std\"), a);",
         &findings,
     ));
+}
+
+test "computed member names on effect-bearing std namespaces are reported" {
+    try expectFindings(
+        \\const std = @import("std");
+        \\const time = std.time;
+        \\const name = if (true) "posix" else "mem";
+        \\const Names = struct { const member = "fs"; };
+        \\pub fn run(comptime dynamic: []const u8, value: anytype) void {
+        \\    var mutable: []const u8 = "mem";
+        \\    _ = @field(@import("std"), name).read;
+        \\    _ = @field((std), "po" ++ dynamic);
+        \\    _ = @field(std, Names.member);
+        \\    _ = @field(std, mutable);
+        \\    _ = @field(time, dynamic);
+        \\    _ = @field(@field(std, "crypto"), dynamic);
+        \\    _ = @field(std.posix, dynamic);
+        \\    _ = @field(std.Io, dynamic);
+        \\    _ = @field(std.mem, dynamic);
+        \\    _ = @field(std.Io.Writer, dynamic);
+        \\    _ = @field(value, dynamic);
+        \\    _ = @field(std, "mem").eql;
+        \\    _ = @field(time, "ns_per_ms");
+        \\}
+        \\test "boundary" {
+        \\    _ = @field(std, name);
+        \\}
+    , &.{
+        .{ 7, 9, "@field" },
+        .{ 8, 9, "@field" },
+        .{ 9, 9, "@field" },
+        .{ 10, 9, "@field" },
+        .{ 11, 9, "@field" },
+        .{ 12, 9, "@field" },
+        .{ 13, 16, "std.posix" },
+        .{ 14, 16, "std.Io" },
+    });
 }
 
 test "equivalent pure I/O type references have no findings" {
@@ -1116,4 +1183,77 @@ test "path spelling does not change which sources are audited" {
         try expectAudit(app, root, &.{ relative, absolute }, expected);
     }
     try std.testing.expectError(error.EmptyPath, expectAudit(app, root, &.{""}, .{ .checked = 0, .exempt = 0 }));
+}
+
+test "a computed std member name fails the audit of a non-exempt file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad.zig",
+        .data = "const name = if (true) \"posix\" else \"mem\"; pub const read = @field(@import(\"std\"), name).read;\n",
+    });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var audit: Audit = .{
+        .io = io,
+        .arena = arena,
+        .gpa = std.testing.allocator,
+        .dir = tmp.dir,
+        .root = try tmp.dir.realPathFileAlloc(io, ".", arena),
+        .log = false,
+    };
+    try audit.run(&.{"bad.zig"});
+    try std.testing.expectEqual(@as(usize, 1), audit.checked);
+    try std.testing.expectEqual(@as(usize, 1), audit.finding_count);
+    try std.testing.expect(!audit.passed());
+}
+
+test "outside directories do not inherit sealed-file exemptions" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "app/src", "other/src" }) |path| {
+        try tmp.dir.createDirPath(io, path);
+        var dir = try tmp.dir.openDir(io, path, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "sim_io.zig", .data = "pub const read = @import(\"std\").posix.read;\n" });
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, "app", arena);
+    var app = try tmp.dir.openDir(io, "app", .{});
+    defer app.close(io);
+
+    const cases = [_]struct { []const u8, []const u8, usize }{
+        .{ "src/sim_io.zig", "../other", 1 },
+        .{ "src/sim_io.zig", "../other/src", 1 },
+        .{ "src/sim_io.zig", "../other/src/sim_io.zig", 1 },
+        .{ "sim_io.zig", "../other/src/sim_io.zig", 1 },
+        .{ "src/sim_io.zig", "src", 0 },
+        .{ "src/sim_io.zig", "src/sim_io.zig", 0 },
+        .{ "../other/src/sim_io.zig", "../other", 0 },
+        .{ "../other/src/sim_io.zig", "../other/src/sim_io.zig", 0 },
+    };
+    for (cases) |case| {
+        const sealed, const path, const expected = case;
+        errdefer std.debug.print("sealed: {s}, audited path: {s}\n", .{ sealed, path });
+        var audit: Audit = .{
+            .io = io,
+            .arena = arena,
+            .gpa = std.testing.allocator,
+            .dir = app,
+            .root = root,
+            .sealed = &.{sealed},
+            .log = false,
+        };
+        try audit.run(&.{path});
+        try std.testing.expectEqual(expected, audit.finding_count);
+        try std.testing.expectEqual(expected, audit.checked);
+        try std.testing.expectEqual(1 - expected, audit.exempt);
+    }
 }
