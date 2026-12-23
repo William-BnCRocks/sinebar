@@ -347,3 +347,62 @@ test "shrink: negative zero beyond array cap is not reported minimal" {
     defer res.deinit(testing.allocator);
     try testing.expect(!res.isMinimal());
 }
+
+test "scenario: shadow deadlocks save and replay verbatim" {
+    const DAction = enum { go };
+    const DModel = struct {
+        pub const name: []const u8 = "deadlock";
+        pub const Action = DAction;
+        pub const State = struct { done: bool = false };
+        pub const action_domain: []const DAction = &.{.go};
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn actions(_: *const State, out: []DAction) []const DAction {
+            out[0] = .go;
+            return out[0..1];
+        }
+
+        pub fn isEnabled(state: *const State, _: DAction) bool {
+            return !state.done;
+        }
+
+        pub fn step(state: *State, _: DAction) void {
+            state.done = true;
+        }
+    };
+    const DSut = struct {
+        done: bool = false,
+
+        pub fn init(_: *env.Env) @This() {
+            return .{};
+        }
+
+        pub fn step(self: *@This(), _: *env.Env, _: DAction) void {
+            self.done = true;
+        }
+
+        pub fn projectToModel(self: *const @This()) DModel.State {
+            return .{ .done = self.done };
+        }
+    };
+    const target = scenario.shadowScenario("deadlock/shadow", DModel, DSut, .{ .runs = 1, .steps_per_run = 4 });
+    const bytes = try runOnce(target, .{});
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, "\"error_code\":\"deadlock\"") != null);
+    try testing.expectEqual(.verbatim, try replayVerdict(target, bytes));
+}
+
+test "replay: contradictory metadata is rejected even when no failure reproduces" {
+    const bytes = try runOnce(bfs_failing, .{});
+    defer testing.allocator.free(bytes);
+    const fixed = scenario.bfsScenario("counter/bfs", Counter(1000), .{});
+    const orig_needle = "\"original_len\":";
+    const orig_pos = std.mem.find(u8, bytes, orig_needle).? + orig_needle.len;
+    const orig_end = std.mem.findScalarPos(u8, bytes, orig_pos, ',').?;
+    const bad_orig = try std.fmt.allocPrint(testing.allocator, "{s}0{s}", .{ bytes[0..orig_pos], bytes[orig_end..] });
+    defer testing.allocator.free(bad_orig);
+    try testing.expectError(error.InvalidReplayFile, replayVerdict(fixed, bad_orig));
+}

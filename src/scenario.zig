@@ -72,13 +72,13 @@ fn finish(
     config: replay.Config,
     budget: usize,
     out: *std.Io.Writer,
-    comptime execute: fn ([]const trace.TraceStep(Model.Action), replay.Config) ?replay.Failure,
+    comptime execute: fn ([]const trace.TraceStep(Model.Action), replay.Config) replay.Error!?replay.Failure,
 ) Error!RunReport {
     try out.print("scenario '{s}'\n", .{name});
     try report.writeSummary(out);
     const found = if (report.counterexample) |*c| c else return .{ .outcome = report.outcome };
 
-    const failure = execute(found.steps, config) orelse return error.ReplayNotVerbatim;
+    const failure = (try execute(found.steps, config)) orelse return error.ReplayNotVerbatim;
     if (!failure.signature.eqlIgnoringTrigger(found.signature)) return error.ReplayNotVerbatim;
     const bytes = try (replay.Record(Model.Action){
         .scenario = name,
@@ -135,7 +135,7 @@ pub fn bfsScenario(
             .max_stutter_steps = options.max_stutter_steps,
         } };
 
-        fn execute(steps: []const trace.TraceStep(Model.Action), config: replay.Config) ?replay.Failure {
+        fn execute(steps: []const trace.TraceStep(Model.Action), config: replay.Config) replay.Error!?replay.Failure {
             const result = bfs.replayEnabledTrace(Model, Model.Action, steps, .{
                 .max_states = config.bfs.max_states,
                 .max_depth = config.bfs.max_depth,
@@ -178,8 +178,17 @@ pub fn shadowScenario(
 ) Scenario {
     const Impl = struct {
         const Runner = shadow.ShadowRunner(Model, Sut, Model.Action);
+        const Shrinker = auto_shrink.ShadowShrinker(Model, Sut, Model.Action);
 
-        fn execute(steps: []const trace.TraceStep(Model.Action), config: replay.Config) ?replay.Failure {
+        fn execute(steps: []const trace.TraceStep(Model.Action), config: replay.Config) replay.Error!?replay.Failure {
+            const walk = try Shrinker.runWalk(steps, config.shadow);
+            if (walk.signature == null) return null;
+            if (walk.boundary == .deadlock) {
+                return .{
+                    .signature = walk.signature.?,
+                    .failed_step_index = if (walk.steps_executed == 0) null else walk.steps_executed - 1,
+                };
+            }
             const failure = Runner.runTrace(steps, config.shadow).failure orelse return null;
             return .{
                 .signature = failure.signature,
@@ -190,6 +199,7 @@ pub fn shadowScenario(
         fn withAllocator(allocator: std.mem.Allocator) replay.Config {
             var config = options.shadow;
             if (config.backing_allocator == null) config.backing_allocator = allocator;
+            if (config.replay_allocator == null) config.replay_allocator = allocator;
             return .{ .shadow = config };
         }
 

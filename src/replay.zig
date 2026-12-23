@@ -53,11 +53,14 @@ pub const Verdict = enum {
 
 pub const ParseError = error{ OutOfMemory, InvalidReplayFile, UnsupportedReplaySchema };
 
-pub const Error = ParseError || trace.TraceDecodeError || std.Io.Writer.Error || error{
+pub const Error = ParseError || trace.TraceDecodeError || std.Io.Writer.Error || shrink.ShrinkError || shadow.ModelReplayError || error{
     InvalidTraceBase64,
     InvalidShadowConfigJson,
     ScenarioMismatch,
     EngineMismatch,
+    TraceTooLong,
+    ShrinkBudgetTooLarge,
+    OracleFailed,
 };
 
 pub fn Record(comptime Action: type) type {
@@ -201,7 +204,7 @@ pub fn run(
     file: *const File,
     scenario: []const u8,
     base_config: Config,
-    comptime execute: fn (steps: []const trace.TraceStep(Action), config: Config) ?Failure,
+    comptime execute: fn (steps: []const trace.TraceStep(Action), config: Config) Error!?Failure,
 ) Error!Replayed(Action) {
     if (!std.mem.eql(u8, file.scenario, scenario)) return error.ScenarioMismatch;
     if (file.engine != std.meta.activeTag(base_config)) return error.EngineMismatch;
@@ -211,14 +214,19 @@ pub fn run(
     const recorded_step = try optionalIndex(root, "failed_step_index");
     const recorded_signature = try field(root, "signature");
     const minimality = try enumField(Minimality, root, "minimality");
+    const action_seed = try optionalSeed(root);
+    const original_len = try intField(usize, root, "original_len");
+    const shrink_evaluations = try intField(usize, root, "shrink_evaluations");
+    const shrink_budget = try intField(usize, root, "shrink_budget");
     const steps = try trace.decodeTraceBase64(
         Action,
         allocator,
         try stringField(try field(root, "trace"), "sbtr_base64"),
     );
     errdefer allocator.free(steps);
+    if (original_len < steps.len or shrink_evaluations > shrink_budget) return error.InvalidReplayFile;
 
-    const transient = execute(steps, config) orelse
+    const transient = (try execute(steps, config)) orelse
         return .{ .verdict = .no_failure, .minimality = minimality, .observed = null, .steps = steps };
     var observed: Failure = .{
         .signature = try transient.signature.dupe(allocator),
@@ -226,15 +234,10 @@ pub fn run(
     };
     errdefer observed.signature.deinitOwned(allocator);
 
-    const original_len = try intField(usize, root, "original_len");
-    const shrink_evaluations = try intField(usize, root, "shrink_evaluations");
-    const shrink_budget = try intField(usize, root, "shrink_budget");
-    if (original_len < steps.len or shrink_evaluations > shrink_budget) return error.InvalidReplayFile;
-
     const rendered = try (Record(Action){
         .scenario = scenario,
         .config = config,
-        .action_seed = try optionalSeed(root),
+        .action_seed = action_seed,
         .minimality = minimality,
         .original_len = original_len,
         .shrink_evaluations = shrink_evaluations,
