@@ -2,39 +2,36 @@
 
 All notable changes to Sinebar are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-25
+
+Typed effects, a model-checking DSL, automatic shrinking, simulated networks, and replayable verdicts for **Zig 0.17.1+** (#36 to #54).
 
 ### Added
 
-* **Replayable verdicts:** The harness verdict JSON embeds the shrunk steps, fault plans, shadow configuration, action schema hash, and a base64 `.sbtr` for the planted and clean failures. `replayVerdictJson`, `ShadowRunner.replaySbtr`, and `replaySbtrBase64` replay them. BFS and shrink JSON embed the same trace object.
-* **Trigger IDs:** Optional `Sut.failureTriggerId`, `FailureSignature.trigger_id`, `ShrinkResult.trigger_changed`, and `ShrinkConfig.require_same_trigger`.
-* **Fast lane:** `zig build test-fast`, `-Dtest-filter`, `check-rules`, `audit-debug`, and `addFastTest` for consumers. A filter that matches nothing fails.
-* **C ABI comparison:** `addCAbiAudit` compares header prototypes and struct layouts with the Zig exports and rejects exports missing from `.symbols`. Returned pointers must match in constness, a name with several differently typed declarations is reported as ambiguous, and only the exact Zig runtime members are exempt.
-* **Never-varied fields:** Harness and sensitivity reports list projection fields that held one value across all clean runs. `require_varying_fields` makes them inconclusive.
-* **Child stderr:** `SBPP` results keep the last 4 KiB of child stderr. `ChildRunResult`, `CrossBinaryResult`, `DifferentialOracle.CompareResult`, and `SliceCompareResult` gained `writeJson`.
-* **Freestanding attestation:** `addAttestedContractAudit` returns a generated module that exists only after the freestanding compiles succeed. `verifyAttestedContract` requires it.
-* **Schema mismatch details:** `DecodeDiagnostic` and `ConformanceResult` report the expected and actual action schema hashes.
-* **Scenario runner and replay files:** `sinebar.scenario`, `sinebar.replay`, `addScenarioRunner`, and `zig build scenario -- --test <name>`, `--replay <path>`, or `--list`. A replay must reproduce its `sinebar.replay.v1` file byte for byte.
-* **Protocol framing example:** `examples/protocol_framing.zig` checks HTTP/1.1, WebSocket, and multipart decoders against separate specifications, with one planted violation per invariant.
-* **`replayEnabledTrace`** replays a trace and also requires every action to be enabled in its state. `verify.Options` gained `max_stutter_steps`.
-* **32-bit check:** `zig build check-32bit`, included in `audit`, and `default_32bit_freestanding_targets`.
+* **Typed effects (`src/effects.zig`):** `Clock`, `Net`, `Fs`, and `Rng` service bundles checked at comptime by `validateServiceBundle`, with a bounded in-memory `TestLayer`. `zig build audit-effects` reports direct OS and `std.Io` calls outside the effects boundary (#51).
+* **`verify` DSL and automatic shrinking (`src/verify.zig`, `src/auto_shrink.zig`):** `verify.model` declares states, actions, preconditions, and invariants. `verify`, `verifyShadow`, and `verifyWalks` check them, shrink any failure, and export it as SBTR (#52).
+* **Scenario runner and replay files (`src/scenario.zig`, `src/replay.zig`):** `addScenarioRunner` and `zig build scenario -- --list`, `--test <name>`, or `--replay <path>`. A replay must reproduce its `sinebar.replay.v1` file byte for byte (#53).
+* **Simulated network (`src/sim_net.zig`):** `SimNetwork` with partitions, drops, duplicates, reordering, and delays, plus per-node `VirtualClock` skew and drift through `NodeClockSkew` (#48).
+* **Crash checks (`src/crash_oracle.zig`):** `CrashLog` records `SimIo` writes. `CrashOracle` checks recovery from every crash prefix without a completed `fsync`, then from bounded reorderings (#46, #50).
+* **Linearizability and path costs:** `LinearizabilityChecker` checks concurrent histories without heap allocation. `BfsConfig.max_cost` and `Model.transitionCost` bound cumulative cost (#49).
+* **Harness verdicts (`src/shadow_harness.zig`):** `verifyHarness` and `verifyFuzzHarness` require a planted bug to fail and the clean implementation to pass. `-Dsinebar-report=json` writes one `sinebar.harness_verdict.v2` NDJSON line per verdict, and `replayVerdictJson` replays the embedded trace (#47, #50).
+* **Module contracts (`src/contract.zig`):** `verifyContract`, comptime layout assertions, `addContractAudit`, and `addAttestedContractAudit`, which attests freestanding compiles (#36, #37, #38, #50).
+* **Build audits:** `addCAbiAudit` compares C headers, struct layouts, and exports with a static library. `addNoCommentsAudit` rejects comments, with an optional `.allow` list (#41, #45, #50).
+* **Fast lane:** `zig build test-fast`, `-Dtest-filter`, `check-rules`, `audit-debug`, `check-32bit`, and `addFastTest` for consumers. A filter that matches nothing fails (#50).
+* **Shrinking detail:** `ShrinkResult.isMinimal` and `search_truncated` show when a search stopped early. `Sut.failureTriggerId` and `ShrinkConfig.require_same_trigger` separate bugs that share a signature (#50, #53).
+* **Diagnostics:** Schema mismatches report both hashes, cross-binary results keep the last 4 KiB of child stderr, and sensitivity reports list fields that never varied (#50).
+* **BFS helpers:** `Model.witnessIsRejected` classifies witnesses, and `replayEnabledTrace` also requires every replayed action to be enabled (#40, #53).
+* **Examples:** `examples/protocol_framing.zig`, `examples/effects_service.zig`, `examples/verify_dsl.zig`, and `examples/harness_failure_report.zig`.
 
 ### Changed
 
-* **Verdict schema is now `sinebar.harness_verdict.v2`.** `replayVerdictJson` rejects v1.
-* **Failures print by default.** `verifyHarness` writes a report to stderr for `killed` and `inconclusive` verdicts when no writer is configured.
-* **Planted startup failures no longer count as kills.** They are `inconclusive` unless `planted_expect_startup_failure` or `planted_expected_kind = .startup_error` is set.
-* **Audit matrices gate optimized legs on Debug.** `.prerequisites` hold back every leg, including Debug.
-* **C ABI audits are stricter.** Existing audits can fail on mismatched prototypes or unlisted exports. See `.allowed_unlisted_exports`, `.unverified_signatures`, and `.compare_signatures`.
-* **Sensitivity audits are labelled `comparator_coverage`,** which is what they measure.
-* **`CrashOracle` checks the simple prefixes of every epoch before it spends the reorder budget.** A bug that both kinds of plan can reach is now reported as a prefix.
-* **The no-comments audit lists every violation in one run** and accepts an `.allow` list. The default still forbids all comments.
+* **`BfsStatus` gained `cost_exceeded` and `positive_cost_cycle`.** Exhaustive switches over it need both cases (#49).
+* **`addAuditMatrix` runs optimized native legs only after Debug passes.** `.prerequisites` hold back every leg, including Debug (#50).
+* **Sensitivity reports are labelled `comparator_coverage`,** which is what they measure (#50).
 
 ### Fixed
 
-* `auto_shrink` no longer reports a minimal result when an array or scalar search cap left values unsearched. It now searches whole arrays, and `ShrinkResult` gained `search_truncated` and `isMinimal`.
-* BFS shrinking replays each candidate once instead of twice.
-* `canonicalHash` and `canonicalOrder` now compile for vectors.
+* `canonicalHash` and `canonicalOrder` now compile for vectors (#50).
 
 ## [0.1.1] - 2026-12-08
 
