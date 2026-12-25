@@ -27,8 +27,9 @@ pub const adoption_notes =
     \\Job schedulers: pass `Svc` into dispatch, lease, and retry logic so that deadlines and
     \\jitter come from `Svc.Clock` and `Svc.Rng` and a seed replays a whole run.
     \\
-    \\In each project the operating system bundle lives at the `cmd/` boundary, and
-    \\`zig build audit-effects -- <paths>` reports direct I/O anywhere else.
+    \\In each project the operating system bundle lives at the `cmd/` boundary. From a
+    \\Sinebar checkout, `zig build audit-effects -- <absolute-path>` reports direct I/O
+    \\anywhere else in that project.
 ;
 
 pub const MAX_NET_PACKETS: usize = 64;

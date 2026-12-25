@@ -182,7 +182,7 @@ pub const MemoryFs = effects.MemoryFs;
 pub const DeterministicRng = effects.DeterministicRng;
 pub const TestLayer = effects.TestLayer;
 
-pub const version = "0.1.1";
+pub const version = "0.2.0";
 pub const sbtr_magic: [4]u8 = "SBTR".*;
 pub const sbtr_format_version: u16 = 1;
 pub const sbpp_magic: [4]u8 = "SBPP".*;

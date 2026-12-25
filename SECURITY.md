@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Sinebar is under active pre-1.0 development targeting Zig `0.17.1+`. Until the first tagged release is cut (while `build.zig.zon` declares `.version = "0.0.0"`), security fixes are applied directly to `main`. Once release tags are published (bumping `.version` in `build.zig.zon` at each tag), security fixes apply to `main` and the latest tagged `0.x.y` release:
+Sinebar is under active pre-1.0 development targeting Zig `0.17.1+`. Releases are tagged `v0.x.y`, matching `.version` in `build.zig.zon`. Security fixes apply to `main` and the latest tagged `0.x.y` release:
 
 | Version / Branch | Supported |
 | :--- | :--- |
 | `main` (current development tip) | Yes |
-| Latest tagged `0.x.y` release (once tagged in `build.zig.zon`) | Yes |
+| Latest tagged `0.x.y` release | Yes |
 | Older pre-1.0 commits and superseded `0.x.y` tags | No |
 
 ## Security Scope
