@@ -17,14 +17,14 @@ pub const adoption_notes =
     \\`svc.fs`, and `svc.rng`. Every call is a direct call: there is no vtable and no
     \\function pointer.
     \\
-    \\Sluice: make pumps and transport state machines generic over `Svc`, map socket
+    \\Network code: make pumps and transport state machines generic over `Svc`, map socket
     \\addresses to `Address` values where sockets are opened under `cmd/`, and run the
     \\same state machine on `TestLayer` for timeout, drop, and reorder tests.
     \\
-    \\Bedplate: route file and clock access through `Svc.Fs` and `Svc.Clock`, then use
+    \\Storage code: route file and clock access through `Svc.Fs` and `Svc.Clock`, then use
     \\`Options.disk_capacity_bytes` to reach the full-disk paths without a real disk.
     \\
-    \\Stormdrain: pass `Svc` into dispatch, lease, and retry logic so that deadlines and
+    \\Job schedulers: pass `Svc` into dispatch, lease, and retry logic so that deadlines and
     \\jitter come from `Svc.Clock` and `Svc.Rng` and a seed replays a whole run.
     \\
     \\In each project the operating system bundle lives at the `cmd/` boundary, and
